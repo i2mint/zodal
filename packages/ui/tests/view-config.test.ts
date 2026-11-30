@@ -175,6 +175,18 @@ describe('toViewConfig: operations and selection', () => {
     expect(operations.collection.map((o) => o.name)).toEqual(['create', 'import']);
   });
 
+  it('passes an operation\'s placement hint through, and omits it when unset', () => {
+    const c = instruments({}, {
+      operations: [
+        { name: 'tune', label: 'Tune', scope: 'item', placement: 'menu' },
+        { name: 'share', label: 'Share', scope: 'item' },
+      ],
+    });
+    const { operations } = toViewConfig(c, 'list');
+    expect(operations.item.find((o) => o.name === 'tune')?.placement).toBe('menu');
+    expect('placement' in operations.item.find((o) => o.name === 'share')!).toBe(false);
+  });
+
   it('a declared operation replaces a built-in of the same name in its place; bulkDelete needs delete', () => {
     const c = instruments({ bulkDelete: true, delete: false }, {
       operations: [{ name: 'tune', label: 'Tune', scope: 'item' }, { name: 'edit', label: 'Modify', scope: 'item' }],

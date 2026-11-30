@@ -413,6 +413,14 @@ export interface OperationDefinition<TParams = unknown> {
   duration?: 'instant' | 'short' | 'long';
   /** Keyboard shortcut (e.g., "ctrl+d", "delete"). */
   keyboardShortcut?: string;
+  /**
+   * Where a renderer should surface the operation: `'bar'` (directly on the toolbar or row)
+   * or `'menu'` (in an overflow "more" menu). Absent: the renderer's own default, which is
+   * today's behaviour (every operation on the bar). A hint, so a host can keep a toolbar to a
+   * few actions without writing its own renderer. A destructive operation is never drawn as
+   * an icon alone on a bar, whatever the placement.
+   */
+  placement?: 'bar' | 'menu';
 }
 
 /** How long an undoable operation's Undo is offered (see `OperationDefinition.undoable`). */
