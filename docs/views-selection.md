@@ -88,3 +88,9 @@ const hasTrash = provider.getCapabilities?.().softDelete === true;
 
 1. **Delete means Move to Trash.** Any app that deletes user data gets a Trash view with Restore and Delete permanently. Hard delete only for things with no value to recover (a draft just made, a cache), or where the backend cannot keep it, and then with a confirmation.
 2. **A bulk action asks for confirmation, with the count, unless one Undo takes the whole operation back in place.** "Recoverable by hand" does not count. Delete permanently and Empty Trash always confirm.
+
+## Operation placement, icons and theme tokens
+
+An operation may declare `placement: 'bar' | 'menu'` (`OperationDefinition`, passed through to `ViewOperationConfig`). `'bar'` draws it directly on the toolbar or row, `'menu'` sends it to an overflow menu; unset keeps each renderer's current behaviour. It is a hint: renderers decide how to draw it, and a destructive operation is never an icon alone on a bar.
+
+`icon` stays a plain name. Drawing it is a renderer option (an icon resolver, `name => node | undefined`, default: no icon), implemented in the renderer packages. The renderer theme-token contract (shadcn/ui variable names: `--background`, `--foreground`, `--muted`, `--border`, `--primary`, `--radius`, `--font-sans`) is documented in each renderer's README.

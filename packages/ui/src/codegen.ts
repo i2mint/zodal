@@ -204,6 +204,7 @@ function buildOperationObject(op: OperationDefinition): Record<string, unknown> 
   if (op.confirm !== undefined) result.confirm = op.confirm;
   if (op.undoable !== undefined) result.undoable = op.undoable;
   if (op.keyboardShortcut !== undefined) result.keyboardShortcut = op.keyboardShortcut;
+  if (op.placement !== undefined) result.placement = op.placement;
   return result;
 }
 

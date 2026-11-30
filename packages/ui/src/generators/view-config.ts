@@ -127,6 +127,8 @@ export interface ViewOperationConfig {
   undoable?: OperationDefinition['undoable'];
   /** Keyboard shortcut. */
   keyboardShortcut?: string;
+  /** Where to surface it (see `OperationDefinition.placement`); absent: the renderer's default. */
+  placement?: OperationDefinition['placement'];
   /** Derived from a CRUD affordance (`update`, `delete`, `create`, `bulkDelete`), not declared. */
   builtin: boolean;
 }
@@ -776,6 +778,7 @@ function fromDefinition(op: OperationDefinition): ViewOperationConfig {
   if (op.confirm !== undefined) out.confirm = op.confirm;
   if (op.undoable !== undefined) out.undoable = op.undoable;
   if (op.keyboardShortcut !== undefined) out.keyboardShortcut = op.keyboardShortcut;
+  if (op.placement !== undefined) out.placement = op.placement;
   return out;
 }
 
