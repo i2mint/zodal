@@ -90,4 +90,4 @@ Monorepo managed with pnpm workspaces + Turborepo. Built with tsup (dual CJS/ESM
 
 ## License
 
-MIT
+Apache-2.0
