@@ -21,7 +21,7 @@ Lower-casing follows each runtime's Unicode version, so a few recently added let
 
 import math
 import re
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cmp_to_key
 
@@ -141,7 +141,76 @@ _TEXT_TESTS = {
 }
 
 
+_INSTANT_OPERATORS = frozenset(('eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'notIn'))
+
+
+_ISO = re.compile(
+    r'(\d{4})(?:-(\d\d)(?:-(\d\d))?)?'
+    r'(?:[Tt ](\d\d):(\d\d)(?::(\d\d)(?:\.(\d+))?)?([Zz]|[+-]\d\d:?[0-5]\d)?)?',
+    re.ASCII,
+)
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _parse_iso(text):
+    """The ISO 8601 forms JavaScript's ``Date`` reads, and the SQL-style space; else ``None``.
+
+    A date alone (down to a bare year) is midnight UTC, a time without a zone is local.
+    """
+    match = _ISO.fullmatch(text)
+    if not match:
+        return None
+    year, month, day, hour, minute, second, fraction, zone = match.groups()
+    # '24:00' is the end of the day.
+    end_of_day = hour == '24' and not int(minute) and not int(second or 0) and not int(fraction or 0)
+    try:
+        if zone is None or zone in 'Zz':
+            offset = timezone.utc if zone or hour is None else None
+        else:
+            sign = -1 if zone[0] == '-' else 1
+            offset = timezone(sign * timedelta(hours=int(zone[1:3]), minutes=int(zone[-2:])))
+        parsed = datetime(
+            int(year),
+            int(month or 1),
+            int(day or 1),
+            0 if end_of_day else int(hour or 0),
+            int(minute or 0),
+            int(second or 0),
+            int((fraction or '')[:3].ljust(3, '0')) * 1000,
+            tzinfo=offset,
+        )
+        return parsed + timedelta(days=1) if end_of_day else parsed
+    except (ValueError, OverflowError):
+        return None
+
+
+def _to_instant(v):
+    """Whole epoch milliseconds of a date, a datetime or an ISO string (NaN when unreadable)."""
+    if isinstance(v, str):
+        v = _parse_iso(v)
+        if v is None:
+            return math.nan
+    if isinstance(v, date) and not isinstance(v, datetime):
+        v = datetime(v.year, v.month, v.day, tzinfo=timezone.utc)
+    if isinstance(v, datetime):
+        if v.tzinfo is None:
+            v = v.astimezone()
+        return (v - _EPOCH) // timedelta(milliseconds=1)
+    return v
+
+
 def _evaluate(operator, field_value, value):
+    values = value if isinstance(value, list) else [value]
+    if (
+        operator in _INSTANT_OPERATORS
+        and not _is_nullish(field_value)
+        and any(isinstance(v, date) for v in (field_value, *values))
+    ):
+        field_value = _to_instant(field_value)
+        value = [_to_instant(v) for v in value] if isinstance(value, list) else _to_instant(value)
+        if operator in ('in', 'notIn'):
+            found = isinstance(value, list) and any(_strict_equal(v, field_value) for v in value)
+            return found if operator == 'in' else not found
     if operator in _ORDERINGS:
         if _is_nullish(field_value) or _is_nullish(value):
             return False

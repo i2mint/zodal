@@ -37,6 +37,10 @@ export function filterToFunction<T extends Record<string, any>>(
   return evaluateCondition(filter as FilterCondition);
 }
 
+/** Epoch milliseconds of a Date, a date string or a number; anything else is returned as is. */
+const toInstant = (v: unknown): unknown =>
+  v instanceof Date ? v.getTime() : typeof v === 'string' ? new Date(v).getTime() : v;
+
 const isOrdering = (operator: FilterCondition['operator']): boolean =>
   operator === 'gt' || operator === 'gte' || operator === 'lt' || operator === 'lte';
 
@@ -45,8 +49,23 @@ function evaluateCondition<T extends Record<string, any>>(
 ): (item: T) => boolean {
   const { field, operator, value } = condition;
 
+  // Converted once, not per item.
+  const dateOperand = Array.isArray(value) ? value.some((v) => v instanceof Date) : value instanceof Date;
+  const instants: any = Array.isArray(value) ? value.map(toInstant) : toInstant(value);
+
   return (item: T) => {
-    const fieldValue = item[field];
+    let fieldValue: any = item[field];
+    let operand: any = value;
+    let dated = false;
+    // A saved filter has been through JSON, where a Date is a string: with a Date on either
+    // side, compare instants. Both sides become epoch milliseconds (NaN when unreadable). `null` stays `null`.
+    if (fieldValue != null && (fieldValue instanceof Date || dateOperand)) {
+      dated = true;
+      fieldValue = toInstant(fieldValue);
+      operand = instants;
+    }
+    // `includes` finds NaN in a list; two unreadable dates are not the same instant.
+    const listed = (list: unknown[]) => (dated ? list.some((o) => o === fieldValue) : list.includes(fieldValue));
 
     // An ordering comparison with nothing on either side matches nothing, as in SQL.
     // JavaScript alone would read `null` as 0, so a missing duration would pass `lte 120`.
@@ -55,19 +74,19 @@ function evaluateCondition<T extends Record<string, any>>(
     switch (operator) {
       // Equality
       case 'eq':
-        return fieldValue === value;
+        return fieldValue === operand;
       case 'ne':
-        return fieldValue !== value;
+        return fieldValue !== operand;
 
       // Comparison
       case 'gt':
-        return fieldValue > (value as number);
+        return fieldValue > (operand as number);
       case 'gte':
-        return fieldValue >= (value as number);
+        return fieldValue >= (operand as number);
       case 'lt':
-        return fieldValue < (value as number);
+        return fieldValue < (operand as number);
       case 'lte':
-        return fieldValue <= (value as number);
+        return fieldValue <= (operand as number);
 
       // String
       case 'contains':
@@ -85,9 +104,9 @@ function evaluateCondition<T extends Record<string, any>>(
 
       // Set
       case 'in':
-        return Array.isArray(value) ? value.includes(fieldValue) : false;
+        return Array.isArray(value) ? listed(operand) : false;
       case 'notIn':
-        return Array.isArray(value) ? !value.includes(fieldValue) : true;
+        return Array.isArray(value) ? !listed(operand) : true;
 
       // Array
       case 'arrayContains':
