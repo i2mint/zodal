@@ -66,7 +66,10 @@ export interface MutationOptions {
   mode?: MutationMode;
   /** Undo window for `undoable`, in seconds. Default: 5 (a function may vary it per mutation). */
   undoSeconds?: number | ((kind: MutationKind, itemId: string) => number);
-  /** The least time left after a held window resumes, in seconds. Default: 4. */
+  /**
+   * The least time left after a held window resumes, in seconds. Default: 4. Keep it no shorter
+   * than the toast's own minimum (undo-toast: `advise(...).resumeMinMs / 1000`).
+   */
   undoResumeMinSeconds?: number;
   /** Told of every scheduled, committed, undone and failed mutation. */
   onFeedback?: (feedback: MutationFeedback) => void;
@@ -128,6 +131,7 @@ export function createMutations<T extends Record<string, any>>(
   } = options;
   const idOf = (item: T) => String(item[idField]);
   const now = () => timers.now?.() ?? Date.now();
+  const resumeMinMs = Number.isFinite(undoResumeMinSeconds) ? Math.max(0, undoResumeMinSeconds) * 1000 : 4000;
   let mutationSeq = 0;
   /** Per-item send queues (entries removed once idle). */
   const chains = new Map<string, Promise<unknown>>();
@@ -264,14 +268,15 @@ export function createMutations<T extends Record<string, any>>(
     start();
     windows.set(id, {
       itemId: spec.itemId,
-      hold: (on) => {
+      hold: (flag) => {
+        const on = Boolean(flag);
         if (on === held) return;
         held = on;
         if (on) {
           timers.clearTimeout(timer);
           remaining = Math.max(0, remaining - (now() - startedAt));
         } else {
-          remaining = Math.max(remaining, undoResumeMinSeconds * 1000);
+          remaining = Math.max(remaining, resumeMinMs);
           start();
         }
       },
