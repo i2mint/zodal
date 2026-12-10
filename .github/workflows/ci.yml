@@ -125,16 +125,16 @@ jobs:
           fi
           npm --version
 
+      # `pnpm -r publish` ships every non-private package: a new one must be asked for in the release
+      # commit subject, so it is never published by accident (zodal#153).
+      - name: No accidental first publish
+        run: node scripts/check-new-packages.mjs
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build
         run: pnpm build
-
-      # `pnpm -r publish` ships every non-private package: a new one must be named in the release
-      # commit message, so it is never published by accident (zodal#153).
-      - name: No accidental first publish
-        run: node scripts/check-new-packages.mjs
 
       # Re-running an older main run (its release cancelled or failed after a newer one shipped)
       # would publish the older version as `latest` and move npm's default install back to it.

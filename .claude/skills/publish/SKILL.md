@@ -81,7 +81,7 @@ Print the URL so the user can follow the publish job live.
 
 ## A package's first publish
 
-`pnpm -r publish` publishes every non-private workspace package on any `[publish]` commit, so a new package under `packages/` starts with `"private": true`. Its first publish is a deliberate step: remove the flag and name the package (`@zodal/<name>`) in the release commit message. CI (`scripts/check-new-packages.mjs`) fails a release that would publish a never-published package without naming it. npm trusted publishing is set per package on npmjs.com and can only be set once the package exists, so ask the owner how the very first version should go out before removing the flag.
+`pnpm -r publish` publishes every non-private workspace package on any `[publish]` commit, so a new package under `packages/` starts with `"private": true`. Its first publish is a deliberate step: remove the flag and put `[first publish @zodal/<name>]` in the subject of the release commit. CI (`scripts/check-new-packages.mjs`) fails a release that would publish a never-published package without it. npm trusted publishing is set per package on npmjs.com and can only be set once the package exists, so ask the owner how the very first version should go out before removing the flag.
 
 ## Notes
 
