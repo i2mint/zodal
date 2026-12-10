@@ -146,14 +146,14 @@ _INSTANT_OPERATORS = frozenset(('eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'not
 
 _ISO = re.compile(
     r'(\d{4})(?:-(\d\d)(?:-(\d\d))?)?'
-    r'(?:T(\d\d):(\d\d)(?::(\d\d)(?:\.(\d+))?)?(Z|[+-]\d\d:\d\d)?)?',
+    r'(?:[Tt ](\d\d):(\d\d)(?::(\d\d)(?:\.(\d+))?)?([Zz]|[+-]\d\d:?[0-5]\d)?)?',
     re.ASCII,
 )
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def _parse_iso(text):
-    """The ISO 8601 forms JavaScript's ``Date`` reads; ``None`` for anything else.
+    """The ISO 8601 forms JavaScript's ``Date`` reads, and the SQL-style space; else ``None``.
 
     A date alone (down to a bare year) is midnight UTC, a time without a zone is local.
     """
@@ -161,23 +161,26 @@ def _parse_iso(text):
     if not match:
         return None
     year, month, day, hour, minute, second, fraction, zone = match.groups()
-    if zone in (None, 'Z'):
-        offset = timezone.utc if zone or hour is None else None
-    else:
-        sign = -1 if zone[0] == '-' else 1
-        offset = timezone(sign * timedelta(hours=int(zone[1:3]), minutes=int(zone[4:])))
+    # '24:00' is the end of the day.
+    end_of_day = hour == '24' and not int(minute) and not int(second or 0) and not int(fraction or 0)
     try:
-        return datetime(
+        if zone is None or zone in 'Zz':
+            offset = timezone.utc if zone or hour is None else None
+        else:
+            sign = -1 if zone[0] == '-' else 1
+            offset = timezone(sign * timedelta(hours=int(zone[1:3]), minutes=int(zone[-2:])))
+        parsed = datetime(
             int(year),
             int(month or 1),
             int(day or 1),
-            int(hour or 0),
+            0 if end_of_day else int(hour or 0),
             int(minute or 0),
             int(second or 0),
             int((fraction or '')[:3].ljust(3, '0')) * 1000,
             tzinfo=offset,
         )
-    except ValueError:
+        return parsed + timedelta(days=1) if end_of_day else parsed
+    except (ValueError, OverflowError):
         return None
 
 
