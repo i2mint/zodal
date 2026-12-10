@@ -121,6 +121,10 @@ Each returns `{ initialState, actions }`. Use `createCollectionStore()` for the 
 - Register on inner schemas BEFORE wrapping: `affordanceRegistry.register(priceSchema, { displayFormat: 'currency' })`
 - Registry unwraps `.optional()`/`.nullable()`/`.default()` when looking up
 
+## Adding a workspace package
+
+A new package under `packages/` starts with `"private": true`: otherwise the next routine `[publish]` commit ships it to npm. Its first publish is a deliberate step (see the `publish` skill).
+
 ## Build & Test Commands
 ```bash
 pnpm build                  # Build all packages (Turborepo cached)
