@@ -125,6 +125,9 @@ export function createCodec<R extends Routes>(routes: R, fallback: keyof R & str
         .filter((param) => !pathNames.includes(param))
         .map((param) => [urlKey(param), param]),
     );
+    if (paramOf.size !== Object.keys(shape).filter((param) => !pathNames.includes(param)).length) {
+      throw new Error(`route "${name}": two params share one URL key`);
+    }
     return { name, spec, pattern, shape, pathNames, urlKey, paramOf, literals: pattern.length - pathNames.length };
   });
   // The most specific pattern wins: '/item/new' before '/item/:id', whatever the order declared.
@@ -212,11 +215,11 @@ export function createCodec<R extends Routes>(routes: R, fallback: keyof R & str
       const query = [...entry.paramOf]
         .sort(([a], [b]) => (a < b ? -1 : 1))
         .flatMap(([spelled, key]) => {
-          // A value the schema rejects is left to its default, as it would be when parsed.
-          if (params[key] === undefined || params[key] === null || !entry.shape[key]!.safeParse(params[key]).success) {
-            return [];
-          }
+          if (params[key] === undefined || params[key] === null) return [];
           const text = paramText(params[key]);
+          // What the parser would reject is not written. The check is on the text, because a
+          // transformed value does not satisfy its own input schema.
+          if (!entry.shape[key]!.safeParse(queryValue(entry.shape[key], text)).success) return [];
           const preset = entry.shape[key]!.safeParse(undefined);
           const isDefault = preset.success && preset.data !== undefined && paramText(preset.data) === text;
           return isDefault ? [] : [`${encodeURIComponent(spelled)}=${text}`];

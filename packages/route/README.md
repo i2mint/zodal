@@ -27,7 +27,7 @@ const route = useRoute(router);                 // or router.subscribe(...)
 - `mode: 'hash'` (default) or `'path'` with `base`.
 - `keys: { minFame: 'fame' }` on a route keeps an existing link's spelling.
 - `@zodal/route/react` needs React; with Preact or no framework use `router.subscribe`.
-- An empty string inside a list is lost.
+- An empty string inside a list is lost, and a `string | number` param reads as a string.
 - Schemas describe URL text: numbers, booleans, enums, strings and lists of them; use `z.coerce.date()` for dates. Transforms do not round-trip.
 
 ## Testing where Back lands

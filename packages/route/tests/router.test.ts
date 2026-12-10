@@ -230,3 +230,23 @@ describe('review cases', () => {
     expect(calls).toBe(1);
   });
 });
+
+describe('transforms and aliases', () => {
+  it('keeps a transformed param in the address', () => {
+    const history = createMemoryHistory('#/?tags=a,b');
+    const router = createRouter({
+      routes: { home: { path: '/', schema: z.object({ tags: z.string().default('').transform((s) => s.split(',').filter(Boolean)) }) } },
+      fallback: 'home',
+      history,
+    });
+    expect(history.url()).toBe('#/?tags=a,b');
+    expect((router.current() as any).tags).toEqual(['a', 'b']);
+  });
+
+  it('refuses two params with one URL key', () => {
+    const schema = z.object({ a: z.string().default(''), b: z.string().default('') });
+    expect(() =>
+      createRouter({ routes: { home: { path: '/', schema, keys: { a: 'b' } } }, fallback: 'home', history: createMemoryHistory() }),
+    ).toThrow('share one URL key');
+  });
+});
