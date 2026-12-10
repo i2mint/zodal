@@ -21,7 +21,7 @@ Lower-casing follows each runtime's Unicode version, so a few recently added let
 
 import math
 import re
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from functools import cmp_to_key
 
@@ -141,7 +141,39 @@ _TEXT_TESTS = {
 }
 
 
+_INSTANT_OPERATORS = frozenset(('eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'notIn'))
+
+
+def _to_instant(v):
+    """Epoch milliseconds of a date, a datetime or an ISO string (NaN when unreadable).
+
+    As in JavaScript, a date alone is midnight UTC and a time without a zone is local.
+    """
+    if isinstance(v, str):
+        try:
+            text = v[:-1] + '+00:00' if v.endswith('Z') else v
+            v = date.fromisoformat(text) if len(text) == 10 else datetime.fromisoformat(text)
+        except ValueError:
+            return math.nan
+    if isinstance(v, datetime):
+        return v.timestamp() * 1000
+    if isinstance(v, date):
+        return datetime(v.year, v.month, v.day, tzinfo=timezone.utc).timestamp() * 1000
+    return v
+
+
 def _evaluate(operator, field_value, value):
+    values = value if isinstance(value, list) else [value]
+    if (
+        operator in _INSTANT_OPERATORS
+        and not _is_nullish(field_value)
+        and any(isinstance(v, date) for v in (field_value, *values))
+    ):
+        field_value = _to_instant(field_value)
+        value = [_to_instant(v) for v in value] if isinstance(value, list) else _to_instant(value)
+        if operator in ('in', 'notIn'):
+            found = isinstance(value, list) and any(v == field_value for v in value)
+            return found if operator == 'in' else not found
     if operator in _ORDERINGS:
         if _is_nullish(field_value) or _is_nullish(value):
             return False

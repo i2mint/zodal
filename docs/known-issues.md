@@ -8,7 +8,7 @@
 
 ## Dates in filters
 
-**Change**: when the field or the filter value is a `Date`, `eq` `ne` `in` `notIn` and the comparisons compare instants, parsing a string on the other side (i2mint/zodal#171). A filter on two plain strings still compares them as strings.
+**Change**: when the field or the filter value is a `Date`, `eq` `ne` `in` `notIn` and the comparisons compare instants, parsing a string on the other side (i2mint/zodal#171). A filter on two plain strings still compares them as strings. `arrayContains` and `arrayContainsAny` still compare Dates by identity.
 
 ## Zod v4 Metadata Survival
 

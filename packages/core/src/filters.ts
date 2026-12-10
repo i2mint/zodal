@@ -49,16 +49,23 @@ function evaluateCondition<T extends Record<string, any>>(
 ): (item: T) => boolean {
   const { field, operator, value } = condition;
 
+  // Converted once, not per item.
+  const dateOperand = Array.isArray(value) ? value.some((v) => v instanceof Date) : value instanceof Date;
+  const instants: any = Array.isArray(value) ? value.map(toInstant) : toInstant(value);
+
   return (item: T) => {
     let fieldValue: any = item[field];
     let operand: any = value;
+    let dated = false;
     // A saved filter has been through JSON, where a Date is a string: with a Date on either
     // side, compare instants. Both sides become epoch milliseconds (NaN when unreadable). `null` stays `null`.
-    const values = Array.isArray(value) ? value : [value];
-    if (fieldValue != null && (fieldValue instanceof Date || values.some((v) => v instanceof Date))) {
+    if (fieldValue != null && (fieldValue instanceof Date || dateOperand)) {
+      dated = true;
       fieldValue = toInstant(fieldValue);
-      operand = Array.isArray(value) ? value.map(toInstant) : toInstant(value);
+      operand = instants;
     }
+    // `includes` finds NaN in a list; two unreadable dates are not the same instant.
+    const listed = (list: unknown[]) => (dated ? list.some((o) => o === fieldValue) : list.includes(fieldValue));
 
     // An ordering comparison with nothing on either side matches nothing, as in SQL.
     // JavaScript alone would read `null` as 0, so a missing duration would pass `lte 120`.
@@ -97,9 +104,9 @@ function evaluateCondition<T extends Record<string, any>>(
 
       // Set
       case 'in':
-        return Array.isArray(value) ? (operand as unknown[]).includes(fieldValue) : false;
+        return Array.isArray(value) ? listed(operand) : false;
       case 'notIn':
-        return Array.isArray(value) ? !(operand as unknown[]).includes(fieldValue) : true;
+        return Array.isArray(value) ? !listed(operand) : true;
 
       // Array
       case 'arrayContains':

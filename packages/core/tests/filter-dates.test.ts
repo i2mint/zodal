@@ -34,3 +34,11 @@ describe('Date values in filters (zodal#171)', () => {
     expect(ids({ field: 'at', operator: 'isNull', value: null })).toEqual(['none']);
   });
 });
+
+describe('unreadable dates in lists', () => {
+  it('does not find one unreadable date in another', () => {
+    expect(
+      filterToFunction({ field: 'a', operator: 'in', value: [new Date(mar), 'unknown'] })({ a: 'tbd' }),
+    ).toBe(false);
+  });
+});
