@@ -3,7 +3,7 @@
  * already shown is never pushed, and `leave` never leaves the app.
  */
 
-import { createCodec, type CodecOptions, type RouteOf, type RouteTarget, type Routes } from './codec.js';
+import { createCodec, type CodecOptions, type RouteOf, type RoutePatch, type RouteTarget, type Routes } from './codec.js';
 import { createBrowserHistory, type RouteHistory, type RouteMode } from './history.js';
 
 export interface RouterOptions<R extends Routes> {
@@ -30,8 +30,11 @@ export interface Router<R extends Routes> {
   /** Go somewhere (pushes). `replace` for a redirect. */
   navigate(target: RouteTarget<R> | RouteOf<R>, options?: { replace?: boolean }): void;
   /** Change params of the route shown (filters, search), replacing; optionally debounced. */
-  refine(patch: Record<string, unknown>, options?: { debounceMs?: number }): void;
-  /** Leave for the parent: Back when the entry below is ours, else replace with `parent`. */
+  refine(patch: RoutePatch<R>, options?: { debounceMs?: number }): void;
+  /**
+   * Leave for the parent: Back when the entry below is ours, else replace with `parent`. A
+   * browser's Back takes effect later, so do not `navigate` in the same tick.
+   */
   leave(parent: RouteTarget<R>): void;
   subscribe(listener: (route: RouteOf<R>) => void): () => void;
 }
@@ -64,14 +67,15 @@ export function createRouter<const R extends Routes>(options: RouterOptions<R>):
       clearTimeout: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>),
     },
   } = options;
-  const codecOptions: CodecOptions = { mode, base: base.replace(/\/+$/, '') };
+  const mount = base.replace(/^\/+|\/+$/g, '');
+  const codecOptions: CodecOptions = { mode, base: mount && `/${mount}` };
   const codec = createCodec(routes, fallback, codecOptions);
 
   const listeners = new Set<(route: RouteOf<R>) => void>();
   let cache: { url: string; route: RouteOf<R> } | undefined;
   let announced: string | undefined;
   let unsubscribe: (() => void) | undefined;
-  let pending: { patch: Record<string, unknown>; timer: unknown } | undefined;
+  let pending: { patch: RoutePatch<R>; from: string; timer: unknown } | undefined;
 
   const current = (): RouteOf<R> => {
     const url = history.url();
@@ -94,9 +98,13 @@ export function createRouter<const R extends Routes>(options: RouterOptions<R>):
 
   const announce = () => {
     if (history.url() === announced) return; // popstate and hashchange both report one Back
-    announced = history.url();
+    const url = history.url();
+    announced = url;
     const route = current();
-    [...listeners].forEach((listener) => listener(route));
+    for (const listener of [...listeners]) {
+      if (announced !== url) return; // a listener redirected: everyone has heard the newer route
+      listener(route);
+    }
   };
 
   const onExternalChange = () => {
@@ -124,10 +132,16 @@ export function createRouter<const R extends Routes>(options: RouterOptions<R>):
     format: codec.format,
     navigate,
     refine(patch, { debounceMs = 0 } = {}) {
-      const merged = { ...pending?.patch, ...patch };
+      const from = history.url();
+      const merged = { ...(pending?.from === from ? pending.patch : undefined), ...patch };
       cancelPending();
-      const apply = () => navigate({ ...current(), ...merged } as RouteOf<R>, { replace: true });
-      if (debounceMs > 0) pending = { patch: merged, timer: timers.setTimeout(apply, debounceMs) };
+      const apply = () => {
+        pending = undefined;
+        // The screen it refines may be gone, with nobody subscribed to notice.
+        if (history.url() !== from) return;
+        navigate({ ...current(), ...merged } as RouteOf<R>, { replace: true });
+      };
+      if (debounceMs > 0) pending = { patch: merged, from, timer: timers.setTimeout(apply, debounceMs) };
       else apply();
     },
     leave(parent) {
@@ -141,9 +155,11 @@ export function createRouter<const R extends Routes>(options: RouterOptions<R>):
         // The address may have moved while nobody was listening.
         announced = history.url();
       }
-      listeners.add(listener);
+      // Its own entry, so subscribing one function twice is two subscriptions.
+      const entry = (route: RouteOf<R>) => listener(route);
+      listeners.add(entry);
       return () => {
-        listeners.delete(listener);
+        listeners.delete(entry);
         if (listeners.size === 0) unsubscribe?.();
       };
     },

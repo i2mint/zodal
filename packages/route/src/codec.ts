@@ -12,6 +12,8 @@ export interface RouteSpec {
   path: string;
   /** Types and defaults of the params. A path param it does not list is a string. */
   schema?: z.ZodObject<any>;
+  /** URL spellings that differ from the param names: `{ minFame: 'fame' }`. */
+  keys?: Record<string, string>;
 }
 
 export type Routes = Record<string, RouteSpec>;
@@ -22,8 +24,10 @@ type PathNames<P> = P extends `${string}:${infer Rest}`
     : Rest
   : never;
 type PathStrings<S extends RouteSpec, Known> = { [K in Exclude<PathNames<S['path']>, keyof Known>]: string };
-type Output<S> = S extends { schema: infer Z extends z.ZodType } ? z.output<Z> : {};
-type Input<S> = S extends { schema: infer Z extends z.ZodType } ? z.input<Z> : {};
+// An empty `z.object({})` types as `Record<string, never>`, which would forbid even `name`.
+type Declared<T> = { [K in keyof T as string extends K ? never : K]: T[K] };
+type Output<S> = S extends { schema: infer Z extends z.ZodType } ? Declared<z.output<Z>> : {};
+type Input<S> = S extends { schema: infer Z extends z.ZodType } ? Declared<z.input<Z>> : {};
 
 /** A parsed route: its name and its params, defaults filled in. */
 export type RouteOf<R extends Routes> = {
@@ -34,6 +38,14 @@ export type RouteOf<R extends Routes> = {
 export type RouteTarget<R extends Routes> = {
   [K in keyof R]: { name: K } & Input<R[K]> & PathStrings<R[K], Input<R[K]>>;
 }[keyof R];
+
+type AllKeys<T> = T extends unknown ? keyof T : never;
+type ValueAt<T, K> = T extends unknown ? (K extends keyof T ? T[K] : never) : never;
+
+/** Params to change on the route shown. */
+export type RoutePatch<R extends Routes> = {
+  [K in Exclude<AllKeys<RouteTarget<R>>, 'name'>]?: ValueAt<RouteTarget<R>, K>;
+};
 
 export interface CodecOptions {
   /** `'hash'` writes `#/…`; `'path'` writes a path under `base`. */
@@ -55,9 +67,12 @@ const segmentsOf = (path: string) => path.split('/').filter(Boolean);
 function coerce(field: z.ZodType | undefined, text: string): unknown {
   if (!field) return text;
   const type = getZodBaseType(field);
-  if (type === 'number' || type === 'int') return text.trim() === '' || Number.isNaN(Number(text)) ? text : Number(text);
-  if (type === 'boolean') return text === 'true' ? true : text === 'false' ? false : text;
-  return text;
+  const asNumber = text.trim() === '' || Number.isNaN(Number(text)) ? text : Number(text);
+  const asBoolean = text === 'true' ? true : text === 'false' ? false : text;
+  if (type === 'number' || type === 'int') return asNumber;
+  if (type === 'boolean') return asBoolean;
+  // A union of literals and the like: the first reading the field accepts.
+  return [text, asNumber, asBoolean].find((v) => field.safeParse(v).success) ?? text;
 }
 
 const isList = (field: z.ZodType | undefined) => !!field && ['array', 'set'].includes(getZodBaseType(field));
@@ -104,7 +119,13 @@ export function createCodec<R extends Routes>(routes: R, fallback: keyof R & str
     if ('name' in shape || pathNames.includes('name')) {
       throw new Error(`route "${name}": a param cannot be called "name"`);
     }
-    return { name, spec, pattern, shape, pathNames, literals: pattern.length - pathNames.length };
+    const urlKey = (param: string) => spec.keys?.[param] ?? param;
+    const paramOf = new Map(
+      Object.keys(shape)
+        .filter((param) => !pathNames.includes(param))
+        .map((param) => [urlKey(param), param]),
+    );
+    return { name, spec, pattern, shape, pathNames, urlKey, paramOf, literals: pattern.length - pathNames.length };
   });
   // The most specific pattern wins: '/item/new' before '/item/:id', whatever the order declared.
   const bySpecificity = [...entries].sort((a, b) => b.literals - a.literals);
@@ -117,15 +138,22 @@ export function createCodec<R extends Routes>(routes: R, fallback: keyof R & str
     if (!entry.spec.schema) {
       return { name: entry.name, ...Object.fromEntries(entry.pathNames.map((k) => [k, params[k]])) } as RouteOf<R>;
     }
-    let result = entry.spec.schema.safeParse(params);
+    // Only what the schema lists: a `.strict()` schema must not trip on an untyped path param.
+    const listed = Object.fromEntries(Object.entries(params).filter(([k]) => k in entry.shape));
+    let result = entry.spec.schema.safeParse(listed);
     if (!result.success) {
       // A bad query param is dropped (its default applies); a bad path param is a bad URL.
-      const rest = { ...params };
+      const rest = { ...listed };
       for (const issue of result.error.issues) {
         const key = String(issue.path[0]);
         if (query.has(key)) delete rest[key];
       }
       result = entry.spec.schema.safeParse(rest);
+      // A check across several params that no single drop satisfies: reset the query.
+      if (!result.success) {
+        for (const key of query) delete rest[key];
+        result = entry.spec.schema.safeParse(rest);
+      }
     }
     if (!result.success) return undefined;
     const strings = Object.fromEntries(entry.pathNames.filter((k) => !(k in entry.shape)).map((k) => [k, params[k]]));
@@ -157,8 +185,9 @@ export function createCodec<R extends Routes>(routes: R, fallback: keyof R & str
       if (!entry) return fallbackRoute();
       const params: Record<string, unknown> = {};
       const query = new Set<string>();
-      for (const [key, raw] of pairs) {
-        if (!(key in entry.shape) || entry.pathNames.includes(key)) continue;
+      for (const [spelled, raw] of pairs) {
+        const key = entry.paramOf.get(spelled);
+        if (key === undefined) continue;
         params[key] = queryValue(entry.shape[key], raw);
         query.add(key);
       }
@@ -180,14 +209,17 @@ export function createCodec<R extends Routes>(routes: R, fallback: keyof R & str
         }
         return scalarText(value);
       });
-      const query = Object.keys(entry.shape)
-        .filter((key) => !entry.pathNames.includes(key) && params[key] !== undefined && params[key] !== null)
-        .sort()
-        .flatMap((key) => {
+      const query = [...entry.paramOf]
+        .sort(([a], [b]) => (a < b ? -1 : 1))
+        .flatMap(([spelled, key]) => {
+          // A value the schema rejects is left to its default, as it would be when parsed.
+          if (params[key] === undefined || params[key] === null || !entry.shape[key]!.safeParse(params[key]).success) {
+            return [];
+          }
           const text = paramText(params[key]);
           const preset = entry.shape[key]!.safeParse(undefined);
           const isDefault = preset.success && preset.data !== undefined && paramText(preset.data) === text;
-          return isDefault ? [] : [`${encodeURIComponent(key)}=${text}`];
+          return isDefault ? [] : [`${encodeURIComponent(spelled)}=${text}`];
         });
       const prefix = options.mode === 'hash' ? '#' : options.base;
       return `${prefix}/${path.join('/')}${query.length ? `?${query.join('&')}` : ''}`;
@@ -195,12 +227,13 @@ export function createCodec<R extends Routes>(routes: R, fallback: keyof R & str
 
     /**
      * May this URL be rewritten to its canonical spelling? Not when it holds something the table
-     * does not know (an OAuth `?code=`, a `#section` anchor): rewriting would destroy it.
+     * does not know (an unknown path, an OAuth `?code=`, a `#section` anchor): rewriting would
+     * destroy it.
      */
     mayRewrite(url: string): boolean {
       if (options.mode === 'hash' && url !== '' && url !== '#' && !url.startsWith('#/')) return false;
       const { entry, pairs } = match(url);
-      return pairs.every(([key]) => !!entry && key in entry.shape);
+      return !!entry && pairs.every(([key]) => entry.paramOf.has(key));
     },
   };
 }

@@ -27,7 +27,11 @@ export function createBrowserHistory(mode: RouteMode = 'hash'): RouteHistory {
       window.history.pushState(state, '', url);
       window.scrollTo(0, 0);
     },
-    replace: (state, url) => window.history.replaceState(state, '', url),
+    replace(state, url) {
+      // In path mode the fragment is not the router's: keep it while the page stays the same.
+      const samePage = mode === 'path' && url.split('?')[0] === window.location.pathname;
+      window.history.replaceState(state, '', samePage ? url + window.location.hash : url);
+    },
     back: () => window.history.back(),
     subscribe(listener) {
       window.addEventListener('popstate', listener);

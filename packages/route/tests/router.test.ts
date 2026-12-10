@@ -155,3 +155,78 @@ describe('subscribers', () => {
     act(() => root.unmount());
   });
 });
+
+describe('review cases', () => {
+  const extra = {
+    home: { path: '/' },
+    other: { path: '/b' },
+    wizard: { path: '/w', schema: z.object({ step: z.union([z.literal(1), z.literal(2)]).default(1) }) },
+    cast: { path: '/cast', schema: z.object({ minFame: z.number().default(0) }), keys: { minFame: 'fame' } },
+    range: {
+      path: '/r',
+      schema: z
+        .object({ a: z.number().default(0), b: z.number().default(9) })
+        .refine((v) => v.a <= v.b),
+    },
+    doc: { path: '/doc/:id', schema: z.object({}).strict() },
+  } as const;
+  const build = (initial: string, base?: string) => {
+    const history = createMemoryHistory(initial);
+    const router = createRouter({ routes: extra, fallback: 'home', history, ...(base ? { mode: 'path', base } : {}) });
+    return { history, router };
+  };
+
+  it('reads literal unions, aliased keys, strict schemas and cross-param checks', () => {
+    const { router } = build('#/');
+    expect(router.parse('#/w?step=2')).toEqual({ name: 'wizard', step: 2 });
+    expect(router.parse('#/cast?fame=3')).toEqual({ name: 'cast', minFame: 3 });
+    expect(router.format({ name: 'cast', minFame: 3 })).toBe('#/cast?fame=3');
+    expect(router.parse('#/r?a=5&b=1')).toEqual({ name: 'range', a: 0, b: 9 });
+    expect(router.parse('#/doc/x')).toEqual({ name: 'doc', id: 'x' });
+    expect(router.format({ name: 'doc', id: 'x' })).toBe('#/doc/x');
+  });
+
+  it('never rewrites an address it does not know', () => {
+    expect(build('#/v2-screen').history.url()).toBe('#/v2-screen');
+    expect(build('/elsewhere/page', 'apps/x').history.url()).toBe('/elsewhere/page');
+    expect(build('/apps/x/b', 'apps/x').router.current().name).toBe('other');
+  });
+
+  it('writes no value the schema rejects, and types the patch', () => {
+    const { history, router } = build('#/cast');
+    router.refine({ minFame: Number.NaN });
+    expect(history.url()).toBe('#/cast');
+    // @ts-expect-error a misspelled param
+    router.refine({ minFmae: 1 });
+  });
+
+  it('gives later listeners the redirected route last', () => {
+    const { router } = build('#/');
+    const seen: string[] = [];
+    router.subscribe((r) => r.name === 'wizard' && router.navigate({ name: 'other' }, { replace: true }));
+    router.subscribe((r) => seen.push(r.name));
+    router.navigate({ name: 'wizard' });
+    expect(seen).toEqual(['other']);
+  });
+
+  it('drops a debounced refinement after Back even with nobody subscribed', () => {
+    vi.useFakeTimers();
+    const { history, router } = build('#/');
+    router.navigate({ name: 'cast' });
+    router.refine({ minFame: 2 }, { debounceMs: 50 });
+    history.back();
+    vi.advanceTimersByTime(50);
+    expect(history.entries()).toEqual(['#/', '#/cast']);
+    expect(history.url()).toBe('#/');
+  });
+
+  it('keeps two subscriptions of one function apart', () => {
+    const { router } = build('#/');
+    let calls = 0;
+    const listener = () => void calls++;
+    router.subscribe(listener);
+    router.subscribe(listener)();
+    router.navigate({ name: 'other' });
+    expect(calls).toBe(1);
+  });
+});

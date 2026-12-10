@@ -4,4 +4,4 @@ export { createRouter } from './router.js';
 export type { Router, RouterOptions } from './router.js';
 export { createBrowserHistory, createMemoryHistory } from './history.js';
 export type { RouteHistory, MemoryHistory, RouteMode } from './history.js';
-export type { RouteSpec, Routes, RouteOf, RouteTarget } from './codec.js';
+export type { RouteSpec, Routes, RouteOf, RouteTarget, RoutePatch } from './codec.js';
