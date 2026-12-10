@@ -1,5 +1,11 @@
 # Known Issues & Limitations
 
+## Ordering filters and missing values (behaviour change)
+
+**Change**: `gt` / `gte` / `lt` / `lte` never match a `null` or missing field, nor a `null` filter value (i2mint/zodal#158). Before, JavaScript read `null` as `0`, so a missing duration passed `lte 120`.
+
+**Note**: `not` is plain negation, so `not gt 30` keeps the items with no value; SQL, and a server adapter pushing it down as `lte 30`, drop them.
+
 ## Zod v4 Metadata Survival
 
 **Issue**: `.meta()` on a Zod schema returns a new instance. Wrapping with `.optional()`, `.nullable()`, `.refine()`, or `.transform()` creates yet another instance that doesn't carry the metadata.

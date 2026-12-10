@@ -37,6 +37,9 @@ export function filterToFunction<T extends Record<string, any>>(
   return evaluateCondition(filter as FilterCondition);
 }
 
+const isOrdering = (operator: FilterCondition['operator']): boolean =>
+  operator === 'gt' || operator === 'gte' || operator === 'lt' || operator === 'lte';
+
 function evaluateCondition<T extends Record<string, any>>(
   condition: FilterCondition,
 ): (item: T) => boolean {
@@ -44,6 +47,10 @@ function evaluateCondition<T extends Record<string, any>>(
 
   return (item: T) => {
     const fieldValue = item[field];
+
+    // An ordering comparison with nothing on either side matches nothing, as in SQL.
+    // JavaScript alone would read `null` as 0, so a missing duration would pass `lte 120`.
+    if (isOrdering(operator) && (fieldValue == null || value == null)) return false;
 
     switch (operator) {
       // Equality
