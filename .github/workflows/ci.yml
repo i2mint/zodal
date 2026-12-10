@@ -48,6 +48,15 @@ jobs:
       - name: Integration tests
         run: pnpm test:integration
 
+      # The Python port of the query language answers the same fixture (zodal#159).
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Python query parity
+        working-directory: python
+        run: pip install pytest && pytest -q
+
       # Every publishable package declares a licence and ships a LICENSE file (zodal#119).
       - name: Licences
         run: node scripts/check-licences.mjs

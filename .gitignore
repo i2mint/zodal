@@ -67,3 +67,4 @@ prompts/temp/
 
 # ignore local docs
 docs/local/
+__pycache__/

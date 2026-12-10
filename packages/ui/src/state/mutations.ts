@@ -6,7 +6,9 @@
  * - `'optimistic'`: show at once, marked pending; send; replace with the provider's answer, or
  *   take the change back, mark the mutation failed and report it with a `retry`.
  * - `'undoable'`: show at once and offer Undo for `undoSeconds`; send only after the window (or
- *   on `flush()`, e.g. from `pagehide`). An undone mutation sends nothing.
+ *   on `flush()`, e.g. from `pagehide`). An undone mutation sends nothing. The `scheduled`
+ *   feedback's `hold(on)` pauses the window, so a toast that pauses on hover, focus or a hidden
+ *   tab (WCAG 2.2.1) never offers Undo after the send.
  *
  * Headless and framework-free: it reads and writes a {@link CollectionState} through `get`/`set`
  * (Zustand's shape). How it stays correct:
@@ -42,7 +44,19 @@ export interface PendingMutation {
 
 /** What a host is told about a mutation's life. */
 export type MutationFeedback =
-  | { kind: 'scheduled'; mutation: PendingMutation; seconds: number; undo: () => boolean }
+  | {
+      kind: 'scheduled';
+      mutation: PendingMutation;
+      seconds: number;
+      undo: () => boolean;
+      /**
+       * `true` stops the window's clock, `false` restarts it with what was left (at least
+       * `undoResumeMinSeconds`). One flag, not a count: combine several pause reasons before
+       * calling. A window left held is not sent until released, `flush()` or `undo`. Returns
+       * `false` once the window is over.
+       */
+      hold: (on: boolean) => boolean;
+    }
   | { kind: 'committed'; mutation: PendingMutation }
   | { kind: 'undone'; mutation: PendingMutation }
   | { kind: 'failed'; mutation: PendingMutation; error: unknown; retry: () => Promise<void> };
@@ -52,6 +66,11 @@ export interface MutationOptions {
   mode?: MutationMode;
   /** Undo window for `undoable`, in seconds. Default: 5 (a function may vary it per mutation). */
   undoSeconds?: number | ((kind: MutationKind, itemId: string) => number);
+  /**
+   * The least time left after a held window resumes, in seconds. Default: 4. Keep it no shorter
+   * than the toast's own minimum (undo-toast: `advise(...).resumeMinMs / 1000`).
+   */
+  undoResumeMinSeconds?: number;
   /** Told of every scheduled, committed, undone and failed mutation. */
   onFeedback?: (feedback: MutationFeedback) => void;
   /**
@@ -61,8 +80,8 @@ export interface MutationOptions {
   newId?: () => string;
   /** Field holding the item id. Default: `'id'`. */
   idField?: string;
-  /** Timers, for tests. Default: global `setTimeout` / `clearTimeout`. */
-  timers?: { setTimeout(fn: () => void, ms: number): unknown; clearTimeout(handle: unknown): void };
+  /** Timers, for tests. Default: global `setTimeout` / `clearTimeout` / `Date.now`. */
+  timers?: { setTimeout(fn: () => void, ms: number): unknown; clearTimeout(handle: unknown): void; now?(): number };
 }
 
 /** A per-call override. */
@@ -101,6 +120,7 @@ export function createMutations<T extends Record<string, any>>(
   const {
     mode: defaultMode = 'pessimistic',
     undoSeconds = 5,
+    undoResumeMinSeconds = 4,
     onFeedback = () => {},
     newId = defaultNewId,
     idField = 'id',
@@ -110,13 +130,15 @@ export function createMutations<T extends Record<string, any>>(
     },
   } = options;
   const idOf = (item: T) => String(item[idField]);
+  const now = () => timers.now?.() ?? Date.now();
+  const resumeMinMs = Number.isFinite(undoResumeMinSeconds) ? Math.max(0, undoResumeMinSeconds) * 1000 : 4000;
   let mutationSeq = 0;
   /** Per-item send queues (entries removed once idle). */
   const chains = new Map<string, Promise<unknown>>();
   /** Unsettled mutations' list transforms, in call order (re-applied after a refetch). */
   const overlays = new Map<string, (items: T[]) => T[]>();
   /** Undoable mutations in their window: release (send now) or cancel (undo). */
-  const windows = new Map<string, { release: () => void; cancel: () => void; timer: unknown; itemId: string }>();
+  const windows = new Map<string, { release: () => void; cancel: () => void; hold: (on: boolean) => void; itemId: string }>();
 
   const feedback = (f: MutationFeedback) => {
     try {
@@ -231,21 +253,47 @@ export function createMutations<T extends Record<string, any>>(
       release = () => resolve(true);
       cancel = () => resolve(false);
     });
-    const timer = timers.setTimeout(() => windows.get(id)?.release(), seconds * 1000);
+    let remaining = seconds * 1000;
+    let startedAt = 0;
+    let timer: unknown;
+    let held = false;
+    const start = () => {
+      startedAt = now();
+      timer = timers.setTimeout(() => windows.get(id)?.release(), remaining);
+    };
+    const close = () => {
+      timers.clearTimeout(timer);
+      windows.delete(id);
+    };
+    start();
     windows.set(id, {
       itemId: spec.itemId,
-      timer,
+      hold: (flag) => {
+        const on = Boolean(flag);
+        if (on === held) return;
+        held = on;
+        if (on) {
+          timers.clearTimeout(timer);
+          remaining = Math.max(0, remaining - (now() - startedAt));
+        } else {
+          remaining = Math.max(remaining, resumeMinMs);
+          start();
+        }
+      },
       release: () => {
-        timers.clearTimeout(timer);
-        windows.delete(id);
+        close();
         release();
       },
       cancel: () => {
-        timers.clearTimeout(timer);
-        windows.delete(id);
+        close();
         cancel();
       },
     });
+    const hold = (on: boolean): boolean => {
+      const w = windows.get(id);
+      w?.hold(on);
+      return w !== undefined;
+    };
     const undo = (): boolean => {
       const w = windows.get(id);
       if (!w) return false; // already sent: too late to undo
@@ -260,7 +308,7 @@ export function createMutations<T extends Record<string, any>>(
       }
       return true;
     };
-    feedback({ kind: 'scheduled', mutation: mutation('scheduled'), seconds, undo });
+    feedback({ kind: 'scheduled', mutation: mutation('scheduled'), seconds, undo, hold });
     return quiet(enqueue(spec.itemId, async () => ((await window) ? send() : undefined)));
   }
 

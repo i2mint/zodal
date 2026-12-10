@@ -1,5 +1,5 @@
 /** Mutation modes (zodal#110), as the issue's acceptance states them. */
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { z } from 'zod';
 import { defineCollection } from '@zodal/core';
 import { createInMemoryProvider } from '@zodal/store';
@@ -209,5 +209,69 @@ describe('review fixes (zodal#110)', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('a held Undo window (zodal#146)', () => {
+  const scheduled = async (opts: Parameters<typeof createZustandStoreSlice>[2] = {}) => {
+    vi.useFakeTimers();
+    const inner = createInMemoryProvider<Row>([{ id: '1', name: 'old' }]);
+    const send = vi.fn(inner.delete);
+    let offer!: Extract<MutationFeedback, { kind: 'scheduled' }>;
+    const h = harness({ ...inner, delete: send }, {
+      mode: 'undoable',
+      undoSeconds: 10,
+      onFeedback: (f) => {
+        if (f.kind === 'scheduled') offer = f;
+      },
+      ...opts,
+    });
+    await h.state.fetchData();
+    void h.state.deleteItem('1');
+    return { h, send, offer };
+  };
+  const wait = (seconds: number) => vi.advanceTimersByTimeAsync(seconds * 1000);
+  afterEach(() => vi.useRealTimers());
+
+  it('sends nothing while held, then waits only what was left', async () => {
+    const { send, offer } = await scheduled();
+    await wait(3);
+    expect(offer.hold(true)).toBe(true);
+    await wait(60);
+    expect(send).not.toHaveBeenCalled();
+    offer.hold(false);
+    await wait(6.9);
+    expect(send).not.toHaveBeenCalled();
+    await wait(0.2);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(offer.hold(true)).toBe(false);
+  });
+
+  it('resumes with a few seconds left at least, and repeated calls do not shift the clock', async () => {
+    const { send, offer } = await scheduled({ undoResumeMinSeconds: 4 });
+    await wait(9);
+    offer.hold(true);
+    offer.hold(true);
+    offer.hold(false);
+    await wait(2);
+    offer.hold(false);
+    await wait(1.9);
+    expect(send).not.toHaveBeenCalled();
+    await wait(0.2);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('can still be undone while held, and flush sends a held window', async () => {
+    const first = await scheduled();
+    first.offer.hold(true);
+    expect(first.offer.undo()).toBe(true);
+    await wait(60);
+    expect(first.send).not.toHaveBeenCalled();
+    expect(first.h.state.items).toHaveLength(1);
+
+    const second = await scheduled();
+    second.offer.hold(true);
+    await second.h.state.flushMutations();
+    expect(second.send).toHaveBeenCalledTimes(1);
   });
 });

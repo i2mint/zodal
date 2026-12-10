@@ -1,0 +1,927 @@
+{
+ "rows": [
+  {
+   "id": "a",
+   "title": "Alpha",
+   "d": 90,
+   "tags": [
+    "x",
+    "y"
+   ],
+   "done": true,
+   "rating": 1
+  },
+  {
+   "id": "b",
+   "title": "beta",
+   "d": null,
+   "tags": [],
+   "done": false,
+   "rating": "1"
+  },
+  {
+   "id": "c",
+   "title": "Gamma Ray",
+   "d": 200,
+   "tags": [
+    "y"
+   ],
+   "done": true,
+   "rating": true
+  },
+  {
+   "id": "d",
+   "title": "delta",
+   "d": 0,
+   "rating": null
+  },
+  {
+   "id": "e",
+   "title": "ΟΔΟΣ",
+   "d": 120,
+   "tags": [
+    "z"
+   ],
+   "rating": 10
+  },
+  {
+   "id": "f",
+   "title": " private",
+   "d": "30",
+   "tags": null,
+   "rating": 2
+  },
+  {
+   "id": "g",
+   "title": "🎵 note",
+   "d": 120,
+   "rating": "abc"
+  },
+  {
+   "id": "h",
+   "big": 9007199254740992,
+   "list": [
+    1,
+    true
+   ],
+   "pad": "\u001c5"
+  },
+  {
+   "id": "i",
+   "big": 9007199254740992,
+   "list": [
+    1e-7
+   ],
+   "pad": "﻿5"
+  }
+ ],
+ "cases": [
+  {
+   "name": "lte skips null and absent",
+   "params": {
+    "filter": {
+     "field": "d",
+     "operator": "lte",
+     "value": 120
+    }
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "d",
+     "e",
+     "f",
+     "g"
+    ],
+    "total": 5
+   }
+  },
+  {
+   "name": "gte zero",
+   "params": {
+    "filter": {
+     "field": "d",
+     "operator": "gte",
+     "value": 0
+    }
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "c",
+     "d",
+     "e",
+     "f",
+     "g"
+    ],
+    "total": 6
+   }
+  },
+  {
+   "name": "null filter value matches nothing",
+   "params": {
+    "filter": {
+     "field": "d",
+     "operator": "gt",
+     "value": null
+    }
+   },
+   "expected": {
+    "ids": [],
+    "total": 0
+   }
+  },
+  {
+   "name": "not of gt keeps the nulls",
+   "params": {
+    "filter": {
+     "not": {
+      "field": "d",
+      "operator": "gt",
+      "value": 100
+     }
+    }
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "b",
+     "d",
+     "f",
+     "h",
+     "i"
+    ],
+    "total": 6
+   }
+  },
+  {
+   "name": "string field against number coerces",
+   "params": {
+    "filter": {
+     "field": "d",
+     "operator": "lt",
+     "value": 50
+    }
+   },
+   "expected": {
+    "ids": [
+     "d",
+     "f"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "string against string compares text",
+   "params": {
+    "filter": {
+     "field": "rating",
+     "operator": "gt",
+     "value": "1"
+    }
+   },
+   "expected": {
+    "ids": [
+     "e",
+     "f",
+     "g"
+    ],
+    "total": 3
+   }
+  },
+  {
+   "name": "eq number is not string or bool",
+   "params": {
+    "filter": {
+     "field": "rating",
+     "operator": "eq",
+     "value": 1
+    }
+   },
+   "expected": {
+    "ids": [
+     "a"
+    ],
+    "total": 1
+   }
+  },
+  {
+   "name": "eq bool is not number",
+   "params": {
+    "filter": {
+     "field": "rating",
+     "operator": "eq",
+     "value": true
+    }
+   },
+   "expected": {
+    "ids": [
+     "c"
+    ],
+    "total": 1
+   }
+  },
+  {
+   "name": "eq 120 matches 120.0",
+   "params": {
+    "filter": {
+     "field": "d",
+     "operator": "eq",
+     "value": 120
+    }
+   },
+   "expected": {
+    "ids": [
+     "e",
+     "g"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "eq null matches a present null only",
+   "params": {
+    "filter": {
+     "field": "rating",
+     "operator": "eq",
+     "value": null
+    }
+   },
+   "expected": {
+    "ids": [
+     "d"
+    ],
+    "total": 1
+   }
+  },
+  {
+   "name": "eq an array never matches",
+   "params": {
+    "filter": {
+     "field": "tags",
+     "operator": "eq",
+     "value": []
+    }
+   },
+   "expected": {
+    "ids": [],
+    "total": 0
+   }
+  },
+  {
+   "name": "ne",
+   "params": {
+    "filter": {
+     "field": "done",
+     "operator": "ne",
+     "value": true
+    }
+   },
+   "expected": {
+    "ids": [
+     "b",
+     "d",
+     "e",
+     "f",
+     "g",
+     "h",
+     "i"
+    ],
+    "total": 7
+   }
+  },
+  {
+   "name": "in",
+   "params": {
+    "filter": {
+     "field": "rating",
+     "operator": "in",
+     "value": [
+      1,
+      10
+     ]
+    }
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "e"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "in null does not match an absent field",
+   "params": {
+    "filter": {
+     "field": "tags",
+     "operator": "in",
+     "value": [
+      null
+     ]
+    }
+   },
+   "expected": {
+    "ids": [
+     "f"
+    ],
+    "total": 1
+   }
+  },
+  {
+   "name": "notIn",
+   "params": {
+    "filter": {
+     "field": "rating",
+     "operator": "notIn",
+     "value": [
+      1,
+      true
+     ]
+    }
+   },
+   "expected": {
+    "ids": [
+     "b",
+     "d",
+     "e",
+     "f",
+     "g",
+     "h",
+     "i"
+    ],
+    "total": 7
+   }
+  },
+  {
+   "name": "in a non-array",
+   "params": {
+    "filter": {
+     "field": "rating",
+     "operator": "in",
+     "value": 1
+    }
+   },
+   "expected": {
+    "ids": [],
+    "total": 0
+   }
+  },
+  {
+   "name": "contains ignores case",
+   "params": {
+    "filter": {
+     "field": "title",
+     "operator": "contains",
+     "value": "AY"
+    }
+   },
+   "expected": {
+    "ids": [
+     "c"
+    ],
+    "total": 1
+   }
+  },
+  {
+   "name": "startsWith",
+   "params": {
+    "filter": {
+     "field": "title",
+     "operator": "startsWith",
+     "value": "be"
+    }
+   },
+   "expected": {
+    "ids": [
+     "b"
+    ],
+    "total": 1
+   }
+  },
+  {
+   "name": "endsWith with final sigma",
+   "params": {
+    "filter": {
+     "field": "title",
+     "operator": "endsWith",
+     "value": "ς"
+    }
+   },
+   "expected": {
+    "ids": [
+     "e"
+    ],
+    "total": 1
+   }
+  },
+  {
+   "name": "arrayContains",
+   "params": {
+    "filter": {
+     "field": "tags",
+     "operator": "arrayContains",
+     "value": "y"
+    }
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "c"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "arrayContainsAny",
+   "params": {
+    "filter": {
+     "field": "tags",
+     "operator": "arrayContainsAny",
+     "value": [
+      "x",
+      "z"
+     ]
+    }
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "e"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "isNull covers absent",
+   "params": {
+    "filter": {
+     "field": "tags",
+     "operator": "isNull",
+     "value": null
+    }
+   },
+   "expected": {
+    "ids": [
+     "d",
+     "f",
+     "g",
+     "h",
+     "i"
+    ],
+    "total": 5
+   }
+  },
+  {
+   "name": "isNotNull",
+   "params": {
+    "filter": {
+     "field": "d",
+     "operator": "isNotNull",
+     "value": null
+    }
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "c",
+     "d",
+     "e",
+     "f",
+     "g"
+    ],
+    "total": 6
+   }
+  },
+  {
+   "name": "unknown operator",
+   "params": {
+    "filter": {
+     "field": "d",
+     "operator": "between",
+     "value": [
+      1,
+      2
+     ]
+    }
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "b",
+     "c",
+     "d",
+     "e",
+     "f",
+     "g",
+     "h",
+     "i"
+    ],
+    "total": 9
+   }
+  },
+  {
+   "name": "and or",
+   "params": {
+    "filter": {
+     "and": [
+      {
+       "field": "done",
+       "operator": "isNotNull",
+       "value": null
+      },
+      {
+       "or": [
+        {
+         "field": "d",
+         "operator": "gt",
+         "value": 100
+        },
+        {
+         "field": "title",
+         "operator": "contains",
+         "value": "a"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "b",
+     "c"
+    ],
+    "total": 3
+   }
+  },
+  {
+   "name": "empty and, empty or",
+   "params": {
+    "filter": {
+     "or": [
+      {
+       "and": []
+      },
+      {
+       "or": []
+      }
+     ]
+    }
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "b",
+     "c",
+     "d",
+     "e",
+     "f",
+     "g",
+     "h",
+     "i"
+    ],
+    "total": 9
+   }
+  },
+  {
+   "name": "search all strings",
+   "params": {
+    "search": "a"
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "b",
+     "c",
+     "d",
+     "f",
+     "g"
+    ],
+    "total": 6
+   }
+  },
+  {
+   "name": "search with filter",
+   "params": {
+    "search": "ta",
+    "filter": {
+     "field": "d",
+     "operator": "isNotNull",
+     "value": null
+    }
+   },
+   "expected": {
+    "ids": [
+     "d"
+    ],
+    "total": 1
+   }
+  },
+  {
+   "name": "sort mixed types",
+   "params": {
+    "sort": [
+     {
+      "id": "rating",
+      "desc": false
+     }
+    ]
+   },
+   "expected": {
+    "ids": [
+     "d",
+     "h",
+     "i",
+     "a",
+     "f",
+     "e",
+     "b",
+     "g",
+     "c"
+    ],
+    "total": 9
+   }
+  },
+  {
+   "name": "sort desc then by title",
+   "params": {
+    "sort": [
+     {
+      "id": "d",
+      "desc": true
+     },
+     {
+      "id": "title",
+      "desc": false
+     }
+    ]
+   },
+   "expected": {
+    "ids": [
+     "f",
+     "c",
+     "e",
+     "g",
+     "a",
+     "d",
+     "h",
+     "i",
+     "b"
+    ],
+    "total": 9
+   }
+  },
+  {
+   "name": "sort by title by code unit",
+   "params": {
+    "sort": [
+     {
+      "id": "title",
+      "desc": false
+     }
+    ]
+   },
+   "expected": {
+    "ids": [
+     "h",
+     "i",
+     "a",
+     "b",
+     "d",
+     "c",
+     "e",
+     "g",
+     "f"
+    ],
+    "total": 9
+   }
+  },
+  {
+   "name": "sort booleans, absent first",
+   "params": {
+    "sort": [
+     {
+      "id": "done",
+      "desc": false
+     }
+    ]
+   },
+   "expected": {
+    "ids": [
+     "d",
+     "e",
+     "f",
+     "g",
+     "h",
+     "i",
+     "b",
+     "a",
+     "c"
+    ],
+    "total": 9
+   }
+  },
+  {
+   "name": "paginate after sort",
+   "params": {
+    "sort": [
+     {
+      "id": "title",
+      "desc": false
+     }
+    ],
+    "pagination": {
+     "page": 2,
+     "pageSize": 3
+    }
+   },
+   "expected": {
+    "ids": [
+     "b",
+     "d",
+     "c"
+    ],
+    "total": 9
+   }
+  },
+  {
+   "name": "page past the end",
+   "params": {
+    "pagination": {
+     "page": 9,
+     "pageSize": 3
+    }
+   },
+   "expected": {
+    "ids": [],
+    "total": 9
+   }
+  },
+  {
+   "name": "eq with no value matches an absent field",
+   "params": {
+    "filter": {
+     "field": "big",
+     "operator": "eq"
+    }
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "b",
+     "c",
+     "d",
+     "e",
+     "f",
+     "g"
+    ],
+    "total": 7
+   }
+  },
+  {
+   "name": "ne with no value",
+   "params": {
+    "filter": {
+     "field": "big",
+     "operator": "ne"
+    }
+   },
+   "expected": {
+    "ids": [
+     "h",
+     "i"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "arrayContains with no value",
+   "params": {
+    "filter": {
+     "field": "list",
+     "operator": "arrayContains"
+    }
+   },
+   "expected": {
+    "ids": [],
+    "total": 0
+   }
+  },
+  {
+   "name": "integers beyond 2^53 are doubles",
+   "params": {
+    "filter": {
+     "field": "big",
+     "operator": "eq",
+     "value": 9007199254740992
+    }
+   },
+   "expected": {
+    "ids": [
+     "h",
+     "i"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "big integers tie when sorted",
+   "params": {
+    "filter": {
+     "field": "big",
+     "operator": "isNotNull"
+    },
+    "sort": [
+     {
+      "id": "big",
+      "desc": true
+     }
+    ]
+   },
+   "expected": {
+    "ids": [
+     "h",
+     "i"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "a list reads as JavaScript text",
+   "params": {
+    "filter": {
+     "field": "list",
+     "operator": "lte",
+     "value": "1,true"
+    }
+   },
+   "expected": {
+    "ids": [
+     "h"
+    ],
+    "total": 1
+   }
+  },
+  {
+   "name": "a small float in a list",
+   "params": {
+    "filter": {
+     "field": "list",
+     "operator": "lte",
+     "value": "1e-7"
+    }
+   },
+   "expected": {
+    "ids": [
+     "h",
+     "i"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "only JavaScript whitespace is trimmed",
+   "params": {
+    "filter": {
+     "field": "pad",
+     "operator": "gte",
+     "value": 0
+    }
+   },
+   "expected": {
+    "ids": [
+     "i"
+    ],
+    "total": 1
+   }
+  },
+  {
+   "name": "fractional page",
+   "params": {
+    "pagination": {
+     "page": 1.5,
+     "pageSize": 2
+    }
+   },
+   "expected": {
+    "ids": [
+     "b",
+     "c"
+    ],
+    "total": 9
+   }
+  },
+  {
+   "name": "empty pagination",
+   "params": {
+    "pagination": {}
+   },
+   "expected": {
+    "ids": [],
+    "total": 9
+   }
+  }
+ ]
+}
