@@ -56,6 +56,23 @@
    "title": "🎵 note",
    "d": 120,
    "rating": "abc"
+  },
+  {
+   "id": "h",
+   "big": 9007199254740992,
+   "list": [
+    1,
+    true
+   ],
+   "pad": "\u001c5"
+  },
+  {
+   "id": "i",
+   "big": 9007199254740992,
+   "list": [
+    1e-7
+   ],
+   "pad": "﻿5"
   }
  ],
  "cases": [
@@ -130,9 +147,11 @@
      "a",
      "b",
      "d",
-     "f"
+     "f",
+     "h",
+     "i"
     ],
-    "total": 4
+    "total": 6
    }
   },
   {
@@ -264,9 +283,11 @@
      "d",
      "e",
      "f",
-     "g"
+     "g",
+     "h",
+     "i"
     ],
-    "total": 5
+    "total": 7
    }
   },
   {
@@ -325,9 +346,11 @@
      "d",
      "e",
      "f",
-     "g"
+     "g",
+     "h",
+     "i"
     ],
-    "total": 5
+    "total": 7
    }
   },
   {
@@ -442,9 +465,11 @@
     "ids": [
      "d",
      "f",
-     "g"
+     "g",
+     "h",
+     "i"
     ],
-    "total": 3
+    "total": 5
    }
   },
   {
@@ -488,9 +513,11 @@
      "d",
      "e",
      "f",
-     "g"
+     "g",
+     "h",
+     "i"
     ],
-    "total": 7
+    "total": 9
    }
   },
   {
@@ -551,9 +578,11 @@
      "d",
      "e",
      "f",
-     "g"
+     "g",
+     "h",
+     "i"
     ],
-    "total": 7
+    "total": 9
    }
   },
   {
@@ -603,6 +632,8 @@
    "expected": {
     "ids": [
      "d",
+     "h",
+     "i",
      "a",
      "f",
      "e",
@@ -610,7 +641,7 @@
      "g",
      "c"
     ],
-    "total": 7
+    "total": 9
    }
   },
   {
@@ -635,9 +666,11 @@
      "g",
      "a",
      "d",
+     "h",
+     "i",
      "b"
     ],
-    "total": 7
+    "total": 9
    }
   },
   {
@@ -652,6 +685,8 @@
    },
    "expected": {
     "ids": [
+     "h",
+     "i",
      "a",
      "b",
      "d",
@@ -660,7 +695,7 @@
      "g",
      "f"
     ],
-    "total": 7
+    "total": 9
    }
   },
   {
@@ -679,11 +714,13 @@
      "e",
      "f",
      "g",
+     "h",
+     "i",
      "b",
      "a",
      "c"
     ],
-    "total": 7
+    "total": 9
    }
   },
   {
@@ -702,11 +739,11 @@
    },
    "expected": {
     "ids": [
-     "c",
-     "e",
-     "g"
+     "b",
+     "d",
+     "c"
     ],
-    "total": 7
+    "total": 9
    }
   },
   {
@@ -719,7 +756,171 @@
    },
    "expected": {
     "ids": [],
+    "total": 9
+   }
+  },
+  {
+   "name": "eq with no value matches an absent field",
+   "params": {
+    "filter": {
+     "field": "big",
+     "operator": "eq"
+    }
+   },
+   "expected": {
+    "ids": [
+     "a",
+     "b",
+     "c",
+     "d",
+     "e",
+     "f",
+     "g"
+    ],
     "total": 7
+   }
+  },
+  {
+   "name": "ne with no value",
+   "params": {
+    "filter": {
+     "field": "big",
+     "operator": "ne"
+    }
+   },
+   "expected": {
+    "ids": [
+     "h",
+     "i"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "arrayContains with no value",
+   "params": {
+    "filter": {
+     "field": "list",
+     "operator": "arrayContains"
+    }
+   },
+   "expected": {
+    "ids": [],
+    "total": 0
+   }
+  },
+  {
+   "name": "integers beyond 2^53 are doubles",
+   "params": {
+    "filter": {
+     "field": "big",
+     "operator": "eq",
+     "value": 9007199254740992
+    }
+   },
+   "expected": {
+    "ids": [
+     "h",
+     "i"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "big integers tie when sorted",
+   "params": {
+    "filter": {
+     "field": "big",
+     "operator": "isNotNull"
+    },
+    "sort": [
+     {
+      "id": "big",
+      "desc": true
+     }
+    ]
+   },
+   "expected": {
+    "ids": [
+     "h",
+     "i"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "a list reads as JavaScript text",
+   "params": {
+    "filter": {
+     "field": "list",
+     "operator": "lte",
+     "value": "1,true"
+    }
+   },
+   "expected": {
+    "ids": [
+     "h"
+    ],
+    "total": 1
+   }
+  },
+  {
+   "name": "a small float in a list",
+   "params": {
+    "filter": {
+     "field": "list",
+     "operator": "lte",
+     "value": "1e-7"
+    }
+   },
+   "expected": {
+    "ids": [
+     "h",
+     "i"
+    ],
+    "total": 2
+   }
+  },
+  {
+   "name": "only JavaScript whitespace is trimmed",
+   "params": {
+    "filter": {
+     "field": "pad",
+     "operator": "gte",
+     "value": 0
+    }
+   },
+   "expected": {
+    "ids": [
+     "i"
+    ],
+    "total": 1
+   }
+  },
+  {
+   "name": "fractional page",
+   "params": {
+    "pagination": {
+     "page": 1.5,
+     "pageSize": 2
+    }
+   },
+   "expected": {
+    "ids": [
+     "b",
+     "c"
+    ],
+    "total": 9
+   }
+  },
+  {
+   "name": "empty pagination",
+   "params": {
+    "pagination": {}
+   },
+   "expected": {
+    "ids": [],
+    "total": 9
    }
   }
  ]

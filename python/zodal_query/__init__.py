@@ -12,6 +12,7 @@ strings order by UTF-16 code unit.
 
 Strings are sorted as ``compareSortKeys`` does (lower-cased, no locale). A browser that sorts
 with the default ``compareValues`` uses the user's locale, which this does not reproduce.
+Lower-casing follows each runtime's Unicode version, so a few recently added letters differ.
 
 >>> rows = [{'id': 'a', 'd': 90}, {'id': 'b', 'd': None}, {'id': 'c', 'd': 200}]
 >>> apply_query(rows, {'filter': {'field': 'd', 'operator': 'lte', 'value': 120}})
@@ -21,6 +22,7 @@ with the default ``compareValues`` uses the user's locale, which this does not r
 import math
 import re
 from datetime import date
+from decimal import Decimal
 from functools import cmp_to_key
 
 __all__ = ['apply_query', 'filter_to_function', 'matches_search', 'compare_sort_keys']
@@ -28,6 +30,19 @@ __all__ = ['apply_query', 'filter_to_function', 'matches_search', 'compare_sort_
 _MISSING = object()  # JavaScript's ``undefined``: an absent field
 _PREFIXED_INTEGER = re.compile(r'0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+')
 _DECIMAL = re.compile(r'[+-]?(Infinity|([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?)')
+
+
+_MAX_SAFE_INTEGER = 2**53
+_JS_WHITESPACE = '\t\n\x0b\x0c\r \xa0\ufeff\u1680\u2028\u2029\u202f\u205f\u3000' + ''.join(
+    map(chr, range(0x2000, 0x200B))
+)
+
+
+def _double(v):
+    """An integer too large for a JavaScript number, rounded as a browser would."""
+    if isinstance(v, int) and abs(v) > _MAX_SAFE_INTEGER:
+        return float(v)
+    return v
 
 
 def _is_number(v):
@@ -40,8 +55,10 @@ def _is_nullish(v):
 
 def _strict_equal(a, b):
     """JavaScript ``===`` over JSON values."""
+    if a is _MISSING and b is _MISSING:
+        return True
     if _is_number(a) and _is_number(b):
-        return a == b
+        return _double(a) == _double(b)
     if isinstance(a, (str, bool)):
         return type(a) is type(b) and a == b
     return a is None and b is None
@@ -59,25 +76,46 @@ def _utf16(s):
     return s.encode('utf-16-be', 'surrogatepass')
 
 
-def _to_primitive(v):
+def _js_string(v):
+    """JavaScript's ``String(v)``, as used to turn a list into text."""
+    if isinstance(v, str):
+        return v
+    if isinstance(v, bool):
+        return 'true' if v else 'false'
     if isinstance(v, list):
-        return ','.join('' if x is None else str(_to_primitive(x)) for x in v)
+        return ','.join('' if x is None else _js_string(x) for x in v)
     if isinstance(v, dict):
         return '[object Object]'
+    number = float(v)
+    if math.isnan(number):
+        return 'NaN'
+    if math.isinf(number):
+        return 'Infinity' if number > 0 else '-Infinity'
+    if number == 0:
+        return '0'
+    if 1e-6 <= abs(number) < 1e21:
+        return format(Decimal(repr(number)), 'f').removesuffix('.0')
+    mantissa, exponent = repr(number).split('e')
+    return f"{mantissa.removesuffix('.0')}e{int(exponent):+d}"
+
+
+def _to_primitive(v):
+    if isinstance(v, (list, dict)):
+        return _js_string(v)
     if isinstance(v, bool):
         return int(v)
-    return v
+    return _double(v)
 
 
 def _to_number(v):
     """JavaScript's ``Number(v)`` for the strings a row or a filter can hold."""
     if not isinstance(v, str):
         return v
-    text = v.strip()
+    text = v.strip(_JS_WHITESPACE)
     if not text:
         return 0
     if _PREFIXED_INTEGER.fullmatch(text):
-        return int(text, 0)
+        return _double(int(text, 0))
     return float(text) if _DECIMAL.fullmatch(text) else math.nan
 
 
@@ -105,7 +143,7 @@ _TEXT_TESTS = {
 
 def _evaluate(operator, field_value, value):
     if operator in _ORDERINGS:
-        if _is_nullish(field_value) or value is None:
+        if _is_nullish(field_value) or _is_nullish(value):
             return False
         return _ORDERINGS[operator](*_ordering_operands(field_value, value))
     if operator in _TEXT_TESTS:
@@ -149,7 +187,7 @@ def filter_to_function(expression):
         inner = filter_to_function(expression['not'])
         return lambda row: not inner(row)
     field, operator = expression['field'], expression['operator']
-    value = expression.get('value')
+    value = expression.get('value', _MISSING)
     return lambda row: _evaluate(operator, row.get(field, _MISSING), value)
 
 
@@ -190,10 +228,15 @@ def compare_sort_keys(a, b):
         return _sign(*ranks)
     if ranks[0] == 0:
         nans = math.isnan(a), math.isnan(b)
-        return _sign(*nans) if any(nans) else _sign(a, b)
+        return _sign(*nans) if any(nans) else _sign(_double(a), _double(b))
     if ranks[0] == 1:
         return _sign(_utf16(a.lower()), _utf16(b.lower()))
     return _sign(a, b) if ranks[0] < 4 else 0
+
+
+def _slice_index(x):
+    """How ``Array.prototype.slice`` reads a bound: truncated, with NaN as 0."""
+    return 0 if math.isnan(x) else int(x)
 
 
 def apply_query(rows, params=None, *, search_fields=None, exclude_from_search=()):
@@ -228,8 +271,10 @@ def apply_query(rows, params=None, *, search_fields=None, exclude_from_search=()
             return 0
 
         result.sort(key=cmp_to_key(compare))
-    if params.get('pagination'):
-        page, size = params['pagination']['page'], params['pagination']['pageSize']
+    pagination = params.get('pagination')
+    if pagination is not None:
+        page = pagination.get('page', math.nan)
+        size = pagination.get('pageSize', math.nan)
         start = (page - 1) * size
-        result = result[start : start + size]
+        result = result[_slice_index(start) : _slice_index(start + size)]
     return {'data': result, 'total': total}
