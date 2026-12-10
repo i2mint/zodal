@@ -1,0 +1,235 @@
+"""Evaluate zodal's stored queries (filter, search, sort, pagination) in Python.
+
+A port of ``filterToFunction``, ``matchesSearch``, ``compareSortKeys`` and ``applyQuery``
+(``@zodal/core`` / ``@zodal/store``), for a server that has to answer a saved view with no
+browser involved. ``tests/fixtures/query-parity.json`` is read by both the TypeScript and the
+Python tests, so the two evaluators cannot drift: add a case there before changing either.
+
+Rows are the JSON values a browser would see (dicts with str, int, float, bool, None, lists,
+dicts). Values follow JavaScript's rules where they differ from Python's: ``True`` is not
+``1``, a missing field is not ``None``, lists and dicts are never equal to one another, and
+strings order by UTF-16 code unit.
+
+Strings are sorted as ``compareSortKeys`` does (lower-cased, no locale). A browser that sorts
+with the default ``compareValues`` uses the user's locale, which this does not reproduce.
+
+>>> rows = [{'id': 'a', 'd': 90}, {'id': 'b', 'd': None}, {'id': 'c', 'd': 200}]
+>>> apply_query(rows, {'filter': {'field': 'd', 'operator': 'lte', 'value': 120}})
+{'data': [{'id': 'a', 'd': 90}], 'total': 1}
+"""
+
+import math
+import re
+from datetime import date
+from functools import cmp_to_key
+
+__all__ = ['apply_query', 'filter_to_function', 'matches_search', 'compare_sort_keys']
+
+_MISSING = object()  # JavaScript's ``undefined``: an absent field
+_PREFIXED_INTEGER = re.compile(r'0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+')
+_DECIMAL = re.compile(r'[+-]?(Infinity|([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?)')
+
+
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _is_nullish(v):
+    return v is None or v is _MISSING
+
+
+def _strict_equal(a, b):
+    """JavaScript ``===`` over JSON values."""
+    if _is_number(a) and _is_number(b):
+        return a == b
+    if isinstance(a, (str, bool)):
+        return type(a) is type(b) and a == b
+    return a is None and b is None
+
+
+def _includes(values, v):
+    """JavaScript ``Array.prototype.includes``: ``===``, except that NaN is found."""
+    nan = _is_number(v) and math.isnan(v)
+    return any(
+        _strict_equal(x, v) or (nan and _is_number(x) and math.isnan(x)) for x in values
+    )
+
+
+def _utf16(s):
+    return s.encode('utf-16-be', 'surrogatepass')
+
+
+def _to_primitive(v):
+    if isinstance(v, list):
+        return ','.join('' if x is None else str(_to_primitive(x)) for x in v)
+    if isinstance(v, dict):
+        return '[object Object]'
+    if isinstance(v, bool):
+        return int(v)
+    return v
+
+
+def _to_number(v):
+    """JavaScript's ``Number(v)`` for the strings a row or a filter can hold."""
+    if not isinstance(v, str):
+        return v
+    text = v.strip()
+    if not text:
+        return 0
+    if _PREFIXED_INTEGER.fullmatch(text):
+        return int(text, 0)
+    return float(text) if _DECIMAL.fullmatch(text) else math.nan
+
+
+def _ordering_operands(a, b):
+    """What JavaScript's ``<`` compares: two strings as strings, else two numbers."""
+    a, b = _to_primitive(a), _to_primitive(b)
+    if isinstance(a, str) and isinstance(b, str):
+        return _utf16(a), _utf16(b)
+    return _to_number(a), _to_number(b)
+
+
+_ORDERINGS = {
+    'gt': lambda a, b: a > b,
+    'gte': lambda a, b: a >= b,
+    'lt': lambda a, b: a < b,
+    'lte': lambda a, b: a <= b,
+}
+
+_TEXT_TESTS = {
+    'contains': lambda s, part: part in s,
+    'startsWith': str.startswith,
+    'endsWith': str.endswith,
+}
+
+
+def _evaluate(operator, field_value, value):
+    if operator in _ORDERINGS:
+        if _is_nullish(field_value) or value is None:
+            return False
+        return _ORDERINGS[operator](*_ordering_operands(field_value, value))
+    if operator in _TEXT_TESTS:
+        return (
+            isinstance(field_value, str)
+            and isinstance(value, str)
+            and _TEXT_TESTS[operator](field_value.lower(), value.lower())
+        )
+    if operator == 'eq':
+        return _strict_equal(field_value, value)
+    if operator == 'ne':
+        return not _strict_equal(field_value, value)
+    if operator == 'in':
+        return isinstance(value, list) and _includes(value, field_value)
+    if operator == 'notIn':
+        return not (isinstance(value, list) and _includes(value, field_value))
+    if operator == 'arrayContains':
+        return isinstance(field_value, list) and _includes(field_value, value)
+    if operator == 'arrayContainsAny':
+        return (
+            isinstance(field_value, list)
+            and isinstance(value, list)
+            and any(_includes(field_value, v) for v in value)
+        )
+    if operator == 'isNull':
+        return _is_nullish(field_value)
+    if operator == 'isNotNull':
+        return not _is_nullish(field_value)
+    return True  # an unknown operator filters nothing out, as in the TypeScript
+
+
+def filter_to_function(expression):
+    """Compile a zodal ``FilterExpression`` into a predicate over rows."""
+    if 'and' in expression:
+        parts = [filter_to_function(e) for e in expression['and']]
+        return lambda row: all(p(row) for p in parts)
+    if 'or' in expression:
+        parts = [filter_to_function(e) for e in expression['or']]
+        return lambda row: any(p(row) for p in parts)
+    if 'not' in expression:
+        inner = filter_to_function(expression['not'])
+        return lambda row: not inner(row)
+    field, operator = expression['field'], expression['operator']
+    value = expression.get('value')
+    return lambda row: _evaluate(operator, row.get(field, _MISSING), value)
+
+
+def matches_search(row, search, *, fields=None, exclude=()):
+    """Case-insensitive substring search over ``fields``, else over every string field."""
+    if not search:
+        return True
+    needle = search.lower()
+    if fields is None:
+        fields = [k for k, v in row.items() if isinstance(v, str) and k not in exclude]
+    return any(
+        isinstance(row.get(k), str) and needle in row[k].lower() for k in fields
+    )
+
+
+def _rank(v):
+    if _is_number(v):
+        return 0
+    if isinstance(v, str):
+        return 1
+    if isinstance(v, bool):
+        return 2
+    if isinstance(v, date):
+        return 3
+    return 4
+
+
+def _sign(a, b):
+    return (a > b) - (a < b)
+
+
+def compare_sort_keys(a, b):
+    """The portable order: missing and ``None``, numbers, strings, booleans, dates, rest."""
+    if _is_nullish(a) or _is_nullish(b):
+        return _sign(not _is_nullish(a), not _is_nullish(b))
+    ranks = _rank(a), _rank(b)
+    if ranks[0] != ranks[1]:
+        return _sign(*ranks)
+    if ranks[0] == 0:
+        nans = math.isnan(a), math.isnan(b)
+        return _sign(*nans) if any(nans) else _sign(a, b)
+    if ranks[0] == 1:
+        return _sign(_utf16(a.lower()), _utf16(b.lower()))
+    return _sign(a, b) if ranks[0] < 4 else 0
+
+
+def apply_query(rows, params=None, *, search_fields=None, exclude_from_search=()):
+    """Filter, search, count, sort and paginate (1-based pages), as ``applyQuery`` does.
+
+    ``params`` is zodal's ``GetListParams``: ``filter``, ``search``, ``sort`` (a list of
+    ``{'id': field, 'desc': bool}``) and ``pagination`` (``{'page', 'pageSize'}``).
+    Returns ``{'data': [...], 'total': n}``.
+    """
+    params = params or {}
+    result = list(rows)
+    if params.get('filter'):
+        result = list(filter(filter_to_function(params['filter']), result))
+    if params.get('search'):
+        result = [
+            r
+            for r in result
+            if matches_search(
+                r, params['search'], fields=search_fields, exclude=exclude_from_search
+            )
+        ]
+    total = len(result)
+    sort = params.get('sort')
+    if sort:
+
+        def compare(a, b):
+            for column in sort:
+                key = column['id']
+                order = compare_sort_keys(a.get(key, _MISSING), b.get(key, _MISSING))
+                if order:
+                    return -order if column.get('desc') else order
+            return 0
+
+        result.sort(key=cmp_to_key(compare))
+    if params.get('pagination'):
+        page, size = params['pagination']['page'], params['pagination']['pageSize']
+        start = (page - 1) * size
+        result = result[start : start + size]
+    return {'data': result, 'total': total}

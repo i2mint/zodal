@@ -1,0 +1,17 @@
+# Not published to PyPI: install from this folder, or vendor the single module.
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "zodal-query"
+version = "0.1.0"
+description = "Evaluate zodal's stored queries (filter, search, sort) in Python"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+readme = "README.md"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests", "zodal_query"]
+addopts = "--doctest-modules"
