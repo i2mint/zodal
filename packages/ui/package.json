@@ -1,6 +1,6 @@
 {
   "name": "@zodal/ui",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Generators, state management, and renderer registry for zodal",
   "license": "Apache-2.0",
   "repository": {
@@ -17,6 +17,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
+    },
+    "./logic": {
+      "types": "./dist/logic.d.ts",
+      "import": "./dist/logic.js",
+      "require": "./dist/logic.cjs"
     },
     "./node": {
       "types": "./dist/node.d.ts",

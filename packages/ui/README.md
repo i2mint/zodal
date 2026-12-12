@@ -36,6 +36,26 @@ state = store.actions.setItems(state, items, total);
 const prompt = toPrompt(collection);
 ```
 
+## Labelled rows: `@zodal/ui/logic`
+
+Label families and the row swipe gesture, with no dependency at all (no Zod, no `@zodal/core`), so a page without a bundler can inline them. Also exported from `@zodal/ui`.
+
+```typescript
+import { TRIAGE_LABEL_SCHEME as scheme, applyLabel, hasLabel, inLabelView, swipeActions } from '@zodal/ui/logic';
+
+// A label is a path; its family is the first segment.
+const change = applyLabel(scheme, ['saved/pinned', 'copied'], 'archive/done');
+change.after;                       // ['copied', 'archive/done']  (archive and saved share a slot)
+hasLabel(change.after, 'archive');  // true, by prefix
+inLabelView(scheme, change.after, 'main');  // false: the archive family hides its items, and keeps them
+change.before;                      // what to restore on undo
+
+// The buttons a partial swipe reveals on one side; the last one is what a full swipe runs.
+swipeActions(scheme, [], 'trailing').map(a => a.name);  // ['More', 'Done', 'Archive']
+```
+
+The gesture is a pure state machine (`swipeStart`, `swipeMove`, `swipeEnd`, `DEFAULT_SWIPE_SETTINGS`): a renderer feeds it pointer positions and draws the offset it returns. `@zodal/ui-vanilla` has the DOM renderer. Swipe is a shortcut: a renderer must also give every row a visible menu. Decision and research: [ADR 0003](https://github.com/i2mint/zodal/blob/main/docs/adr/0003-labelled-rows-and-swipe-actions.md).
+
 ## What's Inside
 
 - **Generators** -- `toColumnDefs()`, `toFormConfig()`, `toFilterConfig()` (headless, framework-agnostic)
