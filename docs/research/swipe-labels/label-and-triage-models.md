@@ -30,7 +30,7 @@ All icon names were checked against the Lucide tag index this session.
 
 ## 1. How products model "out of the way but kept"
 
-The earlier internal triage survey covers seen/later/done, snooze and resurfacing [1]; this table adds disposition and delete rules. "Not verified" means I could not open a source for the cell.
+An earlier triage survey covers seen/later/done, snooze and resurfacing [1]; this table adds disposition and delete rules. "Not verified" means I could not open a source for the cell.
 
 | Product | States / labels | State (exclusive) or label (multi)? | Reasons captured? | Where demoted items go; how they return | Permanent delete rule |
 |---|---|---|---|---|---|
@@ -99,7 +99,7 @@ Recommended rules (inference and estimates, not product-sourced unless marked):
 - Colour: auto-assign from a fixed palette by hash of the name, editable; never carry meaning by colour alone.
 - Rename renames the path prefix, so children move and the family implication follows. Merge is a rename onto an existing label. Deleting a label removes it from items and never deletes items (the component's core promise; Gmail's behaviour is not stated [36]).
 - Picker order: system labels, then recently used, then alphabetical; add a search box once there are more than about eight labels (estimate).
-- Filtering follows the conjunction-of-disjunctions rule in the internal faceted-filter skill [38] (summary lines only read): OR within a facet, AND across facets, an explicit "No label" option, a visible count per option computed under the other active filters (estimate), and chips showing the active filter. The default view excludes `archive`; built-in views are Main, Saved, Archive and All; users can save a filter as a view.
+- Filtering follows the usual faceted-filter convention, which zodal's renderer guide also states [38]: OR within a facet, AND across facets, an explicit "No label" option, a visible count per option computed under the other active filters (estimate), and chips showing the active filter. The default view excludes `archive`; built-in views are Main, Saved, Archive and All; users can save a filter as a view.
 
 ## 6. A copyable, agent-resolvable reference
 
@@ -134,8 +134,8 @@ Not searched or not resolved: Notion, Readwise Reader (docs URL returned 404), A
 
 ## REFERENCES
 
-1. Triage for a many-session report (internal survey, September 2026), not linked (partially read).
-2. Polytag terminology research (internal), not linked (partially read).
+1. [crowsnest: triage UX for a many-session report](https://github.com/addaix/crowsnest/blob/main/crowsnest/data/skills/crowsnest-report/references/triage-ux.md) (partially read)
+2. [polytag: terminology research](https://github.com/i2mint/polytag/blob/main/docs/research/terminology.md) (partially read)
 3. [Gmail: archive messages](https://support.google.com/mail/answer/6576)
 4. [Gmail: delete or recover messages](https://support.google.com/mail/answer/7401) (unverified)
 5. [Outlook on the web: Archive, Sweep and other tools](https://support.microsoft.com/office/49b26f63-6399-4b4a-a580-14b9b1efe96d) (unverified)
@@ -171,7 +171,7 @@ Not searched or not resolved: Notion, Readwise Reader (docs URL returned 404), A
 35. [Hesitation and Tolerance in Recommender Systems](https://arxiv.org/abs/2412.09950) (unverified; the 15-participant study may be a different paper)
 36. [Gmail: create and manage labels](https://support.google.com/mail/answer/118708)
 37. [Gmail API: create_label](https://developers.google.com/workspace/gmail/api/reference/mcp/tools_list/create_label) (unverified)
-38. Faceted-filter UX skill (internal), not linked (headings only read).
+38. [zodal: renderer guide, "Tag Fields and Operations"](https://github.com/i2mint/zodal/blob/main/.claude/skills/zodal-ui-renderer/SKILL.md)
 39. [Slack: chat.getPermalink](https://docs.slack.dev/reference/methods/chat.getPermalink) (unverified)
 40. [Obsidian URI](https://obsidian.md/help/uri) (unverified)
 41. [RFC 2392: mid and cid URL schemes](https://www.rfc-editor.org/rfc/rfc2392.html)

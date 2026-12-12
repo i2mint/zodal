@@ -1,9 +1,11 @@
+/*! @zodal/ui logic · SPDX-License-Identifier: Apache-2.0 · Copyright 2026 Thor Whalen */
 /**
  * `@zodal/ui/logic`: the framework-free logic that needs no schema, on its own entry.
  *
- * Everything here is also exported from `@zodal/ui`. This entry exists for a page that has no
- * bundler and no Zod: nothing in it imports `zod` or `@zodal/core`, so a renderer can bundle it
- * into one small file (a test keeps it that way). Today: label families and the row swipe gesture.
+ * This is the only path to these modules (the root entry does not repeat them). Nothing in it
+ * imports `zod` or `@zodal/core`, so a renderer can bundle it into one small file for a page
+ * that has no bundler and no Zod (a test keeps it that way). Today: label families, the
+ * headless controller of a labelled list, and the row swipe gesture.
  */
 
 export {
@@ -19,6 +21,7 @@ export {
   describeLabel,
   describeLabelChange,
   labelStatusText,
+  labelViewFilter,
   familyOf,
   familyOptions,
   freeLabelOptions,
@@ -48,7 +51,8 @@ export type {
   LabelView,
   LabelViewNames,
   SwipeActionOptions,
-  SwipeSide,
+  LabelViewFilter,
+  LabelWords,
 } from './logic/label-families.js';
 
 export {
@@ -64,6 +68,7 @@ export {
   swipeStart,
 } from './logic/swipe.js';
 export type {
+  SwipeSide,
   SwipeGeometry,
   SwipeOutcome,
   SwipePhase,
@@ -71,3 +76,19 @@ export type {
   SwipeSettings,
   SwipeState,
 } from './logic/swipe.js';
+
+export {
+  DEFAULT_LABEL_CONTROLLER_MESSAGES,
+  DEFAULT_UNDO_DEPTH,
+  createLabelController,
+} from './logic/label-controller.js';
+export type {
+  LabelChangeOptions,
+  LabelController,
+  LabelControllerMessages,
+  LabelControllerOptions,
+  LabelItemChange,
+  LabelVia,
+  LabelledChange,
+  UndoOffer,
+} from './logic/label-controller.js';

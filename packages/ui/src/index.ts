@@ -211,5 +211,4 @@ export { toPrompt } from './prompt.js';
 export { toCode } from './codegen.js';
 export type { CodegenOptions, WriteResult } from './codegen.js';
 
-// Label families and the row swipe gesture (framework-free and zod-free; also at '@zodal/ui/logic')
-export * from './logic.js';
+// Label families and the row swipe gesture live on their own entry, '@zodal/ui/logic', and only there.

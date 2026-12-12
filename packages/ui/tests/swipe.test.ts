@@ -163,3 +163,21 @@ describe('settings', () => {
     expect(resolveSwipeSettings()).toEqual(D);
   });
 });
+
+describe('the commit point and the fling window', () => {
+  const narrow = { rowWidth: 240, leadingWidth: 0, trailingWidth: 216, fullSwipe: { trailing: true } };
+  const drag = (to: number, t = 16) => swipeMove(swipeStart(SWIPE_IDLE, { x: 230, y: 10, t: 0 }, narrow), { x: 230 - to, y: 10, t }, narrow);
+  it('a narrow row does not commit while its buttons are only being revealed', () => {
+    expect(drag(190).armed).toBe(false); // 180 px of travel: 75% of the row, but the buttons are 216 wide
+    expect(drag(250).armed).toBe(true);
+  });
+  it('speed from before a pause is not a fling', () => {
+    const wide = { rowWidth: 400, leadingWidth: 0, trailingWidth: 200 };
+    const flick = swipeMove(swipeStart(SWIPE_IDLE, { x: 300, y: 10, t: 0 }, wide), { x: 260, y: 10, t: 20 }, wide);
+    expect(swipeEnd(flick, wide, D, 30).outcome).toBe('open');
+    expect(swipeEnd(flick, wide, D, 5000).outcome).toBe('close');
+  });
+  it('a setting passed as undefined keeps its default', () => {
+    expect(resolveSwipeSettings({ commitRatio: undefined, slop: 4 })).toMatchObject({ commitRatio: 0.75, slop: 4 });
+  });
+});

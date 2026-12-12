@@ -1,3 +1,4 @@
+/*! @zodal/ui logic · SPDX-License-Identifier: Apache-2.0 · Copyright 2026 Thor Whalen */
 /**
  * The swipe gesture on a list row, as a pure state machine: no DOM, no timers, no framework.
  *
@@ -17,7 +18,8 @@
  * Research: `docs/research/swipe-labels/`.
  */
 
-import type { SwipeSide } from './label-families.js';
+/** The side of a row a swipe reveals: `leading` is where text starts, `trailing` where it ends. */
+export type SwipeSide = 'leading' | 'trailing';
 
 /** The gesture's numbers. Distances in CSS pixels, ratios of a width, velocity in pixels per millisecond. */
 export interface SwipeSettings {
@@ -35,6 +37,12 @@ export interface SwipeSettings {
   flingVelocity: number;
   /** A horizontal move must exceed the vertical one by this factor to be a swipe, else the page scrolls. */
   directionBias: number;
+  /** The weight of the newest sample in the running speed, 0 to 1: higher follows the finger more closely. */
+  velocitySmoothing: number;
+  /** A full swipe arms at least this far past the side's buttons, so a narrow row never commits while they are only being revealed. */
+  commitMargin: number;
+  /** A release counts as a fling only this soon (ms) after the last move: speed from before a pause is forgotten. */
+  flingWindow: number;
 }
 
 /** Defaults from Ionic (slop-like threshold, edge guard, elastic, velocity) and Wear OS (commit at 75%). */
@@ -46,11 +54,19 @@ export const DEFAULT_SWIPE_SETTINGS: SwipeSettings = Object.freeze({
   commitRatio: 0.75,
   flingVelocity: 0.3,
   directionBias: 1.2,
+  velocitySmoothing: 0.6,
+  commitMargin: 24,
+  flingWindow: 100,
 });
 
 /** Fill in the settings a caller left out. */
 export function resolveSwipeSettings(settings?: Partial<SwipeSettings>): SwipeSettings {
-  return { ...DEFAULT_SWIPE_SETTINGS, ...(settings ?? {}) };
+  const out: SwipeSettings = { ...DEFAULT_SWIPE_SETTINGS };
+  // A key passed as undefined keeps its default: `{ commitRatio: undefined }` must not switch the commit off.
+  for (const [key, value] of Object.entries(settings ?? {})) {
+    if (typeof value === 'number' && Number.isFinite(value)) out[key as keyof SwipeSettings] = value;
+  }
+  return out;
 }
 
 /** What the machine needs to know about the row, measured by the renderer when the press starts. */
@@ -190,7 +206,7 @@ export function swipeMove(
       offset = 0;
     } else if (fullSwipeOn(side, geometry)) {
       offset = Math.min(size, geometry.rowWidth);
-      armed = offset >= geometry.rowWidth * settings.commitRatio;
+      armed = offset >= commitPoint(width, geometry, settings);
     } else {
       offset = size <= width ? size : width + (size - width) * settings.elastic;
     }
@@ -198,15 +214,24 @@ export function swipeMove(
   }
   const dt = state.last ? Math.max(1, point.t - state.last.t) : 1;
   const step = state.last ? ((point.x - state.last.x) * sign) / dt : 0;
-  const velocity = state.velocity * 0.4 + step * 0.6;
+  const velocity = state.velocity * (1 - settings.velocitySmoothing) + step * settings.velocitySmoothing;
   return { ...state, phase, offset, side: sideOf(offset), armed, last: point, velocity };
 }
 
-/** The pointer was released: where the row settles and what, if anything, to run. */
+/** Where a full swipe arms: a share of the row, and never before the side's buttons are well past. */
+function commitPoint(width: number, geometry: SwipeGeometry, settings: SwipeSettings): number {
+  return Math.max(geometry.rowWidth * settings.commitRatio, Math.min(width + settings.commitMargin, geometry.rowWidth));
+}
+
+/**
+ * The pointer was released: where the row settles and what, if anything, to run. Pass the
+ * release's time (`at`, ms) so that speed from before a pause does not count as a fling.
+ */
 export function swipeEnd(
   state: SwipeState,
   geometry: SwipeGeometry,
   settings: SwipeSettings = DEFAULT_SWIPE_SETTINGS,
+  at?: number,
 ): { state: SwipeState; outcome: SwipeOutcome; side: SwipeSide | null } {
   if (state.phase === 'pending') {
     const rest = state.restOffset === 0 ? SWIPE_IDLE : { ...SWIPE_IDLE, phase: 'open' as const, offset: state.restOffset, side: sideOf(state.restOffset), restOffset: state.restOffset };
@@ -222,7 +247,9 @@ export function swipeEnd(
   if (state.armed) return { state: SWIPE_IDLE, outcome: 'commit', side };
   const width = widthOf(side, geometry);
   const size = Math.abs(state.offset);
-  const outward = side === 'leading' ? state.velocity : -state.velocity;
+  const stale = at !== undefined && state.last !== null && at - state.last.t > settings.flingWindow;
+  const speed = stale ? 0 : state.velocity;
+  const outward = side === 'leading' ? speed : -speed;
   let opens = size >= width * settings.openRatio;
   if (outward >= settings.flingVelocity && size > settings.slop) opens = true;
   if (outward <= -settings.flingVelocity) opens = false;
@@ -239,6 +266,7 @@ export function swipeCancel(state: SwipeState): SwipeState {
 
 /** How far toward the commit point the drag is, 0 to 1: for stretching the default button. */
 export function swipeProgress(state: SwipeState, geometry: SwipeGeometry, settings: SwipeSettings = DEFAULT_SWIPE_SETTINGS): number {
-  const reach = geometry.rowWidth * settings.commitRatio;
+  const side = state.side;
+  const reach = side ? commitPoint(widthOf(side, geometry), geometry, settings) : geometry.rowWidth * settings.commitRatio;
   return reach <= 0 ? 0 : Math.min(1, Math.abs(state.offset) / reach);
 }

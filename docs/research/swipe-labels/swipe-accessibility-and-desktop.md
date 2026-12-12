@@ -68,7 +68,7 @@ Cells marked n/v were not verified in this session.
 Options, ranked for "swipe is the shortcut":
 
 1. **Persistent More button** opening the same menu: always visible, one tap, works for VoiceOver, TalkBack, Switch, voice and keyboard. This matches Apple's "also make a button available" [11] and Android's "alternate way to complete these user flows" [16]. A design system page (ServiceNow, search result only) says more than three swipe actions should collapse into an ellipsis that opens an action sheet (unverified) [35]. Cost: width on narrow rows.
-2. **Selection mode with a bottom action bar**: needed anyway for bulk actions (in-house rule, not repeated). Beware 2.4.11: keep the focused row clear of the bar [7].
+2. **Selection mode with a bottom action bar**: needed anyway for bulk actions. Beware 2.4.11: keep the focused row clear of the bar [7].
 3. **Actions in the expanded row**: good, but adds a step and needs the row to be openable.
 4. **Long-press menu**: undiscoverable, and TalkBack announces only "Double tap and hold to long press" unless labelled [16][18]. Offer as an extra, with a label such as "Open actions" (the Compose `onLongClickLabel`).
 

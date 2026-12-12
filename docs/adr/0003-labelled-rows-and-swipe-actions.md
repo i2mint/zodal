@@ -38,26 +38,50 @@ Every change returns `{ before, after, added, removed }`; undo is "put `before` 
 
 WCAG 2.5.1 and 2.5.7 require a path with no gesture. A renderer of this component must give every row a visible menu button reaching every action a swipe reaches, keep revealed buttons inert until the row is open, and bind single-letter keys only while the list has focus (2.1.4). The contract is the checklist at the end of [the accessibility report](../research/swipe-labels/swipe-accessibility-and-desktop.md).
 
-### 4. `@zodal/ui/logic` is a zod-free entry
+### 4. `@zodal/ui/logic` is a zod-free entry, and the only path to these modules
 
-A static page that inlines its scripts cannot carry Zod. The new entry re-exports only modules that import no package at all, and a test walks its import graph to keep it so. `tag-logic` is not moved there: it reaches Zod through `optionRaw`, and moving it is a separate change.
+A static page that inlines its scripts cannot carry Zod. The new entry re-exports only modules that import no package at all, and a test walks its import graph to keep it so. The root entry does not repeat them: one API has one import path, and names such as `MAIN_VIEW` stay out of the namespace where the view model of `docs/views-selection.md` lives. `tag-logic` is not moved there: it reaches Zod through `optionRaw`, and moving it is a separate change.
+
+### 5. The headless controller is logic too, and a change is always a list
+
+`createLabelController` (in `logic/label-controller.ts`) holds who has which labels, changes them, saves, takes a failed save back and keeps the undo history. It has no DOM, so a renderer for any framework draws over the same one instead of copying it.
+
+A change is `{ changes: [{ id, change }], via, message, undo() }` whether it touched one item or a selection: `apply`, `remove` and `toggle` take one id or several, and a batch has one message and one undo. Each change can be taken back by itself, whatever came after: the revert removes what that change added and puts back what it removed, on top of what the item holds now. That is what makes a toast's Undo button and an undo key agree. Saves of one item never overlap, and a failed save goes back to what the store is known to hold.
+
+### 6. How this sits beside views, selection and trash
+
+`docs/views-selection.md` is the general model; this is a small special case of it, kept flat on purpose.
+
+| Here | In the general model |
+|---|---|
+| a label view (`main`, a family, a label, `all`) | a `View` whose `Membership.rule` is a filter over the labels field: `labelViewFilter(scheme, viewId)` returns that filter in `FilterExpression`'s shape, so a store can run it |
+| `hides` (archive) | not trash: an archived item is kept and listed under its own view. Delete stays `withTrash`'s (`deletedAt`), a second step that `canPurge` allows only from a hidden item |
+| `apply(ids, label)` | an action lifted to a `Selection`; this module takes the ids and leaves choosing them to the host |
+
+Bulk labelling in a renderer (tick boxes, "all matching") is not built here. Whether it builds on core `Selection` or on `@zodal/groups-ui`'s `tagging` plan is open, and is tracked with the adapter in [i2mint/zodal-groups#86](https://github.com/i2mint/zodal-groups/issues/86).
 
 ## Seams
 
 | Seam | v1 default | Replacement already in view |
 |---|---|---|
 | the scheme | `TRIAGE_LABEL_SCHEME` | a host's own families and names |
-| where labels are stored | the host's `load` / `save` pair | a zodal `DataProvider` field; `@zodal/groups-core` membership edges |
+| where labels are stored | the host's `labels` (to start with) and `save(id, labels)` | a zodal `DataProvider` field; `@zodal/groups-core` membership edges ([i2mint/zodal-groups#86](https://github.com/i2mint/zodal-groups/issues/86)) |
 | undo | the host's `offerUndo` | `undo-toast` (`offerUndo`) |
 | gesture numbers | `DEFAULT_SWIPE_SETTINGS` | a host's `Partial<SwipeSettings>` |
 | the renderer | `@zodal/ui-vanilla` | a React renderer over the same logic ([#163](https://github.com/i2mint/zodal/issues/163)) |
+
+NOT seams: the path rule (a label's family is its first segment), the two-phase gesture (reveal, then arm), and the three routes to every action (swipe, menu, key). A host that needs another of those needs another component.
+
+Surface for v1: a DOM renderer (`@zodal/ui-vanilla`) and its one-file build. The one-command test: a second renderer changes nothing in `logic/`.
+
+Extraction: these modules become their own package when a consumer needs them without `@zodal/ui` *as an npm dependency*. A page with no bundler is not that consumer (it takes the renderer's one-file build), but a logic-only npm consumer would have to install `zod` and `@zodal/core` today; that is the trigger.
 
 ## Alternatives weighed
 
 | Option | Verdict | Why not |
 |---|---|---|
 | A new package (`@zodal/labels`, `@zodal/swipe`) | no | Two small modules with no dependency; a package is owed when a second kind of consumer needs them without `@zodal/ui`, and none does |
-| `@zodal/groups-core` | later, as an adapter | Its edge model (typed membership, closure, profiles) is far more than a two-level scheme on a flat array needs; the names here follow its `FamilyRule` |
+| `@zodal/groups-core` | later, as an adapter ([i2mint/zodal-groups#86](https://github.com/i2mint/zodal-groups/issues/86)) | Its edge model (typed membership, closure, profiles) is far more than a two-level scheme on a flat array needs; the names here follow its `FamilyRule` |
 | polytag | no | A composition tier that depends on both the store and the UI side; a renderer cannot depend on it |
 | A third-party swipe library | no | Every maintained one is bound to a framework (Ionic, Framework7, React); the gesture is about 250 lines |
 | CSS scroll snap for the row | no | Reveal is free, but a dependable full-swipe commit needs `scrollsnapchange` (Chromium only) or an observer plus a Safari workaround |

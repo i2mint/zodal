@@ -1,3 +1,4 @@
+/*! @zodal/ui logic · SPDX-License-Identifier: Apache-2.0 · Copyright 2026 Thor Whalen */
 /**
  * Label families: the logic of labelling list items to put them out of the way or keep them close.
  *
@@ -28,8 +29,8 @@ export interface LabelDef {
   description?: string;
 }
 
-/** The side of a row a swipe reveals: `leading` is where text starts, `trailing` where it ends. */
-export type SwipeSide = 'leading' | 'trailing';
+import type { SwipeSide } from './swipe.js';
+export type { SwipeSide };
 
 /** A family of labels: one general label (the family's own id) and its specific labels. */
 export interface LabelFamily extends LabelDef {
@@ -57,9 +58,9 @@ export interface LabelFamily extends LabelDef {
 
 /** What a list offers: its families, its marks, and whether free labels may be typed. */
 export interface LabelScheme {
-  families: LabelFamily[];
+  readonly families: readonly LabelFamily[];
   /** Free labels the app sets itself, shown but not offered for typing ("copied"). */
-  marks?: LabelDef[];
+  readonly marks?: readonly LabelDef[];
   /** May a person type free labels (outside every family)? Default true. */
   allowCustom?: boolean;
 }
@@ -151,6 +152,7 @@ export function labelSchemeProblems(scheme: LabelScheme): string[] {
   };
   for (const family of scheme.families) {
     note(family.id, 'family');
+    if (family.id === MAIN_VIEW || family.id === ALL_VIEW) problems.push(`family id "${family.id}" is a view's id`);
     if (!isSlug(family.id)) problems.push(`family id "${family.id}" must be one lowercase segment (letters, digits, - or _)`);
     if (family.side) {
       const other = sides.get(family.side);
@@ -169,6 +171,7 @@ export function labelSchemeProblems(scheme: LabelScheme): string[] {
     note(mark.id, 'marks');
     if (!isSlug(mark.id)) problems.push(`mark id "${mark.id}" must be one lowercase segment`);
     if (scheme.families.some(f => f.id === mark.id)) problems.push(`mark "${mark.id}" has a family's id`);
+    if (mark.id === MAIN_VIEW || mark.id === ALL_VIEW) problems.push(`mark id "${mark.id}" is a view's id`);
   }
   return problems;
 }
@@ -181,7 +184,7 @@ export function defineLabelScheme(scheme: LabelScheme): LabelScheme {
 }
 
 function isSlug(text: string): boolean {
-  return /^[\p{Ll}\p{Lo}\p{N}][\p{Ll}\p{Lo}\p{N}_-]*$/u.test(text) && text.length <= MAX_LABEL_LENGTH;
+  return /^[\p{Ll}\p{Lo}\p{N}][\p{Ll}\p{Lo}\p{M}\p{N}_+#-]*$/u.test(text) && text.length <= MAX_LABEL_LENGTH;
 }
 
 /** The first segment of a label id: its family's id when it has a family. */
@@ -278,14 +281,19 @@ export type CustomLabelResult =
   | { ok: true; id: string; name: string }
   | { ok: false; reason: 'empty' | 'tooLong' | 'reserved' | 'notAllowed' };
 
-/** Turn typed text into a slug: lowercase, spaces and separators to hyphens, the rest dropped. */
+/**
+ * Turn typed text into a slug: lowercase, spaces and separators to hyphens. Letters keep their
+ * combining marks (most Indic and Arabic-script words are unreadable without them), and `+` and
+ * `#` stay so that "C", "C++" and "C#" are three labels. The rest is dropped.
+ */
 export function slugifyLabel(text: string): string {
   return text
     .normalize('NFKC')
     .trim()
     .toLowerCase()
     .replace(/[\s/_.]+/g, '-')
-    .replace(/[^\p{Ll}\p{Lo}\p{N}-]/gu, '')
+    .replace(/[^\p{Ll}\p{Lo}\p{M}\p{N}+#-]/gu, '')
+    .replace(/^[\p{M}+#-]+/u, '')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
 }
@@ -388,6 +396,42 @@ export function inLabelView(scheme: LabelScheme, labels: readonly string[], view
   return hasLabel(labels, viewId);
 }
 
+/** A filter over the field that holds an item's labels, in the shape of zodal's `FilterExpression`. */
+export type LabelViewFilter =
+  | { field: string; operator: 'arrayContains' | 'arrayContainsAny'; value: unknown }
+  | { and: LabelViewFilter[] }
+  | { not: LabelViewFilter };
+
+/**
+ * A label view as a filter a store can run: the same answer as `inLabelView`, as data.
+ * `inUse` names the labels items actually hold, so a typed label inside a family (`archive/q3`)
+ * is matched too; without it only the scheme's own labels are.
+ */
+export function labelViewFilter(
+  scheme: LabelScheme,
+  viewId: string,
+  options: { field?: string; inUse?: Iterable<string> } = {},
+): LabelViewFilter {
+  const field = options.field ?? 'labels';
+  const used = [...(options.inUse ?? [])];
+  const under = (head: string) => {
+    const family = scheme.families.find(f => f.id === head);
+    const ids = new Set<string>([head]);
+    for (const label of family?.labels ?? []) ids.add(label.id);
+    for (const id of used) if (id === head || id.startsWith(head + LABEL_SEPARATOR)) ids.add(id);
+    return [...ids];
+  };
+  if (viewId === ALL_VIEW) return { and: [] };
+  if (viewId === MAIN_VIEW) {
+    const hiding = scheme.families.filter(f => f.hides).flatMap(f => under(f.id));
+    return hiding.length ? { not: { field, operator: 'arrayContainsAny', value: hiding } } : { and: [] };
+  }
+  const ids = under(viewId);
+  return ids.length > 1
+    ? { field, operator: 'arrayContainsAny', value: ids }
+    : { field, operator: 'arrayContains', value: viewId };
+}
+
 /** How many of the items each view holds. `items` is each item's labels. */
 export function countLabelViews(
   scheme: LabelScheme,
@@ -424,6 +468,14 @@ export interface SwipeActionOptions {
   more?: boolean;
   /** The "More…" button's text. */
   moreName?: string;
+  /** The button that takes a family off when the family names no `undoVerb`. */
+  removeName?: string;
+}
+
+/** The few words the label logic says itself, for a host in another language. */
+export interface LabelWords {
+  /** After a label with no family was taken off: `(name) => "Urgent removed"`. */
+  removed?: (name: string) => string;
 }
 
 /**
@@ -452,7 +504,7 @@ export function swipeActions(
   }
   out.push(held === undefined
     ? { id: `apply:${family.id}`, kind: 'apply', label: family.id, family: family.id, name: family.verb ?? family.name, icon: family.icon, primary: true }
-    : { id: `remove:${family.id}`, kind: 'remove', label: family.id, family: family.id, name: family.undoVerb ?? 'Remove', icon: family.undoIcon ?? family.icon, primary: true });
+    : { id: `remove:${family.id}`, kind: 'remove', label: family.id, family: family.id, name: family.undoVerb ?? options.removeName ?? 'Remove', icon: family.undoIcon ?? family.icon, primary: true });
   return out;
 }
 
@@ -480,11 +532,12 @@ export function labelStatusText(scheme: LabelScheme, id: string): string {
  * A short sentence for a status line or an undo toast: what the change did to the item
  * ("Archived", "Archived · Done", "Restored", "Copied"). Empty when nothing changed.
  */
-export function describeLabelChange(scheme: LabelScheme, labelChange: LabelChange): string {
+export function describeLabelChange(scheme: LabelScheme, labelChange: LabelChange, words: LabelWords = {}): string {
   const added = labelChange.added[0];
   if (added !== undefined) return labelStatusText(scheme, added);
   const removed = labelChange.removed[0];
   if (removed === undefined) return '';
   const family = familyOf(scheme, removed);
-  return family?.removedText ?? `${describeLabel(scheme, removed).name} removed`;
+  const name = describeLabel(scheme, removed).name;
+  return family?.removedText ?? (words.removed ? words.removed(name) : `${name} removed`);
 }
