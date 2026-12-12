@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { createLabelController, labelViewFilter, TRIAGE_LABEL_SCHEME as S, slugifyLabel, labelSchemeProblems, inLabelView } from '../src/logic.js';
+import { createLabelController, labelViewFilter, TRIAGE_LABEL_SCHEME as S, slugifyLabel, labelSchemeProblems, inLabelView, resolveCustomLabel } from '../src/logic.js';
 import type { LabelledChange, LabelViewFilter } from '../src/logic.js';
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -140,5 +140,6 @@ describe('slugs', () => {
     expect(new Set([slugifyLabel('C'), slugifyLabel('C++'), slugifyLabel('C#')]).size).toBe(3);
     expect(slugifyLabel('  Wait for Bob  ')).toBe('wait-for-bob');
     expect(slugifyLabel('++')).toBe('');
+    expect(resolveCustomLabel({ families: [], reserved: ['asks'] }, 'Asks')).toEqual({ ok: false, reason: 'reserved' });
   });
 });

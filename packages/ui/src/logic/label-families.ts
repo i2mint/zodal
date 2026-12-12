@@ -63,6 +63,8 @@ export interface LabelScheme {
   readonly marks?: readonly LabelDef[];
   /** May a person type free labels (outside every family)? Default true. */
   allowCustom?: boolean;
+  /** Ids a typed free label may not take: the host's own words (the names of its other views, say). */
+  readonly reserved?: readonly string[];
 }
 
 /** A change to one item's labels. Undo is `before`. */
@@ -315,7 +317,7 @@ export function resolveCustomLabel(scheme: LabelScheme, text: string, familyId?:
   }
   if (scheme.allowCustom === false) return { ok: false, reason: 'notAllowed' };
   const taken = scheme.families.some(f => f.id === slug) || (scheme.marks ?? []).some(m => m.id === slug);
-  if (taken || slug === MAIN_VIEW || slug === ALL_VIEW) return { ok: false, reason: 'reserved' };
+  if (taken || slug === MAIN_VIEW || slug === ALL_VIEW || (scheme.reserved ?? []).includes(slug)) return { ok: false, reason: 'reserved' };
   return { ok: true, id: slug, name: text.trim() };
 }
 

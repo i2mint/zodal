@@ -54,6 +54,8 @@ change.before;                      // what to restore on undo
 swipeActions(scheme, [], 'trailing').map(a => a.name);  // ['More', 'Done', 'Archive']
 ```
 
+`createLabelController({ labels, save, offerUndo, onChange })` is the headless half of a labelled list: `apply`, `remove` and `toggle` take one id or several (one change, one message, one undo), each change can be taken back by itself (`changed.undo()`), saves of one item never overlap, and a failed save returns the item to what the store holds. `labelViewFilter(scheme, viewId)` gives a view as a `FilterExpression`-shaped filter for a store. These are exported from `@zodal/ui/logic` only.
+
 The gesture is a pure state machine (`swipeStart`, `swipeMove`, `swipeEnd`, `DEFAULT_SWIPE_SETTINGS`): a renderer feeds it pointer positions and draws the offset it returns. `@zodal/ui-vanilla` has the DOM renderer. Swipe is a shortcut: a renderer must also give every row a visible menu. Decision and research: [ADR 0003](https://github.com/i2mint/zodal/blob/main/docs/adr/0003-labelled-rows-and-swipe-actions.md).
 
 ## What's Inside
