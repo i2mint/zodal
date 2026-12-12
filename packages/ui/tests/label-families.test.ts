@@ -9,6 +9,7 @@ import {
   defineLabelScheme,
   describeLabel,
   describeLabelChange,
+  labelStatusText,
   familyOf,
   familyOptions,
   freeLabelOptions,
@@ -176,6 +177,7 @@ describe('swipeActions', () => {
   it('offers to take the family off an item that holds it', () => {
     const actions = swipeActions(S, ['archive/done'], 'trailing');
     expect(actions.map(a => a.id)).toEqual(['more:archive', 'apply:archive/stale', 'remove:archive']);
+    expect(actions[2].icon).toBe('archive-restore');
     expect(actions.at(-1)?.name).toBe('Restore');
   });
 
@@ -188,7 +190,10 @@ describe('swipeActions', () => {
     expect(runLabelAction(S, ['saved'], more!)).toMatchObject({ after: ['saved'], added: [] });
     const specific = runLabelAction(S, ['saved'], done!);
     expect(specific.after).toEqual(['archive/done']);
-    expect(describeLabelChange(S, specific)).toBe('Archive: Done');
+    expect(describeLabelChange(S, specific)).toBe('Archived · Done');
+    expect(labelStatusText(S, 'saved/pinned')).toBe('Saved · Pinned');
+    expect(labelStatusText(S, 'saved')).toBe('Saved');
+    expect(labelStatusText(S, 'wait-for-bob')).toBe('Wait for bob');
     expect(describeLabelChange(S, runLabelAction(S, ['saved'], archive!))).toBe('Archived');
     expect(describeLabelChange(S, removeLabel(S, ['archive/done'], 'archive'))).toBe('Restored');
     expect(describeLabelChange(S, applyLabel(S, [], 'copied'))).toBe('Copied');

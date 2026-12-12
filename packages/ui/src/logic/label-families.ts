@@ -41,6 +41,8 @@ export interface LabelFamily extends LabelDef {
   appliedText?: string;
   /** The status text once the family is taken off an item ("Restored"). */
   removedText?: string;
+  /** The icon of the button that takes the family off an item. Default: the family's icon. */
+  undoIcon?: string;
   /** Which swipe reveals this family. At most one family per side. */
   side?: SwipeSide;
   /** True when items carrying the family leave the default view. They are kept. */
@@ -94,6 +96,7 @@ export const TRIAGE_LABEL_SCHEME: LabelScheme = deepFreeze({
       appliedText: 'Archived',
       removedText: 'Restored',
       icon: 'archive',
+      undoIcon: 'archive-restore',
       description: 'Out of the main view, kept',
       side: 'trailing',
       hides: true,
@@ -113,6 +116,7 @@ export const TRIAGE_LABEL_SCHEME: LabelScheme = deepFreeze({
       appliedText: 'Saved',
       removedText: 'Unsaved',
       icon: 'bookmark',
+      undoIcon: 'bookmark-minus',
       description: 'Worth coming back to',
       side: 'leading',
       slot: 'disposition',
@@ -448,7 +452,7 @@ export function swipeActions(
   }
   out.push(held === undefined
     ? { id: `apply:${family.id}`, kind: 'apply', label: family.id, family: family.id, name: family.verb ?? family.name, icon: family.icon, primary: true }
-    : { id: `remove:${family.id}`, kind: 'remove', label: family.id, family: family.id, name: family.undoVerb ?? 'Remove', icon: family.icon, primary: true });
+    : { id: `remove:${family.id}`, kind: 'remove', label: family.id, family: family.id, name: family.undoVerb ?? 'Remove', icon: family.undoIcon ?? family.icon, primary: true });
   return out;
 }
 
@@ -460,17 +464,25 @@ export function runLabelAction(scheme: LabelScheme, labels: readonly string[], a
 }
 
 /**
+ * What an item holding the label is said to be, the same words on a chip, in a toast and in a
+ * status line: the family's state for its general label ("Archived"), the state and the name for a
+ * specific one ("Archived · Done"), the name alone for a mark or a free label ("Copied").
+ */
+export function labelStatusText(scheme: LabelScheme, id: string): string {
+  const family = familyOf(scheme, id);
+  const def = describeLabel(scheme, id);
+  if (!family) return def.name;
+  const state = family.appliedText ?? family.name;
+  return family.id === id ? state : `${state} · ${def.name}`;
+}
+
+/**
  * A short sentence for a status line or an undo toast: what the change did to the item
- * ("Archived", "Archive: Done", "Restored", "Copied"). Empty when nothing changed.
+ * ("Archived", "Archived · Done", "Restored", "Copied"). Empty when nothing changed.
  */
 export function describeLabelChange(scheme: LabelScheme, labelChange: LabelChange): string {
   const added = labelChange.added[0];
-  if (added !== undefined) {
-    const family = familyOf(scheme, added);
-    const def = describeLabel(scheme, added);
-    if (!family) return def.name;
-    return family.id === added ? family.appliedText ?? family.name : `${family.name}: ${def.name}`;
-  }
+  if (added !== undefined) return labelStatusText(scheme, added);
   const removed = labelChange.removed[0];
   if (removed === undefined) return '';
   const family = familyOf(scheme, removed);

@@ -18,6 +18,7 @@ export {
   defineLabelScheme,
   describeLabel,
   describeLabelChange,
+  labelStatusText,
   familyOf,
   familyOptions,
   freeLabelOptions,
