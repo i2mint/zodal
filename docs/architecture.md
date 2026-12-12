@@ -82,6 +82,7 @@ type FilterExpression =
 - `createZustandStoreSlice(collection, provider?)` — Zustand `create()` compatible
 - `createRendererRegistry()` — ranked tester registry with `PRIORITY` bands
 - `FEEDBACK_MS`, `feedbackFor(expectedMs)`, `createActionFeedback(action, options)` — the response-time limits and one action's pressed-to-settled state (pending at once, delayed indicator, double-tap guard); see design principle 6
+- `@zodal/ui/logic` (its own entry; the root does not repeat it) — framework-free logic that imports no package, so a page without a bundler or Zod can inline it: **label families** (`TRIAGE_LABEL_SCHEME`, `applyLabel`, `toggleLabel`, `hasLabel`, `isHidden`, `labelViews`, `inLabelView`, `swipeActions`, `resolveCustomLabel`, `labelViewFilter`; a label is a path, `archive/done`, and its family is the first segment), the **headless controller** of a labelled list (`createLabelController`: change one item or many, save, take a failed save back, undo each change by itself) and the **row swipe gesture** as a pure state machine (`swipeStart` / `swipeMove` / `swipeEnd`, `DEFAULT_SWIPE_SETTINGS`). Decision: [adr/0003-labelled-rows-and-swipe-actions.md](adr/0003-labelled-rows-and-swipe-actions.md)
 - `toPrompt(collection)` — AI/LLM-consumable description
 - `toCode(collection, options?)` — TypeScript code generation
 

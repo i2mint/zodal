@@ -14,6 +14,7 @@ zodal is a TypeScript/JavaScript monorepo for declarative, schema-driven collect
 | [ideas-and-future.md](ideas-and-future.md) | Unimplemented ideas, future directions, deferred features |
 | [known-issues.md](known-issues.md) | Known limitations, gotchas, workarounds |
 | [adr/0001-feedback-principle.md](adr/0001-feedback-principle.md) | Decision: every pressable acknowledges at once, pending is guarded, waits escalate (the feedback principle in `@zodal/ui` and the renderers) |
+| [adr/0003-labelled-rows-and-swipe-actions.md](adr/0003-labelled-rows-and-swipe-actions.md) | Decision: label families and the row swipe gesture live in `@zodal/ui/logic` (zod-free), renderers draw over them; swipe is a shortcut to a visible menu. Research: [research/swipe-labels/synthesis.md](research/swipe-labels/synthesis.md) |
 | [views-selection.md](views-selection.md) | Views, selection, collections and trash: the terminology, the four types (`Selection`, `Ordering`, `Membership`, `Query`) and which one answers which request |
 
 ### Research & Design (reference)

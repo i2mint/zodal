@@ -32,6 +32,11 @@ Conventions, patterns, and helpers for implementing zodal features.
 - Shared state types (`SortingState`, `ColumnFilter`, `PaginationState`, `FilterExpression`) live in `@zodal/core/types.ts`
 - Inference types (`InferenceTrace`, `InferenceStep`) also in `@zodal/core/types.ts`
 
+### Logic that needs no schema: `@zodal/ui/logic`
+- `packages/ui/src/logic/` holds framework-free modules that import no package (not `zod`, not `@zodal/core`): label families, the headless label controller, the row swipe gesture. `src/logic.ts` is their entry and their only path (the root entry does not re-export them); `tests/logic-entry.test.ts` fails when anything under it reaches a package
+- A renderer bundles that entry into a one-file build for pages without a bundler, so a module that needs Zod does not go there
+- Labelling list rows (archive, save, custom labels, swipe): read `docs/adr/0003-labelled-rows-and-swipe-actions.md` first
+
 ## Inference Engine
 
 ### Layer order (lowest to highest precedence)

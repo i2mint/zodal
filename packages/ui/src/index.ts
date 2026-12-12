@@ -210,3 +210,5 @@ export { toPrompt } from './prompt.js';
 // Code generation (pure, no Node.js deps — for Node.js file I/O use '@zodal/ui/node')
 export { toCode } from './codegen.js';
 export type { CodegenOptions, WriteResult } from './codegen.js';
+
+// Label families and the row swipe gesture live on their own entry, '@zodal/ui/logic', and only there.

@@ -46,7 +46,7 @@ Each provides concrete components for a UI library:
 | npm package | Folder | UI Library | Status |
 |-------------|--------|-----------|--------|
 | `@zodal/ui-shadcn` | `zodal-ui-shadcn/` | shadcn/ui (React) | Plain HTML baseline, ready for real shadcn components |
-| `@zodal/ui-vanilla` | `zodal-ui-vanilla/` | Vanilla DOM (no framework) | Published 0.2.0; same renderer set as shadcn |
+| `@zodal/ui-vanilla` | `zodal-ui-vanilla/` | Vanilla DOM (no framework) | Same renderer set as shadcn, plus labelled rows with swipe actions (`createLabelledRows`, and a one-file build for pages with no bundler) |
 
 ### Domain specializations and the composition tier
 
@@ -80,6 +80,11 @@ Each provides concrete components for a UI library:
 → Create `zodal-ui-<lib>/` as a new directory at the `_zodals/` level
 → Follow the pattern in `zodal/.claude/skills/zodal-ui-renderer/SKILL.md`
 → Use `zodal-ui-shadcn` as a template
+
+### "Rows of a list should be archived, saved or labelled (by swipe, menu or key), not deleted"
+→ The model and the gesture are `@zodal/ui/logic` (`zodal/packages/ui/src/logic/`: label families, the swipe state machine; no DOM, no Zod)
+→ The DOM renderers are `zodal-ui-vanilla/src/labelled/` (`createLabelledRows`; `docs/labelled-rows.md`)
+→ Decision and seams: `zodal/docs/adr/0003-labelled-rows-and-swipe-actions.md`. Hierarchies, tags as membership edges and facet counts stay in `zodal-groups`
 
 ### "I need to fix how inference works"
 → `zodal/packages/core/src/inference.ts` — all 6 inference layers are here
