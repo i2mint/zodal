@@ -438,6 +438,12 @@ export interface CollectionConfig<TShape extends Record<string, unknown> = Recor
   affordances?: CollectionAffordances;
   /** Per-field affordance overrides (merged with Zod .meta()). */
   fields?: Partial<Record<keyof TShape, Partial<FieldAffordance>>>;
+  /**
+   * What to do with a key of `fields` that names no field of the schema (a typo, or a config
+   * built at runtime from JSON or by an agent): `'warn'` (default) logs one warning naming each
+   * such key and the closest field, `'throw'` refuses the collection, `'ignore'` says nothing.
+   */
+  unknownFields?: 'warn' | 'throw' | 'ignore';
   /** Custom operations beyond CRUD. */
   operations?: OperationDefinition[];
   /**

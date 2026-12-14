@@ -54,9 +54,9 @@
 
 ## No Schema Validation on defineCollection
 
-**Issue**: `defineCollection()` accepts any `z.ZodObject<any>`. It doesn't validate that the schema is well-formed or that config field names match the schema's shape. Misspelled field names in `CollectionConfig.fields` are silently ignored.
+**Issue**: `defineCollection()` accepts any `z.ZodObject<any>` and doesn't validate that the schema is well-formed.
 
-**Future**: Add a `strict` mode that warns about config fields not present in the schema.
+**Resolved part (zodal#176)**: a key of `CollectionConfig.fields` that names no field of the schema (a typo, or a config built at runtime) is reported: one `console.warn` (once per message) naming each such key and, for a likely typo, the field meant, by default. `unknownFields: 'throw'` refuses the collection instead, and `unknownFields: 'ignore'` says nothing. An unknown affordance name inside a field's entry (`{ sortabel: true }`) is not checked yet.
 
 ## ESM-Only Internal Imports
 

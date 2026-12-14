@@ -186,7 +186,8 @@ export function defineCollection<TSchema extends z.ZodObject<any>>(
   // 1. Resolve collection-level affordances
   const affordances = resolveCollectionAffordances(config?.affordances);
 
-  // 2. Resolve per-field affordances
+  // 2. Resolve per-field affordances (a key naming no field is reported first: it would do nothing)
+  checkFieldKeys(schema, config?.fields, config?.unknownFields ?? 'warn');
   const fieldAffordances = resolveAllFieldAffordances(schema, config?.fields);
 
   // 2b. History stores what people typed: never on a secret, whatever layer set it.
@@ -310,6 +311,78 @@ function resolveCollectionAffordances(
   }
 
   return merged;
+}
+
+/** At most this many names in a warning, each list (the rest summed up as "and N more"). */
+const LIST_AT_MOST = 20;
+/** Warnings already printed: one per distinct message, however often a collection is defined. */
+const warned = new Set<string>();
+
+/**
+ * Report the keys of `config.fields` that name no field of the schema, each with the closest
+ * field name when one is a likely typo, as `mode` says: warn (once per message), throw, or say
+ * nothing.
+ */
+function checkFieldKeys(
+  schema: z.ZodObject<any>,
+  fields: Partial<Record<string, unknown>> | undefined,
+  mode: 'warn' | 'throw' | 'ignore',
+): void {
+  if (mode !== 'warn' && mode !== 'throw' && mode !== 'ignore') throw new Error(`defineCollection: unknownFields is 'warn', 'throw' or 'ignore', not ${JSON.stringify(mode)}`);
+  if (!fields || mode === 'ignore') return;
+  const names = Object.keys(schema.shape as Record<string, unknown>);
+  const known = new Set(names);
+  const unknown = Object.keys(fields).filter((key) => !known.has(key));
+  if (!unknown.length) return;
+  const list = (items: string[]) => items.length > LIST_AT_MOST ? `${items.slice(0, LIST_AT_MOST).join(', ')} and ${items.length - LIST_AT_MOST} more` : items.join(', ');
+  const describe = (key: string, i: number) => {
+    const head = key.split('.')[0];
+    if (key.includes('.') && known.has(head)) return `'${key}' (config.fields is top-level only: set it on the '${head}' field's own schema)`;
+    const near = i < LIST_AT_MOST ? closestName(key, names) : undefined;
+    return near ? `'${key}' (did you mean '${near}'?)` : `'${key}'`;
+  };
+  const message = `defineCollection: config.fields names ${unknown.length === 1 ? 'a field' : 'fields'} the schema does not have: ${list(unknown.map(describe))}. ${unknown.length === 1 ? 'Its settings do' : 'Their settings do'} nothing. Fields: ${list(names)}.`;
+  if (mode === 'throw') throw new Error(message);
+  if (warned.has(message)) return;
+  warned.add(message);
+  console.warn(`${message} (unknownFields: 'throw' refuses it, 'ignore' silences this.)`);
+}
+
+/**
+ * The one name in `names` nearest to `key` (case ignored) when it is a likely typo: at most a
+ * third of the key's letters off, never for a key under three letters, and never on a tie.
+ */
+function closestName(key: string, names: readonly string[]): string | undefined {
+  const MIN_LENGTH = 3;
+  const MAX_LENGTH = 64;
+  if (key.length < MIN_LENGTH || key.length > MAX_LENGTH) return undefined;
+  const limit = Math.floor(key.length / 3);
+  const lower = key.toLowerCase();
+  // Edits, with two swapped letters counted as one (optimal string alignment), on three rows.
+  const distance = (a: string, b: string): number => {
+    let before: number[] = [];
+    let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+      const row = [i];
+      for (let j = 1; j <= b.length; j++) {
+        row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) row[j] = Math.min(row[j], before[j - 2] + 1);
+      }
+      before = prev;
+      prev = row;
+    }
+    return prev[b.length];
+  };
+  let best: string | undefined;
+  let bestD = Infinity;
+  let tie = false;
+  for (const name of names) {
+    if (Math.abs(name.length - key.length) > limit) continue; // too far apart in length to be a typo
+    const d = distance(lower, name.toLowerCase());
+    if (d < bestD) [best, bestD, tie] = [name, d, false];
+    else if (d === bestD) tie = true;
+  }
+  return best !== undefined && !tie && bestD <= limit ? best : undefined;
 }
 
 function resolveAllFieldAffordances(
