@@ -16,8 +16,6 @@
  * `pointerdown`) itself. The decision and its research: `docs/adr/0001-feedback-principle.md`.
  */
 
-import type { OperationCommandResult } from '@zodal/core';
-
 /**
  * The response-time limits, in milliseconds. One source of truth for every renderer and app.
  *
@@ -195,7 +193,7 @@ const systemClock: FeedbackClock = {
 
 /** Default failure test: a zodal command result `{ ok: false, error }`. */
 export function isCommandFailure(value: unknown): boolean {
-  return typeof value === 'object' && value !== null && (value as Partial<OperationCommandResult<unknown>>).ok === false;
+  return typeof value === 'object' && value !== null && (value as { ok?: unknown }).ok === false;
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {

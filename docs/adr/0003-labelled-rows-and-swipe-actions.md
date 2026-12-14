@@ -40,7 +40,7 @@ WCAG 2.5.1 and 2.5.7 require a path with no gesture. A renderer of this componen
 
 ### 4. `@zodal/ui/logic` is a zod-free entry, and the only path to these modules
 
-A static page that inlines its scripts cannot carry Zod. The new entry re-exports only modules that import no package at all, and a test walks its import graph to keep it so. The root entry does not repeat them: one API has one import path, and names such as `MAIN_VIEW` stay out of the namespace where the view model of `docs/views-selection.md` lives. `tag-logic` is not moved there: it reaches Zod through `optionRaw`, and moving it is a separate change.
+A static page that inlines its scripts cannot carry Zod. The new entry re-exports only modules that import no package at all, and a test walks its import graph to keep it so. The root entry does not repeat them: one API has one import path, and names such as `MAIN_VIEW` stay out of the namespace where the view model of `docs/views-selection.md` lives. One exception, added for i2mint/zodal#179: the action feedback (`FEEDBACK_MS`, `createActionFeedback`, `isCommandFailure`, `logic/feedback.ts`) is on both entries, because it was on the root first and a zod-free page needs it for a button. In the ESM build both entries share one module; the CJS build carries two copies, so compare its results, not its objects. `tag-logic` is not moved there: it reaches Zod through `optionRaw`, and moving it is a separate change.
 
 ### 5. The headless controller is logic too, and a change is always a list
 
@@ -65,6 +65,7 @@ Bulk labelling in a renderer (tick boxes, "all matching") is not built here. Whe
 | Seam | v1 default | Replacement already in view |
 |---|---|---|
 | the scheme | `TRIAGE_LABEL_SCHEME` | a host's own families and names |
+| the names people typed for their labels | the scheme's `names` (to start with), `withLabelName`, and the controller's `nameLabel` with `saveNames(names)` | stored beside the labels, in the same `DataProvider` |
 | where labels are stored | the host's `labels` (to start with) and `save(id, labels)` | a zodal `DataProvider` field; `@zodal/groups-core` membership edges ([i2mint/zodal-groups#86](https://github.com/i2mint/zodal-groups/issues/86)) |
 | undo | the host's `offerUndo` | `undo-toast` (`offerUndo`) |
 | gesture numbers | `DEFAULT_SWIPE_SETTINGS` | a host's `Partial<SwipeSettings>` |

@@ -19,6 +19,7 @@ import {
   countLabelViews,
   defineLabelScheme,
   describeLabelChange,
+  withLabelName,
   inLabelView,
   removeLabel,
   runLabelAction,
@@ -58,6 +59,8 @@ export interface LabelControllerMessages {
   undone: string;
   nothingToUndo: string;
   saveFailed: string;
+  /** `saveNames` failed: the typed name is shown until the page reloads. Optional, so a full set of messages written before it still type-checks. */
+  nameSaveFailed?: string;
   /** After a label with no family was taken off. */
   removed: (name: string) => string;
   /** One change to several items: the count and what one of them would have said. */
@@ -68,6 +71,7 @@ export const DEFAULT_LABEL_CONTROLLER_MESSAGES: LabelControllerMessages = Object
   undone: 'Undone',
   nothingToUndo: 'Nothing to undo',
   saveFailed: 'Could not save: the label was not changed',
+  nameSaveFailed: "Could not save the label's name",
   removed: (name: string) => `${name} removed`,
   many: (count: number, one: string) => `${count} items: ${one}`,
 });
@@ -88,6 +92,13 @@ export interface LabelControllerOptions {
   labels?: Record<string, readonly string[]>;
   /** Store one item's labels. A rejected promise takes the change back and says so. */
   save?: (id: string, labels: string[], change: LabelChange) => void | Promise<void>;
+  /**
+   * Store the names people typed for their labels (`scheme.names` after `nameLabel`), beside the
+   * labels. Each call carries the whole map, one after another: a save that never settles holds
+   * back the ones after it. Names saved elsewhere meanwhile (another tab) are not merged in; a
+   * store that needs that merges on its side.
+   */
+  saveNames?: (names: Readonly<Record<string, string>>) => void | Promise<void>;
   /** Show an undo toast. Default: none; `undo()` still works. */
   offerUndo?: (offer: UndoOffer) => void;
   /** Say a sentence to assistive tech. */
@@ -99,7 +110,14 @@ export interface LabelControllerOptions {
 }
 
 export interface LabelController {
-  scheme: LabelScheme;
+  /** The scheme, its `names` included: read it at each use, as `nameLabel` replaces it. */
+  readonly scheme: LabelScheme;
+  /**
+   * Keep the name a person typed for a label they made (`resolveCustomLabel`'s `name`), so it is
+   * shown as typed; calls `saveNames` when it changes the names. Returns whether it did. Call it
+   * before `apply`, so the redraw `apply` triggers already shows the name.
+   */
+  nameLabel(id: string, name: string): boolean;
   messages: LabelControllerMessages;
   labelsOf(id: string): string[];
   /** Replace an item's labels without announcing, saving or offering undo (fresh data arrived). */
@@ -127,7 +145,7 @@ const sameLabels = (a: readonly string[], b: readonly string[]) => a.length === 
 
 /** Build the headless controller of a labelled list. */
 export function createLabelController(options: LabelControllerOptions = {}): LabelController {
-  const scheme = options.scheme ? defineLabelScheme(options.scheme) : TRIAGE_LABEL_SCHEME;
+  let scheme = options.scheme ? defineLabelScheme(options.scheme) : TRIAGE_LABEL_SCHEME;
   const messages: LabelControllerMessages = { ...DEFAULT_LABEL_CONTROLLER_MESSAGES, ...(options.messages ?? {}) };
   const depth = options.undoDepth ?? DEFAULT_UNDO_DEPTH;
   const held = new Map<string, string[]>();
@@ -182,6 +200,22 @@ export function createLabelController(options: LabelControllerOptions = {}): Lab
     void run.finally(() => { if (saving.get(id) === run) saving.delete(id); });
   }
 
+  /**
+   * Send the whole names map, one save after another, so an older slow save cannot land after a
+   * newer one. Only the newest save's failure is said; a name not saved stays shown until reload.
+   */
+  let namesTurn = 0;
+  let namesSaving: Promise<void> = Promise.resolve();
+  function storeNames(names: Readonly<Record<string, string>>): void {
+    if (!options.saveNames) return;
+    const mine = ++namesTurn;
+    const send = () => options.saveNames!(names);
+    const failed = () => {
+      if (namesTurn === mine) say(messages.nameSaveFailed ?? DEFAULT_LABEL_CONTROLLER_MESSAGES.nameSaveFailed ?? '');
+    };
+    namesSaving = namesSaving.then(send).then(undefined, failed);
+  }
+
   function commit(changes: LabelItemChange[], given?: LabelVia | LabelChangeOptions): LabelledChange | null {
     const real = changes.filter(({ change }) => change.added.length > 0 || change.removed.length > 0);
     if (real.length === 0) return null;
@@ -219,7 +253,16 @@ export function createLabelController(options: LabelControllerOptions = {}): Lab
     (typeof ids === 'string' ? [ids] : [...new Set(ids)]).map(id => ({ id, change: make(labelsOf(id)) }));
 
   return {
-    scheme,
+    get scheme() {
+      return scheme;
+    },
+    nameLabel(id, name) {
+      const next = withLabelName(scheme, id, name);
+      if (next === scheme) return false;
+      scheme = next;
+      storeNames(next.names ?? {});
+      return true;
+    },
     messages,
     labelsOf,
     setLabels(id, labels) {

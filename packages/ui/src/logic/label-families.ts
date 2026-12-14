@@ -65,6 +65,13 @@ export interface LabelScheme {
   allowCustom?: boolean;
   /** Ids a typed free label may not take: the host's own words (the names of its other views, say). */
   readonly reserved?: readonly string[];
+  /**
+   * The names people typed for the labels they made (`{ 'wait-for-bob': 'Wait for Bob' }`), which
+   * the id alone cannot give back: its slug lost the casing and whatever it dropped. `withLabelName`
+   * adds one; the host stores them where it stores labels and passes them back here. A label the
+   * scheme defines keeps its own name.
+   */
+  readonly names?: Readonly<Record<string, string>>;
 }
 
 /** A change to one item's labels. Undo is `before`. */
@@ -168,6 +175,9 @@ export function labelSchemeProblems(scheme: LabelScheme): string[] {
         problems.push(`label id "${label.id}" must be "${family.id}${LABEL_SEPARATOR}<slug>"`);
       }
     }
+  }
+  for (const [id, name] of Object.entries(scheme.names ?? {})) {
+    if (typeof name !== 'string' || !name.trim()) problems.push(`the name of label "${id}" must be a non-empty string`);
   }
   for (const mark of scheme.marks ?? []) {
     note(mark.id, 'marks');
@@ -297,12 +307,17 @@ export function slugifyLabel(text: string): string {
     .replace(/[^\p{Ll}\p{Lo}\p{M}\p{N}+#-]/gu, '')
     .replace(/^[\p{M}+#-]+/u, '')
     .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '');
+    .replace(/^-|-$/g, '')
+    // Composed again: a character dropped between a letter and its mark leaves the pair apart,
+    // and a slug must come out of slugifyLabel unchanged.
+    .normalize('NFC');
 }
 
 /**
  * Resolve text a person typed into a label id, under a family (`archive/<slug>`) or free.
- * Typing the name of a label the scheme already has returns that label.
+ * Typing the name of a label the scheme already has returns that label; typing one a person made
+ * before returns it under the name it was first given (`scheme.names`). Otherwise `name` is the
+ * text as typed: keep it with `withLabelName` so it is shown that way.
  */
 export function resolveCustomLabel(scheme: LabelScheme, text: string, familyId?: string): CustomLabelResult {
   const slug = slugifyLabel(text);
@@ -313,15 +328,61 @@ export function resolveCustomLabel(scheme: LabelScheme, text: string, familyId?:
     if (family.allowCustom === false) return { ok: false, reason: 'notAllowed' };
     const id = family.id + LABEL_SEPARATOR + slug;
     const known = (family.labels ?? []).find(l => l.id === id || slugifyLabel(l.name) === slug);
-    return { ok: true, id: known?.id ?? id, name: known?.name ?? text.trim() };
+    return { ok: true, id: known?.id ?? id, name: known?.name ?? keptName(scheme, id) ?? text.trim() };
   }
   if (scheme.allowCustom === false) return { ok: false, reason: 'notAllowed' };
   const taken = scheme.families.some(f => f.id === slug) || (scheme.marks ?? []).some(m => m.id === slug);
   if (taken || slug === MAIN_VIEW || slug === ALL_VIEW || (scheme.reserved ?? []).includes(slug)) return { ok: false, reason: 'reserved' };
-  return { ok: true, id: slug, name: text.trim() };
+  return { ok: true, id: slug, name: keptName(scheme, slug) ?? text.trim() };
 }
 
-/** A label's definition in the scheme, or one made from its id for a label a person typed. */
+/** The name kept for `id` in `scheme.names`: an own string property only (never `constructor`). */
+function keptName(scheme: LabelScheme, id: string): string | undefined {
+  const names = scheme.names;
+  if (!names || !Object.hasOwn(names, id)) return undefined;
+  const name = names[id];
+  return typeof name === 'string' ? name : undefined;
+}
+
+/** Could `resolveCustomLabel` give this id for something a person typed? */
+function isTypedId(scheme: LabelScheme, id: string): boolean {
+  // A part the resolver gives is its own slug (`slugifyLabel` returns a slug unchanged).
+  const slugged = (part: string) => part.length > 0 && part.length <= MAX_LABEL_LENGTH && slugifyLabel(part) === part;
+  const [head, tail, ...rest] = id.split(LABEL_SEPARATOR);
+  if (rest.length > 0 || !head) return false;
+  if (tail !== undefined) {
+    const family = scheme.families.find(f => f.id === head);
+    // A tail that names one of the family's own labels resolves to that label instead.
+    return family !== undefined && family.allowCustom !== false && slugged(tail)
+      && !(family.labels ?? []).some(l => slugifyLabel(l.name) === tail);
+  }
+  return scheme.allowCustom !== false && slugged(head) && head !== MAIN_VIEW && head !== ALL_VIEW
+    && !(scheme.reserved ?? []).includes(head);
+}
+
+/** Is `id` one of the scheme's own labels (a family, a specific label it lists, or a mark)? */
+function isDefined(scheme: LabelScheme, id: string): boolean {
+  return scheme.families.some(f => f.id === id || (f.labels ?? []).some(l => l.id === id))
+    || (scheme.marks ?? []).some(m => m.id === id);
+}
+
+/**
+ * The scheme with `name` kept for the label `id` a person made, so `describeLabel` shows it as
+ * typed. The same scheme back when there is nothing to keep: a label the scheme defines, an id
+ * `resolveCustomLabel` could not have given (a view's, a reserved one, one under a family that
+ * takes no typed labels), an empty name, or the name already kept. Store the result's `names`
+ * where the labels are stored.
+ */
+export function withLabelName(scheme: LabelScheme, id: string, name: string): LabelScheme {
+  const trimmed = typeof name === 'string' ? name.trim() : '';
+  if (!trimmed || isDefined(scheme, id) || !isTypedId(scheme, id) || keptName(scheme, id) === trimmed) return scheme;
+  return { ...scheme, names: { ...scheme.names, [id]: trimmed } };
+}
+
+/**
+ * A label's definition in the scheme; for a label a person made, its kept name (`scheme.names`),
+ * else a name made from its id (`wait-for-bob` is "Wait for bob").
+ */
 export function describeLabel(scheme: LabelScheme, id: string): LabelDef {
   for (const family of scheme.families) {
     if (family.id === id) return family;
@@ -330,6 +391,8 @@ export function describeLabel(scheme: LabelScheme, id: string): LabelDef {
   }
   const mark = (scheme.marks ?? []).find(m => m.id === id);
   if (mark) return mark;
+  const typed = keptName(scheme, id);
+  if (typed) return { id, name: typed };
   const tail = id.slice(id.lastIndexOf(LABEL_SEPARATOR) + 1).replace(/-/g, ' ');
   return { id, name: tail.charAt(0).toUpperCase() + tail.slice(1) };
 }

@@ -2,10 +2,11 @@
 /**
  * `@zodal/ui/logic`: the framework-free logic that needs no schema, on its own entry.
  *
- * This is the only path to these modules (the root entry does not repeat them). Nothing in it
- * imports `zod` or `@zodal/core`, so a renderer can bundle it into one small file for a page
- * that has no bundler and no Zod (a test keeps it that way). Today: label families, the
- * headless controller of a labelled list, and the row swipe gesture.
+ * This is the only path to the label and swipe modules (the root entry does not repeat them).
+ * Nothing in it imports `zod` or `@zodal/core` at run time, so a renderer can bundle it into one
+ * small file for a page that has no bundler and no Zod (a test keeps it that way). Today: label
+ * families, the headless controller of a labelled list, the row swipe gesture, and the action
+ * feedback a button shows (also on the root entry, the same functions).
  */
 
 export {
@@ -40,6 +41,7 @@ export {
   slugifyLabel,
   swipeActions,
   toggleLabel,
+  withLabelName,
 } from './logic/label-families.js';
 export type {
   CustomLabelResult,
@@ -92,3 +94,6 @@ export type {
   LabelledChange,
   UndoOffer,
 } from './logic/label-controller.js';
+
+export { FEEDBACK_MS, feedbackFor, createActionFeedback, isCommandFailure } from './logic/feedback.js';
+export type { ActionFeedback, ActionFeedbackOptions, ActionFeedbackState, ActionStatus, FeedbackClock, FeedbackLevel } from './logic/feedback.js';
