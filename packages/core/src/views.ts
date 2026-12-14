@@ -30,6 +30,7 @@ import { FILTER_OPERATORS } from './types.js';
 import type { FilterCondition, FilterExpression, FilterOperator, SortingState } from './types.js';
 import { compareSortKeys, filterToFunction, matchesSearch } from './filters.js';
 import { defaultIdOf, restoreOrder } from './order.js';
+import { isPlainObject } from './inference.js';
 import type { IdOf } from './order.js';
 
 /** An item's id, as views and selections hold it. */
@@ -298,16 +299,18 @@ export function setSelected(selection: Selection, ids: readonly ItemId[], on: bo
   const matches = matcherOf(selection, options, 'setSelected');
   const include = new Set(selection.include ?? []);
   const exclude = new Set(selection.exclude ?? []);
+  let changed = false;
   for (const id of ids) {
     const matched = matches(id);
     if (on) {
-      exclude.delete(id);
-      if (!matched) include.add(id);
+      changed = exclude.delete(id) || changed;
+      if (!matched && !include.has(id)) changed = !!include.add(id);
     } else {
-      include.delete(id);
-      if (matched) exclude.add(id);
+      changed = include.delete(id) || changed;
+      if (matched && !exclude.has(id)) changed = !!exclude.add(id);
     }
   }
+  if (!changed) return selection;
   const out: Selection = { ...selection };
   if (include.size || selection.include) out.include = [...include];
   if (exclude.size || selection.exclude) out.exclude = [...exclude];
@@ -350,6 +353,18 @@ export function forgetSelected(selection: Selection, ids: readonly ItemId[]): Se
   const gone = new Set(ids);
   if (selection.kind === 'ids') return { kind: 'ids', ids: selection.ids.filter((x) => !gone.has(x)) };
   return { ...selection, include: selection.include?.filter((x) => !gone.has(x)) };
+}
+
+/** Structural equality of two JSON values (objects by key, not key order; `undefined` keys ignored). */
+export function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => jsonEqual(x, b[i]));
+  }
+  if (!isPlainObject(a) || !isPlainObject(b)) return false;
+  const ka = Object.keys(a).filter((k) => a[k] !== undefined);
+  const kb = Object.keys(b).filter((k) => b[k] !== undefined);
+  return ka.length === kb.length && ka.every((k) => jsonEqual(a[k], b[k]));
 }
 
 // -- ordering ---------------------------------------------------------------------------------

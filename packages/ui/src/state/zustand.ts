@@ -89,9 +89,13 @@ export function createZustandStoreSlice<T>(
   const store = createCollectionStore<T>(collection, { key, toQuery, evaluate });
 
   return (set, get) => {
-  // The mutation overlays change `items` directly: re-derive the selection after each of them.
+  // The mutation overlays change `items` directly: re-derive the selection when they do.
   const setSynced = (fn: (state: any) => any) =>
-    set((s: CollectionState<T>) => store.actions.syncSelection({ ...s, ...fn(s) }));
+    set((s: CollectionState<T>) => {
+      const patch = fn(s);
+      return patch && 'items' in patch ? store.actions.syncSelection({ ...s, ...patch }) : patch;
+    });
+  const idFieldName = typeof collection.idField === 'string' ? collection.idField : 'id';
   // Mutations in the slice's mode (zodal#110); their overlays survive a refetch.
   const m = provider ? createMutations<any>(provider as DataProvider<any>, get, setSynced, { ...mutations, idField: collection.idField }) : undefined;
   return {
@@ -172,13 +176,20 @@ export function createZustandStoreSlice<T>(
     ...(m ? {
       createItem: (data: Partial<T>, options?: MutationCallOptions) => m.create(data as any, options),
       updateItem: (id: string, data: Partial<T>, options?: MutationCallOptions) => m.update(id, data as any, options),
-      // A deleted item leaves the selection once it is gone from the list (an undone delete keeps it).
-      deleteItem: (id: string, options?: MutationCallOptions) =>
-        m.delete(id, options).then((r) => {
-          const gone = !(get() as CollectionState<T>).items.some((item: any) => String((key ? key(item) : collection.key?.keyOf(item)) ?? item?.id) === id);
-          if (gone) set((s: CollectionState<T>) => store.actions.syncSelection(s, [id]));
+      // A deleted item leaves the selection once it is gone from the list (an undone delete keeps
+      // it). The selection names items by the store's key, which may differ from the provider id.
+      deleteItem: (id: string, options?: MutationCallOptions) => {
+        const items = (get() as CollectionState<T>).items;
+        const at = items.findIndex((item: any) => String(item?.[idFieldName]) === id);
+        const selectionKey = at >= 0 ? store.keyOf(items[at]!, at) : id;
+        const done = m.delete(id, options).then((r) => {
+          const gone = !(get() as CollectionState<T>).items.some((item: any) => String(item?.[idFieldName]) === id);
+          if (gone) set((s: CollectionState<T>) => store.actions.syncSelection(s, [selectionKey]));
           return r;
-        }),
+        });
+        done.catch(() => {}); // as the mutations' own promises: never an unhandled rejection
+        return done;
+      },
       flushMutations: () => m.flush(),
       dismissMutation: (mutationId: string) => m.dismiss(mutationId),
     } : {}),
@@ -189,9 +200,10 @@ export function createZustandStoreSlice<T>(
         const state = get() as CollectionState<T>;
         set((s: CollectionState<T>) => store.actions.setLoading(s, true));
         try {
+          const search = state.globalFilter || undefined;
           const { data, total } = await provider.getList({
             sort: state.sorting,
-            search: state.globalFilter || undefined,
+            search,
             pagination: {
               page: state.pagination.pageIndex + 1,
               pageSize: state.pagination.pageSize,
@@ -201,7 +213,9 @@ export function createZustandStoreSlice<T>(
           set((s: CollectionState<T>) => {
             // Unsettled mutations stay visible over the fresh list.
             const shown = m ? (m.overlay(data as any[]) as T[]) : data;
-            let next = store.actions.setItems(s, shown, total + (shown.length - data.length));
+            // The provider ran the search: record it, so "all matching" that search covers every row it sent.
+            const ran = params?.filter || params?.search !== undefined ? undefined : search ? { search } : {};
+            let next = store.actions.setItems(s, shown, total + (shown.length - data.length), ran);
             next = store.actions.setLoading(next, false);
             next = store.actions.setError(next, null);
             return next;

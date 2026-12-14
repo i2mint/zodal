@@ -178,4 +178,42 @@ describe('createZustandStoreSlice: selection', () => {
     await store.getState().deleteItem!('2');
     expect(store.getState().selection).toEqual({ kind: 'ids', ids: ['3'] });
   });
+
+  it('a delete forgets the item by the store key, not the provider id', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { key: (x) => x.name }));
+    await store.getState().fetchData!();
+    store.getState().toggleSelected('Alpha');
+    await store.getState().deleteItem!('1');
+    expect(store.getState().selection).toEqual({ kind: 'ids', ids: [] });
+  });
+
+  it('a failed delete that nobody awaits is not an unhandled rejection, and keeps the selection', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    provider.delete = async () => { throw new Error('boom-delete'); };
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider));
+    await store.getState().fetchData!();
+    store.getState().toggleSelected('1');
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      void store.getState().deleteItem!('1');
+      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
+    expect(store.getState().selection).toEqual({ kind: 'ids', ids: ['1'] });
+  });
+
+  it('fetchData records the search the provider ran, so "all matching" it covers every row it sent', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider));
+    store.getState().setGlobalFilter('a');
+    await store.getState().fetchData!();
+    expect(store.getState().itemsQuery).toEqual({ search: 'a' });
+    store.getState().selectAllMatching();
+    expect(Object.keys(store.getState().rowSelection).sort()).toEqual(store.getState().items.map((x) => x.id).sort());
+  });
 });

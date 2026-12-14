@@ -16,7 +16,7 @@ import type {
   Query,
   Selection,
 } from '@zodal/core';
-import { forgetSelected, queryMatcher, selectionPredicate } from '@zodal/core';
+import { forgetSelected, jsonEqual, queryMatcher, selectionPredicate } from '@zodal/core';
 import { availableViews, initialView } from '../generators/view-config.js';
 import { FEEDBACK_MS } from '../feedback.js';
 import * as sel from './selection.js';
@@ -82,6 +82,12 @@ export interface CollectionState<T> extends SelectionState {
    * write it back with `setRowSelection`, never by hand.
    */
   rowSelection: Record<string, boolean>;
+  /**
+   * The query the loaded `items` are the result of, when a provider ran it (`setItems`' fourth
+   * argument; the zustand slice's `fetchData` sets it). While "all matching" selects this same
+   * query, every loaded row counts as matching, whatever the browser's evaluator would say.
+   */
+  itemsQuery?: Query;
   columnVisibility: Record<string, boolean>;
   columnOrder: string[];
   grouping: string[];
@@ -108,7 +114,8 @@ export interface CollectionState<T> extends SelectionState {
  * Each action takes the current state and returns a new state (pure functions).
  */
 export interface CollectionActions<T> {
-  setItems(state: CollectionState<T>, items: T[], total?: number): CollectionState<T>;
+  /** The loaded items; `query`: the query a provider ran to get them (see `itemsQuery`). */
+  setItems(state: CollectionState<T>, items: T[], total?: number, query?: Query): CollectionState<T>;
   setSorting(state: CollectionState<T>, sorting: SortingState[]): CollectionState<T>;
   setColumnFilters(state: CollectionState<T>, filters: ColumnFilter[]): CollectionState<T>;
   setGlobalFilter(state: CollectionState<T>, filter: string): CollectionState<T>;
@@ -163,6 +170,8 @@ export interface CollectionStore<T> {
   initialState: CollectionState<T>;
   /** Pure functions that produce new state from old state + args. */
   actions: CollectionActions<T>;
+  /** An item's key, as the selection names it (`index`: its row, for an item with no key). */
+  keyOf(item: T, index: number): ItemId;
   /** Derived data selectors (computed from state). */
   selectors: {
     /** The loaded items that are selected, in their order. */
@@ -219,17 +228,20 @@ export function createCollectionStore<T>(
   const matcher = (query: Query, items: readonly T[]) => {
     if (memo?.items !== items || memo.query !== query) {
       const keys = new Map(items.map((item, i) => [item, keyAt(item, i)]));
-      memo = { items, query, matches: queryMatcher(query, items, { idOf: (item) => keys.get(item)!, ...(options.evaluate ? { evaluate: options.evaluate } : {}) }) };
+      memo = { items, query, matches: queryMatcher(query, items, { idOf: (item) => keys.get(item) ?? keyAt(item, -1), ...(options.evaluate ? { evaluate: options.evaluate } : {}) }) };
     }
     return memo.matches;
   };
   /** What the person sees, for the selection functions. */
   const shownOf = (state: CollectionState<T>, shown?: readonly ItemId[]): ShownContext => {
     const s = state.selection;
-    return {
-      shown: shown ?? keysOf(state.items),
-      ...(s.kind === 'query' ? { matches: matcher(s.query, state.items) } : {}),
-    };
+    if (s.kind !== 'query') return { shown: shown ?? keysOf(state.items) };
+    // The provider ran this very query: every loaded row is a match, as it said.
+    if (state.itemsQuery !== undefined && jsonEqual(s.query, state.itemsQuery)) {
+      const loaded = new Set(keysOf(state.items));
+      return { shown: shown ?? [...loaded], matches: (id) => loaded.has(id) };
+    }
+    return { shown: shown ?? keysOf(state.items), matches: matcher(s.query, state.items) };
   };
   /** The state with `rowSelection` re-derived from `selection` over the loaded items. */
   const derive = (state: CollectionState<T>): CollectionState<T> => ({ ...state, rowSelection: sel.toRowSelection(state, shownOf(state)) });
@@ -271,8 +283,8 @@ export function createCollectionStore<T>(
 
   // Pure action functions (state, args) → newState
   const actions: CollectionActions<T> = {
-    setItems(state, items, total) {
-      return derive({ ...state, items, totalCount: total ?? items.length });
+    setItems(state, items, total, query) {
+      return derive({ ...state, items, totalCount: total ?? items.length, itemsQuery: query });
     },
     setSorting(state, sorting) {
       return { ...state, sorting };
@@ -402,7 +414,7 @@ export function createCollectionStore<T>(
     },
   };
 
-  return { initialState, actions, selectors };
+  return { initialState, actions, selectors, keyOf: keyAt };
 }
 
 // ============================================================================
@@ -424,9 +436,9 @@ export interface CollectionStoreOptions<T> {
    */
   toQuery?: (state: CollectionState<T>) => Query;
   /**
-   * How a query selection's query runs over the loaded items, to tell which rows it covers.
-   * Default: the core evaluator. When the server runs the search (its own fuzzy search, a ranked
-   * query) and the loaded items are its result, pass `(items) => items`: every loaded row matches.
+   * How a query selection's query runs over the loaded items, to tell which rows it covers, when
+   * they are not the result of that query (see `itemsQuery`). Default: the core evaluator; pass
+   * one for a ranked or custom query language.
    */
   evaluate?: (items: readonly T[], query: Query) => readonly T[];
 }

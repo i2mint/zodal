@@ -167,9 +167,10 @@ describe('selection functions', () => {
 });
 
 describe('selection: review fixes', () => {
-  it('a server-run search: evaluate (items) => items makes every loaded row covered by all matching', () => {
-    const store = createCollectionStore<Song>(defineCollection(Song), { evaluate: (items) => items });
-    let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 340); // the server's page for 'g' (fuzzy)
+  it('rows a provider returned for the very query selected count as matching (a server search the browser cannot redo)', () => {
+    const { store } = setup();
+    // The server's fuzzy search for 'g' returned Blue and Red: the core evaluator would match neither.
+    let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 340, { search: 'g' });
     s = store.actions.setGlobalFilter(s, 'g');
     s = store.actions.selectAllMatching(s);
     expect(s.rowSelection).toEqual({ s1: true, s2: true });
@@ -177,6 +178,13 @@ describe('selection: review fixes', () => {
     expect(store.selectors.getSelectedCount(s)).toBe(340);
     s = store.actions.toggleSelected(s, 's1');
     expect(store.selectors.getSelectedCount(s)).toBe(339);
+
+    // The search changes: the new rows answer another query, so the old selection is evaluated, not assumed.
+    s = store.actions.setGlobalFilter(s, 'zz');
+    s = store.actions.setItems(s, songs.slice(2, 4), 2, { search: 'zz' });
+    expect(s.rowSelection).toEqual({ s3: true, s4: true }); // Green, Gold: the core evaluator matches 'g'
+    s = store.actions.setItems(s, [songs[1]!], 1, { search: 'zz' });
+    expect(s.rowSelection).toEqual({}); // Red does not contain 'g'
   });
 
   it('a query passed in gets no borrowed count: the count is what it matches', () => {
@@ -217,7 +225,7 @@ describe('selection: review fixes', () => {
     expect(store.selectors.getSelectedItems(s)).toEqual([{ text: 'b' }]);
   });
 
-  it('selecting 10 000 shown items stays linear (one set pass)', () => {
+  it('selecting 10 000 shown items selects them all', () => {
     const many = Array.from({ length: 10_000 }, (_, i) => ({ id: `n${i}`, title: `t${i}`, genre: 'x' }));
     const store = createCollectionStore<Song>(defineCollection(Song));
     let s = store.actions.setItems(store.initialState, many);
