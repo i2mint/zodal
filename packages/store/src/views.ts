@@ -45,17 +45,20 @@ export async function resolveSelectionIds<T>(
   const { idOf = defaultIdOf, pageSize = RESOLVE_PAGE_SIZE } = options;
   const { filter, search } = selection.query;
   const out = new Set<ItemId>();
+  const matched = new Set<ItemId>();
   const exclude = new Set(selection.exclude ?? []);
   for (let page = 1; ; page++) {
     const { data, total } = await provider.getList({ filter, search: search || undefined, pagination: { page, pageSize } });
     for (const item of data) {
       const id = idOf(item);
+      matched.add(id);
       if (!exclude.has(id)) out.add(id);
     }
     if (data.length < pageSize || page * pageSize >= total) break;
   }
   for (const id of selection.include ?? []) if (!exclude.has(id)) out.add(id);
   const ids = [...out];
-  const countChanged = selection.expectedCount !== undefined && ids.length !== selection.expectedCount;
+  // `expectedCount` is the count of matches the person saw, before their exceptions.
+  const countChanged = selection.expectedCount !== undefined && matched.size !== selection.expectedCount;
   return { ids, countChanged };
 }

@@ -30,6 +30,7 @@ import { FILTER_OPERATORS } from './types.js';
 import type { FilterCondition, FilterExpression, FilterOperator, SortingState } from './types.js';
 import { compareSortKeys, filterToFunction, matchesSearch } from './filters.js';
 import { defaultIdOf, restoreOrder } from './order.js';
+import { isPlainObject } from './inference.js';
 import type { IdOf } from './order.js';
 
 /** An item's id, as views and selections hold it. */
@@ -277,11 +278,58 @@ export function toggleSelected(selection: Selection, id: ItemId, options: Select
   return { ...selection, exclude: without(selection.exclude, id), include: matched ? selection.include : [...(selection.include ?? []), id] };
 }
 
-/** Select (or unselect) each of `ids`, keeping the rest of the selection as it is. */
+/**
+ * Select (or unselect) each of `ids`, keeping the rest of the selection as it is. One pass with
+ * sets, so selecting thousands of ids stays linear. A query selection records the exceptions:
+ * an id selected that the query does not match goes to `include`, one unselected that it
+ * matches goes to `exclude`.
+ */
 export function setSelected(selection: Selection, ids: readonly ItemId[], on: boolean, options: SelectionOptions = {}): Selection {
-  let out = selection;
-  for (const id of ids) if (isSelected(out, id, options) !== on) out = toggleSelected(out, id, options);
+  if (selection.kind === 'ids') {
+    const current = new Set(selection.ids);
+    if (on) {
+      const added = ids.filter((id) => !current.has(id) && !!current.add(id));
+      return added.length ? { kind: 'ids', ids: [...selection.ids, ...added] } : selection;
+    }
+    const dropped = new Set(ids);
+    const kept = selection.ids.filter((x) => !dropped.has(x));
+    return kept.length === selection.ids.length ? selection : { kind: 'ids', ids: kept };
+  }
+  if (ids.length === 0) return selection;
+  const matches = matcherOf(selection, options, 'setSelected');
+  const include = new Set(selection.include ?? []);
+  const exclude = new Set(selection.exclude ?? []);
+  let changed = false;
+  for (const id of ids) {
+    const matched = matches(id);
+    if (on) {
+      changed = exclude.delete(id) || changed;
+      if (!matched && !include.has(id)) changed = !!include.add(id);
+    } else {
+      changed = include.delete(id) || changed;
+      if (matched && !exclude.has(id)) changed = !!exclude.add(id);
+    }
+  }
+  if (!changed) return selection;
+  const out: Selection = { ...selection };
+  if (include.size || selection.include) out.include = [...include];
+  if (exclude.size || selection.exclude) out.exclude = [...exclude];
   return out;
+}
+
+/**
+ * `isSelected` as a predicate, built once (sets, not list scans): what a list asks for every
+ * row. A query selection needs `{ matches }`, as for {@link isSelected}.
+ */
+export function selectionPredicate(selection: Selection, options: SelectionOptions = {}): (id: ItemId) => boolean {
+  if (selection.kind === 'ids') {
+    const ids = new Set(selection.ids);
+    return (id) => ids.has(id);
+  }
+  const matches = matcherOf(selection, options, 'selectionPredicate');
+  const include = new Set(selection.include ?? []);
+  const exclude = new Set(selection.exclude ?? []);
+  return (id) => !exclude.has(id) && (include.has(id) || matches(id));
 }
 
 /**
@@ -304,7 +352,21 @@ export function selectRange(
 export function forgetSelected(selection: Selection, ids: readonly ItemId[]): Selection {
   const gone = new Set(ids);
   if (selection.kind === 'ids') return { kind: 'ids', ids: selection.ids.filter((x) => !gone.has(x)) };
-  return { ...selection, include: selection.include?.filter((x) => !gone.has(x)) };
+  // Forget only what is gone for good (a delete that committed): a row unticked, then deleted,
+  // would otherwise be subtracted again from every later count of the query's matches.
+  return { ...selection, include: selection.include?.filter((x) => !gone.has(x)), exclude: selection.exclude?.filter((x) => !gone.has(x)) };
+}
+
+/** Structural equality of two JSON values (objects by key, not key order; `undefined` keys ignored). */
+export function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => jsonEqual(x, b[i]));
+  }
+  if (!isPlainObject(a) || !isPlainObject(b)) return false;
+  const ka = Object.keys(a).filter((k) => a[k] !== undefined);
+  const kb = Object.keys(b).filter((k) => b[k] !== undefined);
+  return ka.length === kb.length && ka.every((k) => jsonEqual(a[k], b[k]));
 }
 
 // -- ordering ---------------------------------------------------------------------------------

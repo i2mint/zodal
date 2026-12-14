@@ -195,7 +195,7 @@ describe('Pipeline: collection -> data provider -> store', () => {
     expect(state.totalCount).toBe(5);
 
     // Select some items
-    state = store.actions.setRowSelection(state, { '0': true, '2': true });
+    state = store.actions.setRowSelection(state, { p1: true, p3: true }); // keyed by item key (zodal#155)
     const selected = store.selectors.getSelectedItems(state);
     expect(selected).toHaveLength(2);
 

@@ -10,7 +10,7 @@ import type { MutationFeedback } from '../src/index.js';
 type Row = { id: string; name: string };
 const collection = defineCollection(z.object({ id: z.string(), name: z.string() }));
 
-function harness(provider: DataProvider<Row>, opts: Parameters<typeof createZustandStoreSlice>[2] = {}) {
+function harness(provider: DataProvider<Row>, opts: Parameters<typeof createZustandStoreSlice<Row>>[2] = {}) {
   let state: any;
   const set = (fn: (s: any) => any) => (state = { ...state, ...fn(state) });
   const get = () => state;
@@ -213,7 +213,7 @@ describe('review fixes (zodal#110)', () => {
 });
 
 describe('a held Undo window (zodal#146)', () => {
-  const scheduled = async (opts: Parameters<typeof createZustandStoreSlice>[2] = {}) => {
+  const scheduled = async (opts: Parameters<typeof createZustandStoreSlice<Row>>[2] = {}) => {
     vi.useFakeTimers();
     const inner = createInMemoryProvider<Row>([{ id: '1', name: 'old' }]);
     const send = vi.fn(inner.delete);

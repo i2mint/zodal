@@ -62,8 +62,8 @@ describe('createZustandStoreSlice', () => {
     expect(store.getState().globalFilter).toBe('alpha');
     expect(store.getState().pagination.pageIndex).toBe(0); // reset on filter
 
-    store.getState().setRowSelection({ '0': true, '2': true });
-    expect(store.getState().rowSelection).toEqual({ '0': true, '2': true });
+    store.getState().setRowSelection({ '1': true, '3': true }); // keyed by item key
+    expect(store.getState().rowSelection).toEqual({ '1': true, '3': true });
 
     store.getState().clearSelection();
     expect(store.getState().rowSelection).toEqual({});
@@ -75,7 +75,7 @@ describe('createZustandStoreSlice', () => {
 
     store.getState().setItems(sampleData, 3);
     store.getState().selectAll();
-    expect(store.getState().rowSelection).toEqual({ '0': true, '1': true, '2': true });
+    expect(store.getState().rowSelection).toEqual({ '1': true, '2': true, '3': true });
   });
 
   it('reset preserves items but clears UI state', () => {
@@ -139,5 +139,126 @@ describe('createZustandStoreSlice', () => {
 
     expect(store.getState().loading).toBe(false);
     expect(store.getState().error).toBe('Network error');
+  });
+});
+
+describe('createZustandStoreSlice: selection', () => {
+  /** A zustand-like store: `set` merges what the function returns. */
+  function mergingStore<S>(init: (set: any, get: any) => S) {
+    let state: S;
+    const set = (fn: (s: S) => Partial<S>) => { state = { ...state, ...fn(state) }; };
+    const get = () => state;
+    state = init(set, get);
+    return { getState: () => state };
+  }
+
+  it('binds the selection actions, and passes the store options through', () => {
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), undefined, { key: (x) => x.name }));
+    store.getState().setItems(sampleData, 3);
+    store.getState().toggleSelected('Alpha');
+    store.getState().selectRange('Gamma');
+    expect(store.getState().rowSelection).toEqual({ Alpha: true, Beta: true, Gamma: true });
+    store.getState().selectAllMatching({ filter: { field: 'status', operator: 'eq', value: 'active' } });
+    expect(store.getState().rowSelection).toEqual({ Alpha: true, Gamma: true });
+    store.getState().setSelectMode(true);
+    store.getState().setSelectMode(false);
+    expect(store.getState().rowSelection).toEqual({});
+  });
+
+  it('an optimistic update re-derives rowSelection; a delete drops the id from the selection', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { mode: 'optimistic' }));
+    await store.getState().fetchData!();
+    store.getState().selectAllMatching({ filter: { field: 'status', operator: 'eq', value: 'active' } });
+    expect(store.getState().rowSelection).toEqual({ '1': true, '3': true });
+    await store.getState().updateItem!('1', { status: 'inactive' });
+    expect(store.getState().rowSelection).toEqual({ '3': true });
+
+    store.getState().setSelection({ kind: 'ids', ids: ['2', '3'] });
+    await store.getState().deleteItem!('2');
+    expect(store.getState().selection).toEqual({ kind: 'ids', ids: ['3'] });
+  });
+
+  it('a delete forgets the item by the store key, not the provider id', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { key: (x) => x.name }));
+    await store.getState().fetchData!();
+    store.getState().toggleSelected('Alpha');
+    await store.getState().deleteItem!('1');
+    expect(store.getState().selection).toEqual({ kind: 'ids', ids: [] });
+  });
+
+  it('a failed delete that nobody awaits is not an unhandled rejection, and keeps the selection', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    provider.delete = async () => { throw new Error('boom-delete'); };
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider));
+    await store.getState().fetchData!();
+    store.getState().toggleSelected('1');
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      void store.getState().deleteItem!('1');
+      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
+    expect(store.getState().selection).toEqual({ kind: 'ids', ids: ['1'] });
+  });
+
+  it('fetchData records the query the provider ran: its rows count as matching even where the browser disagrees', async () => {
+    // A provider whose search the browser cannot redo: it answers every search with every row.
+    const inner = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const provider = { ...inner, getList: (p: any) => inner.getList({ ...p, search: undefined }) };
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider));
+    store.getState().setGlobalFilter('zzz');
+    await store.getState().fetchData!();
+    expect(store.getState().itemsAnswer).toMatchObject({ query: { search: 'zzz' }, total: 3 });
+    expect(Object.keys(store.getState().itemsAnswer!.rows)).toEqual(['1', '2', '3']);
+    store.getState().selectAllMatching();
+    expect(store.getState().rowSelection).toEqual({ '1': true, '2': true, '3': true });
+    expect(store.getState().selection).toMatchObject({ expectedCount: 3 });
+    // A fetch whose params drop the search records what was actually sent.
+    await store.getState().fetchData!({ search: undefined });
+    expect(store.getState().itemsAnswer?.query).toEqual({});
+  });
+
+  it('a create pending during a fetch is not counted as the answer (the provider\'s count is)', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    let release!: () => void;
+    const slow = { ...provider, create: (d: any) => new Promise<any>((r) => { release = () => r(provider.create(d)); }) };
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), slow, { mode: 'optimistic' }));
+    const pending = store.getState().createItem!({ id: '9', name: 'Zed', status: 'active', priority: 1 });
+    store.getState().setGlobalFilter('Alp');
+    await store.getState().fetchData!();
+    store.getState().selectAllMatching();
+    expect(store.getState().selection).toMatchObject({ expectedCount: 1 });
+    expect(store.getState().rowSelection).toEqual({ '1': true });
+    release();
+    await pending;
+  });
+
+  it('exposes the pure store, so its selectors read the slice\'s state', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider));
+    await store.getState().fetchData!();
+    store.getState().selectAllMatching();
+    const collectionStore = store.getState().getCollectionStore();
+    // Persisted as JSON and merged back, the state keeps a working store.
+    const restored = { ...store.getState(), ...JSON.parse(JSON.stringify(store.getState())) };
+    expect(restored.getCollectionStore().selectors.getSelectedCount(restored)).toBe(3);
+    expect(collectionStore.selectors.getSelectedItems(store.getState()).map((x) => x.id)).toEqual(['1', '2', '3']);
+  });
+
+  it('an optimistic create under "all matching" is evaluated, not taken as a match', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { mode: 'optimistic' }));
+    store.getState().setGlobalFilter('Alp');
+    await store.getState().fetchData!();
+    store.getState().selectAllMatching();
+    expect(store.getState().rowSelection).toEqual({ '1': true });
+    await store.getState().createItem!({ id: '9', name: 'Zed', status: 'active', priority: 1 });
+    expect(store.getState().rowSelection['9']).toBeUndefined();
   });
 });

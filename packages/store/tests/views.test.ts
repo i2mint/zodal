@@ -27,6 +27,12 @@ describe('resolveSelectionIds against a provider', () => {
     const got = await resolveSelectionIds(provider, selectMatching(xs, 3));
     expect(got).toEqual({ ids: ['a', 'c'], countChanged: true });
   });
+  it('compares the matches, not the ids after exceptions, with the count the user saw', async () => {
+    const provider = createInMemoryProvider(items);
+    const all = await resolveSelectionIds(provider, { kind: 'query', query: {}, expectedCount: items.length, exclude: [String(items[0]!.id)] });
+    expect(all.countChanged).toBe(false);
+    expect(all.ids.length).toBe(items.length - 1);
+  });
   it('returns an explicit selection as is', async () => {
     const provider = createInMemoryProvider(items);
     expect(await resolveSelectionIds(provider, selectIds(['b']))).toEqual({ ids: ['b'], countChanged: false });

@@ -17,17 +17,31 @@
 
 import type { CollectionDefinition } from '@zodal/core';
 import type { DataProvider, GetListParams } from '@zodal/store';
-import { createCollectionStore, type CollectionState, type CollectionStore } from './store.js';
+import { createCollectionStore, type CollectionState, type CollectionStore, type CollectionStoreOptions, type ItemsSource } from './store.js';
+import type { RowSelectionUpdate } from './selection.js';
 import { createMutations, type MutationCallOptions, type MutationOptions } from './mutations.js';
 
 /** The bound actions interface — actions don't take state as first arg. */
 export interface BoundCollectionActions<T> {
-  setItems(items: T[], total?: number): void;
+  /** The loaded items; `source`: what a provider answered for them (see `CollectionState.itemsAnswer`). */
+  setItems(items: T[], total?: number, source?: ItemsSource<T>): void;
+  /** Change the loaded items locally (see the store's `replaceItems`). */
+  replaceItems(items: T[], total?: number): void;
+  /** Re-derive the selection after changing `items` some other way; `removedIds` leave it. */
+  syncSelection(removedIds?: readonly string[]): void;
   setSorting(sorting: CollectionState<T>['sorting']): void;
   setColumnFilters(filters: CollectionState<T>['columnFilters']): void;
   setGlobalFilter(filter: string): void;
   setPagination(pagination: CollectionState<T>['pagination']): void;
-  setRowSelection(selection: Record<string, boolean>): void;
+  /** Wire TanStack's `onRowSelectionChange` here directly (a record or an updater). */
+  setRowSelection(selection: RowSelectionUpdate): void;
+  setSelection(selection: CollectionState<T>['selection']): void;
+  toggleSelected(id: string): void;
+  selectRange(id: string, shown?: readonly string[]): void;
+  selectAllShown(shown?: readonly string[]): void;
+  unselectAllShown(shown?: readonly string[]): void;
+  selectAllMatching(query?: import('@zodal/core').Query, expectedCount?: number): void;
+  setSelectMode(on: boolean): void;
   setColumnVisibility(visibility: Record<string, boolean>): void;
   setColumnOrder(order: string[]): void;
   setGrouping(grouping: string[]): void;
@@ -54,7 +68,15 @@ export interface BoundCollectionActions<T> {
   dismissMutation?(mutationId: string): void;
 }
 
-export type ZustandCollectionState<T> = CollectionState<T> & BoundCollectionActions<T>;
+export type ZustandCollectionState<T> = CollectionState<T> &
+  BoundCollectionActions<T> & {
+    /**
+     * The pure store the slice is built on, with its `selectors` (`getSelectedItems`,
+     * `getSelectedCount`, `getSelectionCheckState`...): call them with the slice's state. A function,
+     * like the actions, so persisting the state (JSON) leaves it out.
+     */
+    getCollectionStore(): CollectionStore<T>;
+  };
 
 /**
  * Create a Zustand-compatible store initializer.
@@ -70,19 +92,38 @@ export type ZustandCollectionState<T> = CollectionState<T> & BoundCollectionActi
 export function createZustandStoreSlice<T>(
   collection: CollectionDefinition<any>,
   provider?: DataProvider<T>,
-  /** How mutations show before the provider answers (zodal#110). Default: pessimistic. */
-  mutations: Omit<MutationOptions, 'idField'> = {},
+  /**
+   * How mutations show before the provider answers (zodal#110; default: pessimistic), and the
+   * store's options (`key`, `toQuery`, `evaluate`: see `createCollectionStore`).
+   */
+  options: Omit<MutationOptions, 'idField'> & CollectionStoreOptions<T> = {},
 ): (set: (fn: (state: any) => any) => void, get: () => any) => ZustandCollectionState<T> {
-  const store = createCollectionStore<T>(collection);
+  const { key, toQuery, evaluate, ...mutations } = options;
+  const store = createCollectionStore<T>(collection, { key, toQuery, evaluate });
 
   return (set, get) => {
+  // The mutation overlays change `items` directly: re-derive the selection when they do.
+  const setSynced = (fn: (state: any) => any) =>
+    set((s: CollectionState<T>) => {
+      const patch = fn(s);
+      // A local change to the items: the rows it changes stop counting as the provider's answer.
+      return patch && 'items' in patch ? store.actions.replaceItems({ ...s, ...patch, items: s.items }, patch.items as T[], patch.totalCount) : patch;
+    });
+  const idFieldName = typeof collection.idField === 'string' ? collection.idField : 'id';
   // Mutations in the slice's mode (zodal#110); their overlays survive a refetch.
-  const m = provider ? createMutations<any>(provider as DataProvider<any>, get, set, { ...mutations, idField: collection.idField }) : undefined;
+  const m = provider ? createMutations<any>(provider as DataProvider<any>, get, setSynced, { ...mutations, idField: collection.idField }) : undefined;
   return {
     ...store.initialState,
+    getCollectionStore: () => store,
 
-    setItems(items: T[], total?: number) {
-      set((s: CollectionState<T>) => store.actions.setItems(s, items, total));
+    setItems(items: T[], total?: number, source?: ItemsSource<T>) {
+      set((s: CollectionState<T>) => store.actions.setItems(s, items, total, source));
+    },
+    replaceItems(items: T[], total?: number) {
+      set((s: CollectionState<T>) => store.actions.replaceItems(s, items, total));
+    },
+    syncSelection(removedIds?: readonly string[]) {
+      set((s: CollectionState<T>) => store.actions.syncSelection(s, removedIds));
     },
     setSorting(sorting: CollectionState<T>['sorting']) {
       set((s: CollectionState<T>) => store.actions.setSorting(s, sorting));
@@ -96,8 +137,29 @@ export function createZustandStoreSlice<T>(
     setPagination(pagination: CollectionState<T>['pagination']) {
       set((s: CollectionState<T>) => store.actions.setPagination(s, pagination));
     },
-    setRowSelection(selection: Record<string, boolean>) {
+    setRowSelection(selection: RowSelectionUpdate) {
       set((s: CollectionState<T>) => store.actions.setRowSelection(s, selection));
+    },
+    setSelection(selection: CollectionState<T>['selection']) {
+      set((s: CollectionState<T>) => store.actions.setSelection(s, selection));
+    },
+    toggleSelected(id: string) {
+      set((s: CollectionState<T>) => store.actions.toggleSelected(s, id));
+    },
+    selectRange(id: string, shown?: readonly string[]) {
+      set((s: CollectionState<T>) => store.actions.selectRange(s, id, shown));
+    },
+    selectAllShown(shown?: readonly string[]) {
+      set((s: CollectionState<T>) => store.actions.selectAllShown(s, shown));
+    },
+    unselectAllShown(shown?: readonly string[]) {
+      set((s: CollectionState<T>) => store.actions.unselectAllShown(s, shown));
+    },
+    selectAllMatching(query?: import('@zodal/core').Query, expectedCount?: number) {
+      set((s: CollectionState<T>) => store.actions.selectAllMatching(s, query, expectedCount));
+    },
+    setSelectMode(on: boolean) {
+      set((s: CollectionState<T>) => store.actions.setSelectMode(s, on));
     },
     setColumnVisibility(visibility: Record<string, boolean>) {
       set((s: CollectionState<T>) => store.actions.setColumnVisibility(s, visibility));
@@ -135,7 +197,20 @@ export function createZustandStoreSlice<T>(
     ...(m ? {
       createItem: (data: Partial<T>, options?: MutationCallOptions) => m.create(data as any, options),
       updateItem: (id: string, data: Partial<T>, options?: MutationCallOptions) => m.update(id, data as any, options),
-      deleteItem: (id: string, options?: MutationCallOptions) => m.delete(id, options),
+      // A deleted item leaves the selection once it is gone from the list (an undone delete keeps
+      // it). The selection names items by the store's key, which may differ from the provider id.
+      deleteItem: (id: string, options?: MutationCallOptions) => {
+        const items = (get() as CollectionState<T>).items;
+        const at = items.findIndex((item: any) => String(item?.[idFieldName]) === id);
+        const selectionKey = at >= 0 ? store.keyOf(items[at]!, at) : id;
+        const done = m.delete(id, options).then((r) => {
+          const gone = !(get() as CollectionState<T>).items.some((item: any) => String(item?.[idFieldName]) === id);
+          if (gone) set((s: CollectionState<T>) => store.actions.syncSelection(s, [selectionKey]));
+          return r;
+        });
+        done.catch(() => {}); // as the mutations' own promises: never an unhandled rejection
+        return done;
+      },
       flushMutations: () => m.flush(),
       dismissMutation: (mutationId: string) => m.dismiss(mutationId),
     } : {}),
@@ -146,7 +221,7 @@ export function createZustandStoreSlice<T>(
         const state = get() as CollectionState<T>;
         set((s: CollectionState<T>) => store.actions.setLoading(s, true));
         try {
-          const { data, total } = await provider.getList({
+          const request: GetListParams = {
             sort: state.sorting,
             search: state.globalFilter || undefined,
             pagination: {
@@ -154,11 +229,15 @@ export function createZustandStoreSlice<T>(
               pageSize: state.pagination.pageSize,
             },
             ...params,
-          });
+          };
+          const { data, total } = await provider.getList(request);
+          // The query the provider ran, read from the request sent.
+          const ran = { ...(request.filter ? { filter: request.filter } : {}), ...(request.search ? { search: request.search } : {}) };
           set((s: CollectionState<T>) => {
             // Unsettled mutations stay visible over the fresh list.
             const shown = m ? (m.overlay(data as any[]) as T[]) : data;
-            let next = store.actions.setItems(s, shown, total + (shown.length - data.length));
+            // Record what the provider answered, and which rows it sent (not the local overlays).
+            let next = store.actions.setItems(s, shown, total + (shown.length - data.length), { query: ran, rows: data, total });
             next = store.actions.setLoading(next, false);
             next = store.actions.setError(next, null);
             return next;

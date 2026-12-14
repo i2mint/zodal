@@ -71,7 +71,7 @@ describe('A collection as a list or a grid, grouped and collapsible', () => {
   it('switches list -> grid through one activeView field, keeping selection and search', () => {
     const store = createCollectionStore<Instrument>(instruments);
     let state = store.actions.setItems(store.initialState, data);
-    state = store.actions.setRowSelection(state, { '2': true });
+    state = store.actions.setRowSelection(state, { i3: true }); // keyed by item key (zodal#155)
     state = store.actions.setGlobalFilter(state, 'mo');
     state = store.actions.setActiveView(state, 'grid');
 
