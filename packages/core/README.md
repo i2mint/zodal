@@ -36,7 +36,7 @@ collection.explain('name');   // layer-by-layer inference trace
 
 - **types** -- `FieldAffordance`, `CollectionConfig`, `FilterExpression`, `SortingState`
 - **inference** -- 6-layer engine: type -> validation -> name heuristic -> `.meta()` -> registry -> config
-- **defineCollection()** -- main entry point; produces `CollectionDefinition` with query methods (a `config.fields` key that names no field warns once, naming the closest field; `unknownFields: 'throw' | 'ignore'` changes that)
+- **defineCollection()** -- main entry point; produces `CollectionDefinition` with query methods (a `config.fields` key that names no field warns once, naming the field likely meant when it is a typo; `unknownFields: 'throw' | 'ignore'` changes that)
 - **explain()** -- transparency into how each affordance was inferred
 - **affordanceRegistry** -- external metadata that survives `.optional()` / `.nullable()` wrapping
 - **codecs** -- `Codec<TEncoded, TDecoded>`, pre-built date/JSON codecs, `composeCodecs()`

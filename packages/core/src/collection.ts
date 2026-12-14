@@ -341,7 +341,7 @@ function checkFieldKeys(
     const near = i < LIST_AT_MOST ? closestName(key, names) : undefined;
     return near ? `'${key}' (did you mean '${near}'?)` : `'${key}'`;
   };
-  const message = `defineCollection: config.fields names ${unknown.length === 1 ? 'a field' : 'fields'} the schema does not have: ${list(unknown.map(describe))}. Their settings do nothing. Fields: ${list(names)}.`;
+  const message = `defineCollection: config.fields names ${unknown.length === 1 ? 'a field' : 'fields'} the schema does not have: ${list(unknown.map(describe))}. ${unknown.length === 1 ? 'Its settings do' : 'Their settings do'} nothing. Fields: ${list(names)}.`;
   if (mode === 'throw') throw new Error(message);
   if (warned.has(message)) return;
   warned.add(message);
