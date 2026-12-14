@@ -207,13 +207,30 @@ describe('createZustandStoreSlice: selection', () => {
     expect(store.getState().selection).toEqual({ kind: 'ids', ids: ['1'] });
   });
 
-  it('fetchData records the search the provider ran, so "all matching" it covers every row it sent', async () => {
-    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+  it('fetchData records the query the provider ran: its rows count as matching even where the browser disagrees', async () => {
+    // A provider whose search the browser cannot redo: it answers every search with every row.
+    const inner = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const provider = { ...inner, getList: (p: any) => inner.getList({ ...p, search: undefined }) };
     const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider));
-    store.getState().setGlobalFilter('a');
+    store.getState().setGlobalFilter('zzz');
     await store.getState().fetchData!();
-    expect(store.getState().itemsQuery).toEqual({ search: 'a' });
+    expect(store.getState().itemsQuery).toEqual({ search: 'zzz' });
     store.getState().selectAllMatching();
-    expect(Object.keys(store.getState().rowSelection).sort()).toEqual(store.getState().items.map((x) => x.id).sort());
+    expect(store.getState().rowSelection).toEqual({ '1': true, '2': true, '3': true });
+    expect(store.getState().selection).toMatchObject({ expectedCount: 3 });
+    // A fetch whose params drop the search records what was actually sent.
+    await store.getState().fetchData!({ search: undefined });
+    expect(store.getState().itemsQuery).toEqual({});
+  });
+
+  it('an optimistic create under "all matching" is evaluated, not taken as a match', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { mode: 'optimistic' }));
+    store.getState().setGlobalFilter('Alp');
+    await store.getState().fetchData!();
+    store.getState().selectAllMatching();
+    expect(store.getState().rowSelection).toEqual({ '1': true });
+    await store.getState().createItem!({ id: '9', name: 'Zed', status: 'active', priority: 1 });
+    expect(store.getState().rowSelection['9']).toBeUndefined();
   });
 });

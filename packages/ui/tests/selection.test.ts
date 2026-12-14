@@ -74,7 +74,7 @@ describe('selection in createCollectionStore', () => {
 
   it('all matching counts the whole result set (totalCount) when the provider pages', () => {
     const { store } = setup();
-    let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 340);
+    let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 340, { query: { search: 'g' } }); // the provider's page for 'g'
     s = store.actions.setGlobalFilter(s, 'g');
     s = store.actions.selectAllMatching(s);
     expect(s.selection).toEqual({ kind: 'query', query: { search: 'g' }, expectedCount: 340 });
@@ -170,7 +170,7 @@ describe('selection: review fixes', () => {
   it('rows a provider returned for the very query selected count as matching (a server search the browser cannot redo)', () => {
     const { store } = setup();
     // The server's fuzzy search for 'g' returned Blue and Red: the core evaluator would match neither.
-    let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 340, { search: 'g' });
+    let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 340, { query: { search: 'g' } });
     s = store.actions.setGlobalFilter(s, 'g');
     s = store.actions.selectAllMatching(s);
     expect(s.rowSelection).toEqual({ s1: true, s2: true });
@@ -181,10 +181,30 @@ describe('selection: review fixes', () => {
 
     // The search changes: the new rows answer another query, so the old selection is evaluated, not assumed.
     s = store.actions.setGlobalFilter(s, 'zz');
-    s = store.actions.setItems(s, songs.slice(2, 4), 2, { search: 'zz' });
+    s = store.actions.setItems(s, songs.slice(2, 4), 2, { query: { search: 'zz' } });
     expect(s.rowSelection).toEqual({ s3: true, s4: true }); // Green, Gold: the core evaluator matches 'g'
-    s = store.actions.setItems(s, [songs[1]!], 1, { search: 'zz' });
+    s = store.actions.setItems(s, [songs[1]!], 1, { query: { search: 'zz' } });
     expect(s.rowSelection).toEqual({}); // Red does not contain 'g'
+  });
+
+  it('a client-side search: "all matching" counts what matches, not every loaded item', () => {
+    const { store, state } = setup(); // 5 songs loaded, no provider query recorded
+    let s = store.actions.setGlobalFilter(state, 'gr'); // Green, Grey
+    s = store.actions.selectAllMatching(s);
+    expect(s.selection).toEqual({ kind: 'query', query: { search: 'gr' } });
+    expect(store.selectors.getSelectedCount(s)).toBe(2);
+    expect(store.selectors.getHiddenSelectedCount(s)).toBe(0);
+  });
+
+  it('a row changed or added locally since the provider answered is evaluated, not vouched for', () => {
+    const { store } = setup();
+    let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 2, { query: { search: 'fuzzy' } });
+    s = store.actions.setGlobalFilter(s, 'fuzzy');
+    s = store.actions.selectAllMatching(s);
+    expect(s.rowSelection).toEqual({ s1: true, s2: true }); // vouched for by the provider
+    // A local edit replaces s1 with a new object; a new row s9 appears: neither contains 'fuzzy'.
+    s = store.actions.syncSelection({ ...s, items: [{ ...songs[0]!, title: 'Changed' }, songs[1]!, { id: 's9', title: 'New', genre: 'pop' }] });
+    expect(s.rowSelection).toEqual({ s2: true });
   });
 
   it('a query passed in gets no borrowed count: the count is what it matches', () => {

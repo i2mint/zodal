@@ -23,7 +23,10 @@ import { createMutations, type MutationCallOptions, type MutationOptions } from 
 
 /** The bound actions interface — actions don't take state as first arg. */
 export interface BoundCollectionActions<T> {
-  setItems(items: T[], total?: number): void;
+  /** The loaded items; `source`: the query a provider ran for them (see `CollectionState.itemsQuery`). */
+  setItems(items: T[], total?: number, source?: { query: import('@zodal/core').Query; rows?: readonly T[] }): void;
+  /** Re-derive the selection after changing `items` some other way; `removedIds` leave it. */
+  syncSelection(removedIds?: readonly string[]): void;
   setSorting(sorting: CollectionState<T>['sorting']): void;
   setColumnFilters(filters: CollectionState<T>['columnFilters']): void;
   setGlobalFilter(filter: string): void;
@@ -101,8 +104,11 @@ export function createZustandStoreSlice<T>(
   return {
     ...store.initialState,
 
-    setItems(items: T[], total?: number) {
-      set((s: CollectionState<T>) => store.actions.setItems(s, items, total));
+    setItems(items: T[], total?: number, source?: { query: import('@zodal/core').Query; rows?: readonly T[] }) {
+      set((s: CollectionState<T>) => store.actions.setItems(s, items, total, source));
+    },
+    syncSelection(removedIds?: readonly string[]) {
+      set((s: CollectionState<T>) => store.actions.syncSelection(s, removedIds));
     },
     setSorting(sorting: CollectionState<T>['sorting']) {
       set((s: CollectionState<T>) => store.actions.setSorting(s, sorting));
@@ -200,22 +206,23 @@ export function createZustandStoreSlice<T>(
         const state = get() as CollectionState<T>;
         set((s: CollectionState<T>) => store.actions.setLoading(s, true));
         try {
-          const search = state.globalFilter || undefined;
-          const { data, total } = await provider.getList({
+          const request: GetListParams = {
             sort: state.sorting,
-            search,
+            search: state.globalFilter || undefined,
             pagination: {
               page: state.pagination.pageIndex + 1,
               pageSize: state.pagination.pageSize,
             },
             ...params,
-          });
+          };
+          const { data, total } = await provider.getList(request);
+          // The query the provider ran, read from the request sent.
+          const ran = { ...(request.filter ? { filter: request.filter } : {}), ...(request.search ? { search: request.search } : {}) };
           set((s: CollectionState<T>) => {
             // Unsettled mutations stay visible over the fresh list.
             const shown = m ? (m.overlay(data as any[]) as T[]) : data;
-            // The provider ran the search: record it, so "all matching" that search covers every row it sent.
-            const ran = params?.filter || params?.search !== undefined ? undefined : search ? { search } : {};
-            let next = store.actions.setItems(s, shown, total + (shown.length - data.length), ran);
+            // Record what the provider answered, and which rows it sent (not the local overlays).
+            let next = store.actions.setItems(s, shown, total + (shown.length - data.length), { query: ran, rows: data });
             next = store.actions.setLoading(next, false);
             next = store.actions.setError(next, null);
             return next;
