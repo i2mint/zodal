@@ -307,7 +307,10 @@ export function slugifyLabel(text: string): string {
     .replace(/[^\p{Ll}\p{Lo}\p{M}\p{N}+#-]/gu, '')
     .replace(/^[\p{M}+#-]+/u, '')
     .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '');
+    .replace(/^-|-$/g, '')
+    // Composed again: a character dropped between a letter and its mark leaves the pair apart,
+    // and a slug must come out of slugifyLabel unchanged.
+    .normalize('NFC');
 }
 
 /**
@@ -349,7 +352,9 @@ function isTypedId(scheme: LabelScheme, id: string): boolean {
   if (rest.length > 0 || !head) return false;
   if (tail !== undefined) {
     const family = scheme.families.find(f => f.id === head);
-    return family !== undefined && family.allowCustom !== false && slugged(tail);
+    // A tail that names one of the family's own labels resolves to that label instead.
+    return family !== undefined && family.allowCustom !== false && slugged(tail)
+      && !(family.labels ?? []).some(l => slugifyLabel(l.name) === tail);
   }
   return scheme.allowCustom !== false && slugged(head) && head !== MAIN_VIEW && head !== ALL_VIEW
     && !(scheme.reserved ?? []).includes(head);

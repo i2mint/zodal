@@ -190,12 +190,24 @@ describe('labels a person types', () => {
     expect(withLabelName({ ...S, reserved: ['later'] }, 'later', 'Later').names).toBeUndefined();
     expect(withLabelName(S, 'Foo Bar', 'Foo Bar')).toBe(S);
     for (const id of ['my_label', 'a--b', 'a-', 'archive/a-', '\uFB01']) expect(withLabelName(S, id, 'X'), id).toBe(S);
+    const named = { ...S, families: S.families.map(f => (f.id === 'archive' ? { ...f, labels: [{ id: 'archive/done', name: 'Finished' }] } : f)) };
+    expect(resolveCustomLabel(named, 'finished', 'archive')).toMatchObject({ ok: true, id: 'archive/done' });
+    expect(withLabelName(named, 'archive/finished', 'F')).toBe(named);
     expect(withLabelName(S, 'nofamily/x', 'X')).toBe(S);
     expect(withLabelName(S, 'saved/a/b', 'AB')).toBe(S);
     const closed = { ...S, families: S.families.map(f => (f.id === 'saved' ? { ...f, allowCustom: false } : f)) };
     expect(withLabelName(closed, 'saved/mine', 'Mine')).toBe(closed);
     expect(withLabelName({ ...S, allowCustom: false }, 'urgent', 'Urgent')).toEqual({ ...S, allowCustom: false });
     expect(withLabelName(S, 'saved/mine', 'Mine').names).toEqual({ 'saved/mine': 'Mine' });
+  });
+
+  it('slugifyLabel gives a slug back unchanged, so a typed name is always kept', () => {
+    for (const text of ['e!\u0301', 'Cafe!\u0301 au lait', 'e\u{1F600}\u0301', 'x\u0301!\u0316', '\u1100!\u1161', 'Wait for Bob', 'C++']) {
+      const slug = slugifyLabel(text);
+      expect(slugifyLabel(slug), text).toBe(slug);
+      const r = resolveCustomLabel(S, text);
+      if (r.ok) expect(withLabelName(S, r.id, r.name).names?.[r.id], text).toBe(r.name);
+    }
   });
 
   it('a scheme\'s names must be non-empty strings', () => {
