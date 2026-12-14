@@ -207,6 +207,7 @@ export {
   isSelected,
   toggleSelected,
   setSelected,
+  selectionPredicate,
   selectRange,
   forgetSelected,
   applyOrdering,

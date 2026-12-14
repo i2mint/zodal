@@ -141,3 +141,41 @@ describe('createZustandStoreSlice', () => {
     expect(store.getState().error).toBe('Network error');
   });
 });
+
+describe('createZustandStoreSlice: selection', () => {
+  /** A zustand-like store: `set` merges what the function returns. */
+  function mergingStore<S>(init: (set: any, get: any) => S) {
+    let state: S;
+    const set = (fn: (s: S) => Partial<S>) => { state = { ...state, ...fn(state) }; };
+    const get = () => state;
+    state = init(set, get);
+    return { getState: () => state };
+  }
+
+  it('binds the selection actions, and passes the store options through', () => {
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), undefined, { key: (x) => x.name }));
+    store.getState().setItems(sampleData, 3);
+    store.getState().toggleSelected('Alpha');
+    store.getState().selectRange('Gamma');
+    expect(store.getState().rowSelection).toEqual({ Alpha: true, Beta: true, Gamma: true });
+    store.getState().selectAllMatching({ filter: { field: 'status', operator: 'eq', value: 'active' } });
+    expect(store.getState().rowSelection).toEqual({ Alpha: true, Gamma: true });
+    store.getState().setSelectMode(true);
+    store.getState().setSelectMode(false);
+    expect(store.getState().rowSelection).toEqual({});
+  });
+
+  it('an optimistic update re-derives rowSelection; a delete drops the id from the selection', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { mode: 'optimistic' }));
+    await store.getState().fetchData!();
+    store.getState().selectAllMatching({ filter: { field: 'status', operator: 'eq', value: 'active' } });
+    expect(store.getState().rowSelection).toEqual({ '1': true, '3': true });
+    await store.getState().updateItem!('1', { status: 'inactive' });
+    expect(store.getState().rowSelection).toEqual({ '3': true });
+
+    store.getState().setSelection({ kind: 'ids', ids: ['2', '3'] });
+    await store.getState().deleteItem!('2');
+    expect(store.getState().selection).toEqual({ kind: 'ids', ids: ['3'] });
+  });
+});

@@ -165,3 +165,64 @@ describe('selection functions', () => {
     expect(sel.selectedCount(s, { shown: ['a', 'b'], matches })).toBe(1);
   });
 });
+
+describe('selection: review fixes', () => {
+  it('a server-run search: evaluate (items) => items makes every loaded row covered by all matching', () => {
+    const store = createCollectionStore<Song>(defineCollection(Song), { evaluate: (items) => items });
+    let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 340); // the server's page for 'g' (fuzzy)
+    s = store.actions.setGlobalFilter(s, 'g');
+    s = store.actions.selectAllMatching(s);
+    expect(s.rowSelection).toEqual({ s1: true, s2: true });
+    expect(store.selectors.getSelectionCheckState(s)).toBe('all');
+    expect(store.selectors.getSelectedCount(s)).toBe(340);
+    s = store.actions.toggleSelected(s, 's1');
+    expect(store.selectors.getSelectedCount(s)).toBe(339);
+  });
+
+  it('a query passed in gets no borrowed count: the count is what it matches', () => {
+    const { store } = setup();
+    let s = store.actions.setItems(store.initialState, songs, 1000);
+    s = store.actions.selectAllMatching(s, jazz);
+    expect(s.selection).toEqual({ kind: 'query', query: jazz });
+    expect(store.selectors.getSelectedCount(s)).toBe(3);
+  });
+
+  it('a checkbox click through setRowSelection sets the anchor of the next shift-click', () => {
+    const { store, state } = setup();
+    let s = store.actions.setRowSelection(state, { s1: true });
+    expect(s.selectionAnchor).toBe('s1');
+    s = store.actions.selectRange(s, 's3');
+    expect(store.selectors.getSelectedItems(s).map((x) => x.id)).toEqual(['s1', 's2', 's3']);
+  });
+
+  it("setRowSelection takes TanStack's updater function", () => {
+    const { store, state } = setup();
+    let s = store.actions.toggleSelected(state, 's1');
+    s = store.actions.setRowSelection(s, (old) => ({ ...old, s2: true }));
+    expect(s.selection).toEqual({ kind: 'ids', ids: ['s1', 's2'] });
+  });
+
+  it('unselectAllShown keeps what is selected off the shown rows', () => {
+    const { store, state } = setup();
+    let s = store.actions.setSelection(state, { kind: 'ids', ids: ['s1', 's2', 'x9'] });
+    s = store.actions.unselectAllShown(s);
+    expect(s.selection).toEqual({ kind: 'ids', ids: ['x9'] });
+  });
+
+  it('items without a key are selected by row position, not all at once', () => {
+    const Note = z.object({ text: z.string() });
+    const store = createCollectionStore<{ text: string }>(defineCollection(Note), { key: () => undefined });
+    let s = store.actions.setItems(store.initialState, [{ text: 'a' }, { text: 'b' }]);
+    s = store.actions.toggleSelected(s, '#1');
+    expect(store.selectors.getSelectedItems(s)).toEqual([{ text: 'b' }]);
+  });
+
+  it('selecting 10 000 shown items stays linear (one set pass)', () => {
+    const many = Array.from({ length: 10_000 }, (_, i) => ({ id: `n${i}`, title: `t${i}`, genre: 'x' }));
+    const store = createCollectionStore<Song>(defineCollection(Song));
+    let s = store.actions.setItems(store.initialState, many);
+    s = store.actions.selectAllShown(s);
+    expect(store.selectors.getSelectedCount(s)).toBe(10_000);
+    expect(Object.keys(s.rowSelection)).toHaveLength(10_000);
+  });
+});

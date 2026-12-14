@@ -18,8 +18,8 @@
 
 import {
   EMPTY_SELECTION,
-  isSelected,
   isSelectionEmpty,
+  selectionPredicate,
   selectMatching as selectMatchingCore,
   selectRange as selectRangeCore,
   setSelected,
@@ -109,27 +109,42 @@ export function setSelectMode<S extends SelectionState>(state: S, on: boolean): 
   return on ? { ...state, selectMode: true } : clearSelection(state);
 }
 
+/** Whether an id is selected, as a predicate built once (what a list asks for every row). */
+export const selectedPredicate = (state: SelectionState, ctx: Pick<ShownContext, 'matches'>): ((id: ItemId) => boolean) =>
+  selectionPredicate(state.selection, opts(ctx));
+
 /** TanStack's `rowSelection` for the shown rows, keyed by item key (pass the table `getRowId`). */
 export function toRowSelection(state: SelectionState, ctx: ShownContext): Record<string, boolean> {
+  const on = selectedPredicate(state, ctx);
   const out: Record<string, boolean> = {};
-  for (const id of ctx.shown) if (isSelected(state.selection, id, opts(ctx))) out[id] = true;
+  for (const id of ctx.shown) if (on(id)) out[id] = true;
   return out;
 }
 
+/** A TanStack state change: the new value, or a function of the old one (`Updater<T>`). */
+export type RowSelectionUpdate = Record<string, boolean> | ((old: Record<string, boolean>) => Record<string, boolean>);
+
 /**
- * Read a TanStack `rowSelection` change back: each shown row takes the state the record gives it
- * (absent = unselected); rows not shown keep theirs, so a page or filter change loses nothing.
+ * Read a TanStack `rowSelection` change back (a record or TanStack's updater function): each
+ * shown row takes the state the record gives it (absent = unselected); rows not shown keep
+ * theirs, so a page or filter change loses nothing. A change of exactly one row (a checkbox
+ * click) makes it the anchor of the next shift-click.
  */
-export function fromRowSelection<S extends SelectionState>(state: S, rowSelection: Record<string, boolean>, ctx: ShownContext): S {
-  const on = ctx.shown.filter((id) => rowSelection[id]);
-  const off = ctx.shown.filter((id) => !rowSelection[id]);
+export function fromRowSelection<S extends SelectionState>(state: S, update: RowSelectionUpdate, ctx: ShownContext): S {
+  const before = toRowSelection(state, ctx);
+  const rowSelection = typeof update === 'function' ? update(before) : update;
+  const changed = ctx.shown.filter((id) => !!rowSelection[id] !== !!before[id]);
+  if (changed.length === 0) return state;
+  const on = changed.filter((id) => rowSelection[id]);
+  const off = changed.filter((id) => !rowSelection[id]);
   const selection = setSelected(setSelected(state.selection, off, false, opts(ctx)), on, true, opts(ctx));
-  return { ...state, selection };
+  return { ...state, selection, ...(changed.length === 1 ? { selectionAnchor: changed[0]! } : {}) };
 }
 
 /** How many shown items are selected. */
 export function shownSelectedCount(state: SelectionState, ctx: ShownContext): number {
-  return ctx.shown.filter((id) => isSelected(state.selection, id, opts(ctx))).length;
+  const on = selectedPredicate(state, ctx);
+  return ctx.shown.filter(on).length;
 }
 
 /**
@@ -144,7 +159,11 @@ export function selectedCount(state: SelectionState, ctx: ShownContext & { total
   return Math.max(0, matched + (s.include?.length ?? 0) - (s.exclude?.length ?? 0));
 }
 
-/** How many selected items the current filter or page hides ("3 selected items are hidden"). */
+/**
+ * How many selected items are not in `shown`. Pass as `shown` what the sentence means: every item
+ * the current filter lets through for "3 selected items are hidden by the filter", or the page's
+ * rows for "3 selected items are on other pages or filtered out".
+ */
 export function hiddenSelectedCount(state: SelectionState, ctx: ShownContext & { total?: number }): number {
   return Math.max(0, selectedCount(state, ctx) - shownSelectedCount(state, ctx));
 }

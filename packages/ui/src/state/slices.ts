@@ -8,7 +8,7 @@
 
 import type { CollectionDefinition, PaginationConfig, SortingState, ColumnFilter, PaginationState, ItemId, Query, Selection } from '@zodal/core';
 import * as sel from './selection.js';
-import type { SelectionState, ShownContext } from './selection.js';
+import type { RowSelectionUpdate, SelectionState, ShownContext } from './selection.js';
 
 // ============================================================================
 // Sorting Slice
@@ -151,10 +151,11 @@ export interface SelectionSliceActions {
   toggleSelected(state: SelectionSliceState, id: ItemId, ctx?: Pick<ShownContext, 'matches'>): SelectionSliceState;
   selectRange(state: SelectionSliceState, id: ItemId, ctx: ShownContext): SelectionSliceState;
   selectAllShown(state: SelectionSliceState, ctx: ShownContext): SelectionSliceState;
+  unselectAllShown(state: SelectionSliceState, ctx: ShownContext): SelectionSliceState;
   selectAllMatching(state: SelectionSliceState, query: Query, expectedCount?: number): SelectionSliceState;
   setSelectMode(state: SelectionSliceState, on: boolean): SelectionSliceState;
-  /** A TanStack `rowSelection` change, read back over the shown rows. */
-  setRowSelection(state: SelectionSliceState, rowSelection: Record<string, boolean>, ctx: ShownContext): SelectionSliceState;
+  /** A TanStack `rowSelection` change (a record or an updater), read back over the shown rows. */
+  setRowSelection(state: SelectionSliceState, rowSelection: RowSelectionUpdate, ctx: ShownContext): SelectionSliceState;
   clearSelection(state: SelectionSliceState): SelectionSliceState;
 }
 
@@ -173,6 +174,7 @@ export function createSelectionSlice(_collection: CollectionDefinition<any>): Se
       toggleSelected: (state, id, ctx) => sel.toggleSelected(state, id, ctx),
       selectRange: sel.selectRange,
       selectAllShown: sel.selectAllShown,
+      unselectAllShown: sel.unselectAllShown,
       selectAllMatching: sel.selectAllMatching,
       setSelectMode: sel.setSelectMode,
       setRowSelection: sel.fromRowSelection,

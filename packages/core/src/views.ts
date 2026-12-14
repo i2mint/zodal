@@ -277,11 +277,56 @@ export function toggleSelected(selection: Selection, id: ItemId, options: Select
   return { ...selection, exclude: without(selection.exclude, id), include: matched ? selection.include : [...(selection.include ?? []), id] };
 }
 
-/** Select (or unselect) each of `ids`, keeping the rest of the selection as it is. */
+/**
+ * Select (or unselect) each of `ids`, keeping the rest of the selection as it is. One pass with
+ * sets, so selecting thousands of ids stays linear. A query selection records the exceptions:
+ * an id selected that the query does not match goes to `include`, one unselected that it
+ * matches goes to `exclude`.
+ */
 export function setSelected(selection: Selection, ids: readonly ItemId[], on: boolean, options: SelectionOptions = {}): Selection {
-  let out = selection;
-  for (const id of ids) if (isSelected(out, id, options) !== on) out = toggleSelected(out, id, options);
+  if (selection.kind === 'ids') {
+    const current = new Set(selection.ids);
+    if (on) {
+      const added = ids.filter((id) => !current.has(id) && !!current.add(id));
+      return added.length ? { kind: 'ids', ids: [...selection.ids, ...added] } : selection;
+    }
+    const dropped = new Set(ids);
+    const kept = selection.ids.filter((x) => !dropped.has(x));
+    return kept.length === selection.ids.length ? selection : { kind: 'ids', ids: kept };
+  }
+  if (ids.length === 0) return selection;
+  const matches = matcherOf(selection, options, 'setSelected');
+  const include = new Set(selection.include ?? []);
+  const exclude = new Set(selection.exclude ?? []);
+  for (const id of ids) {
+    const matched = matches(id);
+    if (on) {
+      exclude.delete(id);
+      if (!matched) include.add(id);
+    } else {
+      include.delete(id);
+      if (matched) exclude.add(id);
+    }
+  }
+  const out: Selection = { ...selection };
+  if (include.size || selection.include) out.include = [...include];
+  if (exclude.size || selection.exclude) out.exclude = [...exclude];
   return out;
+}
+
+/**
+ * `isSelected` as a predicate, built once (sets, not list scans): what a list asks for every
+ * row. A query selection needs `{ matches }`, as for {@link isSelected}.
+ */
+export function selectionPredicate(selection: Selection, options: SelectionOptions = {}): (id: ItemId) => boolean {
+  if (selection.kind === 'ids') {
+    const ids = new Set(selection.ids);
+    return (id) => ids.has(id);
+  }
+  const matches = matcherOf(selection, options, 'selectionPredicate');
+  const include = new Set(selection.include ?? []);
+  const exclude = new Set(selection.exclude ?? []);
+  return (id) => !exclude.has(id) && (include.has(id) || matches(id));
 }
 
 /**

@@ -114,7 +114,7 @@ Individual composable slices in `@zodal/ui/state/slices.ts`:
 - `createSortingSlice(collection)` — sorting state + setSorting/clearSorting
 - `createFilterSlice(collection)` — columnFilters + globalFilter
 - `createPaginationSlice(collection)` — pagination with setPageIndex/setPageSize/resetPage
-- `createSelectionSlice(collection)` — rowSelection with toggleRow
+- `createSelectionSlice(collection)` — a core `Selection` + anchor + select mode (toggleSelected, selectRange, selectAllShown, selectAllMatching); `rowSelection(state, ctx)` is a derived projection keyed by item key (`state/selection.ts`, shared with `createCollectionStore`)
 - `createColumnSlice(collection)` — columnVisibility + columnOrder with toggle
 
 Each returns `{ initialState, actions }`. Use `createCollectionStore()` for the fully composed version.

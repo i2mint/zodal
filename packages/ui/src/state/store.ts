@@ -12,16 +12,15 @@ import type {
   ColumnFilter,
   PaginationState,
   ViewMode,
-  IdOf,
   ItemId,
   Query,
   Selection,
 } from '@zodal/core';
-import { isSelected, queryMatcher } from '@zodal/core';
+import { forgetSelected, queryMatcher, selectionPredicate } from '@zodal/core';
 import { availableViews, initialView } from '../generators/view-config.js';
 import { FEEDBACK_MS } from '../feedback.js';
 import * as sel from './selection.js';
-import type { SelectionCheckState, SelectionState, ShownContext } from './selection.js';
+import type { RowSelectionUpdate, SelectionCheckState, SelectionState, ShownContext } from './selection.js';
 
 // ============================================================================
 // State Types
@@ -114,8 +113,11 @@ export interface CollectionActions<T> {
   setColumnFilters(state: CollectionState<T>, filters: ColumnFilter[]): CollectionState<T>;
   setGlobalFilter(state: CollectionState<T>, filter: string): CollectionState<T>;
   setPagination(state: CollectionState<T>, pagination: PaginationState): CollectionState<T>;
-  /** A TanStack `rowSelection` change: each loaded row takes the state the record gives it. */
-  setRowSelection(state: CollectionState<T>, selection: Record<string, boolean>): CollectionState<T>;
+  /**
+   * A TanStack `rowSelection` change (the record, or TanStack's updater function, so
+   * `onRowSelectionChange` can be wired directly): each loaded row takes the state it gives.
+   */
+  setRowSelection(state: CollectionState<T>, selection: RowSelectionUpdate): CollectionState<T>;
   /** Replace the selection (from the URL, a saved state, another view). */
   setSelection(state: CollectionState<T>, selection: Selection): CollectionState<T>;
   /** Select or unselect one item by key; it becomes the anchor of a shift-click range. */
@@ -124,13 +126,21 @@ export interface CollectionActions<T> {
   selectRange(state: CollectionState<T>, id: ItemId, shown?: readonly ItemId[]): CollectionState<T>;
   /** Select every shown item (default: the loaded items), keeping the rest. */
   selectAllShown(state: CollectionState<T>, shown?: readonly ItemId[]): CollectionState<T>;
+  /** Unselect every shown item (the header box, unticked), keeping what is selected elsewhere. */
+  unselectAllShown(state: CollectionState<T>, shown?: readonly ItemId[]): CollectionState<T>;
   /**
-   * Select every item matching `query` (default: the store's `toQuery` of the current search and
-   * filters), with `expectedCount` (default: `totalCount`) as the count the person saw.
+   * Select every item matching `query`. With no query: the store's `toQuery` of the current
+   * search and filters, and `expectedCount` defaults to `totalCount` (the count the person saw).
+   * A query passed in has no count unless one is given.
    */
   selectAllMatching(state: CollectionState<T>, query?: Query, expectedCount?: number): CollectionState<T>;
   /** Enter or leave touch select mode; leaving clears the selection. */
   setSelectMode(state: CollectionState<T>, on: boolean): CollectionState<T>;
+  /**
+   * Re-derive `rowSelection` and drop selected ids that are gone: for code that changes `items`
+   * without `setItems` (the mutation overlays do this through the zustand slice).
+   */
+  syncSelection(state: CollectionState<T>, removedIds?: readonly ItemId[]): CollectionState<T>;
   setColumnVisibility(state: CollectionState<T>, visibility: Record<string, boolean>): CollectionState<T>;
   setColumnOrder(state: CollectionState<T>, order: string[]): CollectionState<T>;
   setGrouping(state: CollectionState<T>, grouping: string[]): CollectionState<T>;
@@ -139,7 +149,7 @@ export interface CollectionActions<T> {
   setLoading(state: CollectionState<T>, loading: boolean): CollectionState<T>;
   setError(state: CollectionState<T>, error: string | null): CollectionState<T>;
   clearSelection(state: CollectionState<T>): CollectionState<T>;
-  /** Select every loaded item (the same as `selectAllShown` with no `shown`). */
+  /** @deprecated Use `selectAllShown`: the same with no `shown`. */
   selectAll(state: CollectionState<T>): CollectionState<T>;
   reset(state: CollectionState<T>): CollectionState<T>;
   setContentLoading(state: CollectionState<T>, itemId: string, field: string, loading: boolean): CollectionState<T>;
@@ -160,12 +170,15 @@ export interface CollectionStore<T> {
     /** How many are selected in all (a query: the count seen, plus and minus its exceptions). */
     getSelectedCount(state: CollectionState<T>): number;
     getPageCount(state: CollectionState<T>): number;
-    /** Whether every loaded item is selected (and there is at least one). */
+    /** @deprecated Use `getSelectionCheckState(state) === 'all'`. */
     isAllSelected(state: CollectionState<T>): boolean;
     hasSelection(state: CollectionState<T>): boolean;
     /** The header checkbox over `shown` (default: the loaded items): `'some'` is indeterminate. */
     getSelectionCheckState(state: CollectionState<T>, shown?: readonly ItemId[]): SelectionCheckState;
-    /** How many selected items `shown` (default: the loaded items) does not show. */
+    /**
+     * How many selected items are not in `shown` (default: the loaded items). Pass every item the
+     * filter lets through for "hidden by the filter"; the default also counts other pages.
+     */
     getHiddenSelectedCount(state: CollectionState<T>, shown?: readonly ItemId[]): number;
     /** Whether the selection is "all matching" (a query plus exceptions). */
     isAllMatching(state: CollectionState<T>): boolean;
@@ -187,14 +200,35 @@ export function createCollectionStore<T>(
   collection: CollectionDefinition<any>,
   options: CollectionStoreOptions<T> = {},
 ): CollectionStore<T> {
-  const keyOf: IdOf<T> = options.key ?? ((item) => collection.key?.keyOf(item) ?? String((item as { id?: unknown }).id));
   const toQuery = options.toQuery ?? defaultToQuery;
+  const userKey = options.key;
+  let warnedKeyless = false;
+  /** An item's key; an item with none gets its row position, and one warning. */
+  const keyAt = (item: T, index: number): ItemId => {
+    const key = userKey ? userKey(item) : (collection.key?.keyOf(item) ?? (item as { id?: unknown })?.id);
+    if (key !== undefined && key !== null && key !== '') return String(key);
+    if (!warnedKeyless) {
+      warnedKeyless = true;
+      console.warn('[zodal] an item has no key, so its selection follows its row position; set idField or the key option');
+    }
+    return `#${index}`;
+  };
+  const keysOf = (items: readonly T[]): ItemId[] => items.map(keyAt);
+  /** The last query matcher built, reused while the items and the query are the same objects. */
+  let memo: { items: readonly T[]; query: Query; matches: (id: ItemId) => boolean } | undefined;
+  const matcher = (query: Query, items: readonly T[]) => {
+    if (memo?.items !== items || memo.query !== query) {
+      const keys = new Map(items.map((item, i) => [item, keyAt(item, i)]));
+      memo = { items, query, matches: queryMatcher(query, items, { idOf: (item) => keys.get(item)!, ...(options.evaluate ? { evaluate: options.evaluate } : {}) }) };
+    }
+    return memo.matches;
+  };
   /** What the person sees, for the selection functions. */
   const shownOf = (state: CollectionState<T>, shown?: readonly ItemId[]): ShownContext => {
     const s = state.selection;
     return {
-      shown: shown ?? state.items.map(keyOf),
-      ...(s.kind === 'query' ? { matches: queryMatcher(s.query, state.items, { idOf: keyOf }) } : {}),
+      shown: shown ?? keysOf(state.items),
+      ...(s.kind === 'query' ? { matches: matcher(s.query, state.items) } : {}),
     };
   };
   /** The state with `rowSelection` re-derived from `selection` over the loaded items. */
@@ -267,11 +301,19 @@ export function createCollectionStore<T>(
     selectAllShown(state, shown) {
       return derive(sel.selectAllShown(state, shownOf(state, shown)));
     },
+    unselectAllShown(state, shown) {
+      return derive(sel.unselectAllShown(state, shownOf(state, shown)));
+    },
     selectAllMatching(state, query, expectedCount) {
-      return derive(sel.selectAllMatching(state, query ?? toQuery(state), expectedCount ?? state.totalCount));
+      if (query) return derive(sel.selectAllMatching(state, query, expectedCount));
+      return derive(sel.selectAllMatching(state, toQuery(state), expectedCount ?? state.totalCount));
     },
     setSelectMode(state, on) {
       return derive(sel.setSelectMode(state, on));
+    },
+    syncSelection(state, removedIds = []) {
+      const selection = removedIds.length ? forgetSelected(state.selection, removedIds) : state.selection;
+      return derive({ ...state, selection });
     },
     setColumnVisibility(state, visibility) {
       return { ...state, columnVisibility: visibility };
@@ -328,10 +370,11 @@ export function createCollectionStore<T>(
   const selectors = {
     getSelectedItems(state: CollectionState<T>): T[] {
       const { matches } = shownOf(state);
-      return state.items.filter((item) => isSelected(state.selection, keyOf(item), matches ? { matches } : {}));
+      const on = selectionPredicate(state.selection, matches ? { matches } : {});
+      return state.items.filter((item, i) => on(keyAt(item, i)));
     },
     getSelectedCount(state: CollectionState<T>): number {
-      return sel.selectedCount(state, { ...shownOf(state), total: state.totalCount });
+      return sel.selectedCount(state, shownOf(state));
     },
     getPageCount(state: CollectionState<T>): number {
       if (state.pagination.pageSize === 0) return 0;
@@ -347,7 +390,7 @@ export function createCollectionStore<T>(
       return sel.selectionCheckState(state, shownOf(state, shown));
     },
     getHiddenSelectedCount(state: CollectionState<T>, shown?: readonly ItemId[]) {
-      return sel.hiddenSelectedCount(state, { ...shownOf(state, shown), total: state.totalCount });
+      return sel.hiddenSelectedCount(state, shownOf(state, shown));
     },
     isAllMatching(state: CollectionState<T>) {
       return sel.isAllMatching(state);
@@ -370,18 +413,25 @@ export function createCollectionStore<T>(
 export interface CollectionStoreOptions<T> {
   /**
    * An item's key: what the selection holds and `rowSelection` is keyed by. Default: the
-   * collection's resolved key (`collection.key.keyOf`, from `idField`).
+   * collection's resolved key (`collection.key.keyOf`, from `idField`). An item with no key is
+   * selected by row position (with a warning).
    */
-  key?: IdOf<T>;
+  key?: (item: T) => string | undefined;
   /**
    * The query the current search and filters stand for, for "select all matching". Default: the
    * search text; column filters have no portable meaning, so with any set the default throws
    * (pass a `toQuery` that knows them, or the query to `selectAllMatching`).
    */
-  toQuery?: (state: CollectionState<any>) => Query;
+  toQuery?: (state: CollectionState<T>) => Query;
+  /**
+   * How a query selection's query runs over the loaded items, to tell which rows it covers.
+   * Default: the core evaluator. When the server runs the search (its own fuzzy search, a ranked
+   * query) and the loaded items are its result, pass `(items) => items`: every loaded row matches.
+   */
+  evaluate?: (items: readonly T[], query: Query) => readonly T[];
 }
 
-function defaultToQuery(state: CollectionState<any>): Query {
+function defaultToQuery(state: CollectionState<unknown>): Query {
   if (state.columnFilters.length) {
     throw new Error(
       'selectAllMatching: column filters are set, and their meaning as a query is unknown; pass the query, ' +

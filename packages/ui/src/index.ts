@@ -96,9 +96,9 @@ export type {
 } from './state/store.js';
 
 // Selection state on the core Selection (zodal#155): pure (state, ...) → state functions that the
-// store and the slice share. Namespaced, because the core's Selection functions have the same names.
-export * as selectionState from './state/selection.js';
-export type { SelectionState, ShownContext, SelectionCheckState } from './state/selection.js';
+// store and the slice share. Namespaced (`selectionFns`), because the core's Selection functions have the same names.
+export * as selectionFns from './state/selection.js';
+export type { SelectionState, ShownContext, SelectionCheckState, RowSelectionUpdate } from './state/selection.js';
 
 // Persisted view state (view mode, collapsed groups, sort, search, filters)
 export { ViewStateSchema, SavedViewSchema, VIEW_FIELDS, createViewStateStore, defaultViewState } from './state/view-state.js';
