@@ -58,11 +58,11 @@ function settledStatus(state: Pick<CollectionState<unknown>, 'error' | 'items'>)
 }
 
 /** What a provider answered for the loaded items (see `CollectionState.itemsAnswer`). */
-export interface ItemsAnswer {
+export interface ItemsAnswer<T = unknown> {
   /** The query it ran. */
   query: Query;
-  /** The keys of the rows it returned (keyless rows left out). */
-  keys: ItemId[];
+  /** The rows it returned, by key, as it returned them (keyless rows left out). */
+  rows: Record<ItemId, T>;
   /** Its count of matches. */
   total: number;
 }
@@ -105,16 +105,17 @@ export interface CollectionState<T> extends SelectionState {
   rowSelection: Record<string, boolean>;
   /**
    * What a provider answered for the loaded `items` (`setItems`' fourth argument; the zustand
-   * slice's `fetchData` sets it): the query it ran, the keys of the rows it returned, and its count.
-   * While "all matching" selects this same query, a row it returned counts as matching while its
-   * key is shown, whatever the browser's evaluator would say (a ranked or fuzzy search it cannot
-   * redo) and whatever is edited here until the next fetch; a row it did not return (made here) is
-   * judged by the evaluator. The count is its count, less its rows not shown now, plus the rows
-   * made here that match. Keyless rows are never vouched for. Plain data, so a second store over
-   * the same state, or a state saved and restored, reads it too. `rows` must be every loaded row it
+   * slice's `fetchData` sets it): the query it ran, the rows it returned (by key, as returned), and
+   * its count. While "all matching" selects this same query, a row it returned counts as matching
+   * while it is shown as returned, whatever the browser's evaluator would say (a ranked or fuzzy
+   * search, a field the list does not carry, a looser comparison); a row edited here since still
+   * has to pass the query's filter where the browser can evaluate it; a row made here is judged by
+   * the evaluator. The count is its count, less its rows not shown or edited out, plus the rows made
+   * here that match. Keyless rows are never vouched for. Plain data, so a second store over the
+   * same state, or a state saved and restored, reads it too. `rows` must be every loaded row it
    * returned for this query (an infinite list passes all its pages, not only the newest).
    */
-  itemsAnswer?: ItemsAnswer;
+  itemsAnswer?: ItemsAnswer<T>;
   columnVisibility: Record<string, boolean>;
   columnOrder: string[];
   grouping: string[];
@@ -299,21 +300,30 @@ export function createCollectionStore<T>(
     const evaluated = matcher(s.query, state.items);
     const answer = answerFor(state, s.query);
     if (!answer) return { shown: keys, matches: evaluated };
-    // The provider ran this very query: the rows it returned are matches, as it said, and its count
-    // holds; a row made or changed here since is judged by the evaluator, and counted if it matches.
+    // The provider ran this very query: a row it returned is a match, as it said, while it is shown
+    // as returned (the same object, or an equal one: an undone delete, a rolled-back edit). A row
+    // edited here since must still pass the part of the query the browser can redo (the filter, when
+    // every operator is known and no custom evaluator is set); a row made here is judged whole.
     const loaded = keysOf(state.items);
-    const present = new Set(loaded);
-    const answered = new Set(answer.keys);
-    // A row it returned still has to pass the part of the query the browser can redo (the filter,
-    // when every operator is known and no custom evaluator is set): an edit here can take it out.
+    const byKey = new Map<ItemId, T>();
+    state.items.forEach((item, i) => byKey.set(keyAt(item, i), item));
+    const answered = answer.rows;
+    const isAnswered = (id: ItemId) => Object.prototype.hasOwnProperty.call(answered, id);
+    const asReturned = (id: ItemId) => {
+      const now = byKey.get(id);
+      return now === answered[id] || jsonEqual(now, answered[id]);
+    };
     const filterHolds = s.query.filter && !options.evaluate && !usesUnknownOperator(s.query.filter) ? matcher({ filter: s.query.filter }, state.items) : () => true;
-    const vouched = (id: ItemId) => answered.has(id) && present.has(id) && filterHolds(id);
-    const matches = (id: ItemId) => vouched(id) || (!answered.has(id) && evaluated(id));
-    // Its count, less the rows it returned that are not shown now or no longer pass the filter, plus
-    // the keyed rows made here that match (a keyless row may be one of its own: never added).
-    const lost = answer.keys.filter((id) => !present.has(id) || !filterHolds(id)).length;
+    const vouched = (id: ItemId) => isAnswered(id) && byKey.has(id) && (asReturned(id) || filterHolds(id));
+    const matches = (id: ItemId) => vouched(id) || (!isAnswered(id) && evaluated(id));
+    // Its count, less its rows not shown now or edited out of the filter, plus the keyed rows made
+    // here that match (a keyless row may be one of its own: never added). The selection's own
+    // exceptions are left to `selectedCount`, which subtracts `exclude` and adds `include` once.
+    const excluded = new Set(s.exclude ?? []);
+    const included = new Set(s.include ?? []);
+    const lost = Object.keys(answered).filter((id) => !excluded.has(id) && !vouched(id)).length;
     const keyed = new Set(state.items.flatMap((item) => ownKey(item) ?? []));
-    const added = loaded.filter((id) => keyed.has(id) && !answered.has(id) && evaluated(id)).length;
+    const added = loaded.filter((id) => keyed.has(id) && !isAnswered(id) && !included.has(id) && evaluated(id)).length;
     return { shown: keys, matches, total: Math.max(0, answer.total - lost) + added };
   };
   /** The state with `rowSelection` re-derived from `selection` over the loaded items. */
@@ -358,12 +368,15 @@ export function createCollectionStore<T>(
   const actions: CollectionActions<T> = {
     setItems(state, items, total, source) {
       const totalCount = total ?? items.length;
-      let itemsAnswer: ItemsAnswer | undefined;
+      let itemsAnswer: ItemsAnswer<T> | undefined;
       if (source) {
-        // The keys of the rows it returned (a keyless row is never vouched for: its position key
-        // moves), each once. A row is its answer while its key is shown, whatever is edited here.
-        const keys = [...new Set((source.rows ?? items).flatMap((row) => ownKey(row) ?? []))];
-        itemsAnswer = { query: source.query, keys, total: source.total ?? totalCount };
+        // The rows it returned, by key (a keyless row is never vouched for: its position key moves).
+        const rows: Record<ItemId, T> = {};
+        for (const row of source.rows ?? items) {
+          const key = ownKey(row);
+          if (key !== undefined) rows[key] = row;
+        }
+        itemsAnswer = { query: source.query, rows, total: source.total ?? totalCount };
       }
       return derive({ ...state, items, totalCount, itemsAnswer });
     },

@@ -214,7 +214,8 @@ describe('createZustandStoreSlice: selection', () => {
     const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider));
     store.getState().setGlobalFilter('zzz');
     await store.getState().fetchData!();
-    expect(store.getState().itemsAnswer).toMatchObject({ query: { search: 'zzz' }, keys: ['1', '2', '3'], total: 3 });
+    expect(store.getState().itemsAnswer).toMatchObject({ query: { search: 'zzz' }, total: 3 });
+    expect(Object.keys(store.getState().itemsAnswer!.rows)).toEqual(['1', '2', '3']);
     store.getState().selectAllMatching();
     expect(store.getState().rowSelection).toEqual({ '1': true, '2': true, '3': true });
     expect(store.getState().selection).toMatchObject({ expectedCount: 3 });

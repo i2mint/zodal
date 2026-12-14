@@ -267,10 +267,10 @@ describe('selection: review fixes', () => {
   it('keyless rows are never vouched for, and duplicate keys count once', () => {
     const keyless = createCollectionStore<{ title: string }>(defineCollection(z.object({ title: z.string() })), { key: () => undefined });
     let s = keyless.actions.setItems(keyless.initialState, [{ title: 'a' }, { title: 'b' }], 10, { query: { search: 'fuzzy' } });
-    expect(s.itemsAnswer?.keys).toEqual([]);
+    expect(s.itemsAnswer?.rows).toEqual({});
     const { store } = setup();
     s = store.actions.setItems(store.initialState, [songs[0]!, songs[0]!], 2, { query: { search: 'x' } }) as never;
-    expect((s as any).itemsAnswer.keys).toEqual(['s1']);
+    expect(Object.keys((s as any).itemsAnswer.rows)).toEqual(['s1']);
   });
 
   it('a row the provider returned leaves the selection when an edit here takes it out of the filter', () => {
@@ -279,6 +279,38 @@ describe('selection: review fixes', () => {
     s = store.actions.selectAllMatching(s, jazz);
     s = store.actions.replaceItems(s, s.items.map((x) => (x.id === 's1' ? { ...x, genre: 'rock' } : x)));
     expect(s.rowSelection).toEqual({ s3: true, s4: true });
+    expect(store.selectors.getSelectedCount(s)).toBe(2);
+  });
+
+  it('rows the provider returned stay matches though the browser would judge them otherwise, until edited', () => {
+    const { store } = setup();
+    const wide = { filter: { field: 'genre', operator: 'eq' as const, value: 'Jazz' } }; // the provider compares case-insensitively
+    let s = store.actions.setItems(store.initialState, songs.filter((x) => x.genre === 'jazz'), 3, { query: wide });
+    s = store.actions.selectAllMatching(s, wide);
+    expect(s.rowSelection).toEqual({ s1: true, s3: true, s4: true });
+    expect(store.selectors.getSelectedCount(s)).toBe(3);
+    // A rolled-back edit (an equal copy) stays; an edit the browser judges out of the filter leaves.
+    s = store.actions.replaceItems(s, s.items.map((x) => (x.id === 's1' ? { ...x } : x.id === 's3' ? { ...x, genre: 'rock' } : x)));
+    expect(s.rowSelection).toEqual({ s1: true, s4: true });
+  });
+
+  it('an unticked row, removed and restored, comes back unticked', () => {
+    const { store } = setup();
+    let s = store.actions.setItems(store.initialState, songs, 5, { query: {} });
+    s = store.actions.selectAllMatching(s, {});
+    s = store.actions.toggleSelected(s, 's2');
+    s = store.actions.syncSelection(store.actions.replaceItems(s, songs.filter((x) => x.id !== 's2')), ['s2']);
+    s = store.actions.replaceItems(s, songs);
+    expect(s.rowSelection.s2).toBeUndefined();
+    expect(store.selectors.getSelectedCount(s)).toBe(4);
+  });
+
+  it('an unticked row edited out of the filter is not subtracted twice', () => {
+    const { store } = setup();
+    let s = store.actions.setItems(store.initialState, songs.filter((x) => x.genre === 'jazz'), 3, { query: jazz });
+    s = store.actions.selectAllMatching(s, jazz);
+    s = store.actions.toggleSelected(s, 's1');
+    s = store.actions.replaceItems(s, s.items.map((x) => (x.id === 's1' ? { ...x, genre: 'rock' } : x)));
     expect(store.selectors.getSelectedCount(s)).toBe(2);
   });
 
