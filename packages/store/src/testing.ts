@@ -27,6 +27,7 @@
  * or a plain script.
  */
 
+import { isNotFound } from './not-found.js';
 import type { DataProvider } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
@@ -162,6 +163,22 @@ async function rejects(call: () => unknown, what: string): Promise<void> {
     threw = true;
   }
   if (!threw) fail(`${what}: expected the call to reject, but it resolved`);
+}
+
+/** The call rejects with a `NotFound` (by name, so a copy of the class from another package counts). */
+async function rejectsNotFound(call: () => unknown, what: string): Promise<void> {
+  let error: unknown;
+  let threw = false;
+  try {
+    await call();
+  } catch (e) {
+    threw = true;
+    error = e;
+  }
+  if (!threw) fail(`${what}: expected a NotFound rejection, but it resolved`);
+  if (!isNotFound(error)) {
+    fail(`${what}: expected a NotFound rejection (zodal#168: map the backend's "absent" to it), got ${show((error as Error)?.name ?? error)}: ${(error as Error)?.message ?? ''}`);
+  }
 }
 
 const ids = (rows: readonly { id: string }[]) => rows.map((r) => r.id);
@@ -332,7 +349,7 @@ export async function providerContract(options: ProviderContractOptions): Promis
   });
 
   add('getOne of a missing id rejects', async (p) => {
-    await rejects(() => p.getOne('nope'), 'getOne("nope")');
+    await rejectsNotFound(() => p.getOne('nope'), 'getOne("nope")');
   });
 
   add('mutating a returned item, or its arrays, does not change the store', async (p) => {
@@ -397,7 +414,7 @@ export async function providerContract(options: ProviderContractOptions): Promis
   add(
     'update of a missing id rejects',
     async (p) => {
-      await rejects(() => p.update('nope', { name: 'x' }), 'update("nope")');
+      await rejectsNotFound(() => p.update('nope', { name: 'x' }), 'update("nope")');
     },
     can('canUpdate', 'update'),
   );
@@ -429,16 +446,25 @@ export async function providerContract(options: ProviderContractOptions): Promis
     'delete removes the item',
     async (p) => {
       await p.delete('4');
-      await rejects(() => p.getOne('4'), 'getOne("4") after delete');
+      await rejectsNotFound(() => p.getOne('4'), 'getOne("4") after delete');
       equal((await p.getList({})).total, 4, 'total after delete');
     },
     can('canDelete', 'delete'),
   );
 
   add(
+    'update after delete rejects',
+    async (p) => {
+      await p.delete('4');
+      await rejectsNotFound(() => p.update('4', { name: 'back' }), 'update("4") after delete');
+    },
+    (caps) => can('canDelete', 'delete')(caps) ?? can('canUpdate', 'update')(caps),
+  );
+
+  add(
     'delete of a missing id rejects',
     async (p) => {
-      await rejects(() => p.delete('nope'), 'delete("nope")');
+      await rejectsNotFound(() => p.delete('nope'), 'delete("nope")');
     },
     can('canDelete', 'delete'),
   );
@@ -549,6 +575,15 @@ export async function providerContract(options: ProviderContractOptions): Promis
     fail(`${what}: expected a WriteConflict, but the write went through`);
   };
 
+  add('versioned: getVersioned of a missing id rejects with NotFound', async (p) => {
+    await rejectsNotFound(() => p.getVersioned!('nope'), 'getVersioned("nope")');
+  }, versioned);
+
+  add('versioned: getVersioned after delete rejects with NotFound', async (p) => {
+    await p.delete('4');
+    await rejectsNotFound(() => p.getVersioned!('4'), 'getVersioned("4") after delete');
+  }, versioned);
+
   add('versioned: a write at the read version succeeds and changes the version', async (p) => {
     const { item, version } = await p.getVersioned!('1');
     hasFields(item, { id: '1', name: 'Alpha Project' }, 'getVersioned("1").item');
@@ -570,7 +605,7 @@ export async function providerContract(options: ProviderContractOptions): Promis
   add('versioned: delete at the read version, then a write to the deleted item conflicts', async (p) => {
     const { version } = await p.getVersioned!('2');
     await p.deleteIfVersion!('2', version);
-    await rejects(() => p.getOne('2'), 'getOne("2") after deleteIfVersion');
+    await rejectsNotFound(() => p.getOne('2'), 'getOne("2") after deleteIfVersion');
     await conflicts(() => p.updateIfVersion!('2', { name: 'x' }, version), 'updateIfVersion on a deleted item');
   }, versioned);
 

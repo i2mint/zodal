@@ -8,6 +8,7 @@
 import type { DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { applyQuery } from './query.js';
+import { NotFound } from './not-found.js';
 import { WriteConflict } from './versioning.js';
 import type { Version, Versioned } from './versioning.js';
 
@@ -99,7 +100,7 @@ export function createInMemoryProvider<T extends Record<string, any>>(
     async getOne(id: string): Promise<T> {
       await maybeDelay();
       const item = items.find(i => getItemId(i) === id);
-      if (!item) throw new Error(`Item not found: ${id}`);
+      if (!item) throw new NotFound(id);
       return clone(item);
     },
 
@@ -121,7 +122,7 @@ export function createInMemoryProvider<T extends Record<string, any>>(
     async update(id: string, data: Partial<T>): Promise<T> {
       await maybeDelay();
       const index = items.findIndex(i => getItemId(i) === id);
-      if (index === -1) throw new Error(`Item not found: ${id}`);
+      if (index === -1) throw new NotFound(id);
       items[index] = { ...items[index], ...clone(data) };
       if (idField in data) reindex(); // an update may rename the id
       return clone(items[index]);
@@ -144,7 +145,7 @@ export function createInMemoryProvider<T extends Record<string, any>>(
     async delete(id: string): Promise<void> {
       await maybeDelay();
       const index = items.findIndex(i => getItemId(i) === id);
-      if (index === -1) throw new Error(`Item not found: ${id}`);
+      if (index === -1) throw new NotFound(id);
       items.splice(index, 1);
       usedIds.delete(id);
     },
@@ -191,7 +192,7 @@ export function createInMemoryProvider<T extends Record<string, any>>(
     async getVersioned(id: string): Promise<Versioned<T>> {
       await maybeDelay();
       const item = items.find(i => getItemId(i) === id);
-      if (!item) throw new Error(`Item not found: ${id}`);
+      if (!item) throw new NotFound(id);
       return { item: clone(item), version: versionOf(item) };
     },
 

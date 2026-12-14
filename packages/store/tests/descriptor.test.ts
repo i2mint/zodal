@@ -15,6 +15,7 @@ import {
   type ProviderDescriptor,
 } from '../src/descriptor.js';
 import { createInMemoryProvider } from '../src/in-memory.js';
+import { NotFound, isNotFound } from '../src/not-found.js';
 import { providerContract } from '../src/testing.js';
 
 const s3Like = defineProviderDescriptor({
@@ -299,6 +300,15 @@ describe('errors of a created provider (#27)', () => {
     expect(leaks(err)).toBe(false);
     expect(String((err as Error).stack)).not.toContain('shh');
     expect(() => p.getCapabilities!()).toThrow('no caps for [secret]');
+  });
+
+  it('keeps an error\'s type name (NotFound), and scrubs a secret put in the name', async () => {
+    const p = await createFromDescriptor(leakyWith((o) => ({
+      getOne: async (id: string) => { throw new NotFound(id); },
+      getList: async () => { throw Object.assign(new Error('x'), { name: `Err_${o.credentials.accessKeyId}` }); },
+    })), options);
+    expect(isNotFound(await caught(() => p.getOne('1')))).toBe(true);
+    expect(String(((await caught(() => p.getList({}))) as Error).name)).not.toContain('AKIA9999');
   });
 
   it('scrubs causes, aggregated errors, own fields and non-Error rejections', async () => {

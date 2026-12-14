@@ -27,6 +27,7 @@
  * the auth state changes so listeners and `subscribe` follow at once.
  */
 
+import { isMissingItem } from './not-found.js';
 import type { ContentRef } from '@zodal/core';
 import type { ContentWriteInit, DataProvider, DataChangeEvent, GetListParams, GetListResult } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
@@ -161,11 +162,6 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
     return result;
   };
 }
-
-const statusOf = (error: unknown): number | undefined => {
-  const status = (error as { status?: unknown } | null)?.status;
-  return typeof status === 'number' ? status : undefined;
-};
 
 /**
  * A provider that holds the device's records while signed out and the account's store
@@ -354,8 +350,9 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
       try {
         await p.getOne(id);
       } catch (error) {
-        const status = statusOf(error);
-        if (status !== undefined && status !== 404) throw error; // not "missing": do not create
+        // Create only when the read said "missing": a failed read (offline, forbidden) must not
+        // create over an item that exists.
+        if (!isMissingItem(error)) throw error;
         return p.create(data);
       }
       return p.update(id, data);

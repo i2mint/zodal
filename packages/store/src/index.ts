@@ -32,6 +32,8 @@ export type { SafeIdOptions, EncodeIdOptions } from './ids.js';
 
 // Conditional writes (opaque versions, WriteConflict)
 export { WriteConflict, isWriteConflict } from './versioning.js';
+// "No such item", as a type (zodal#168)
+export { NotFound, isNotFound } from './not-found.js';
 export type { Version, Versioned } from './versioning.js';
 
 // Filters

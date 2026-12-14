@@ -68,21 +68,21 @@ export type DataChangeEvent<T> =
 export interface DataProvider<T> {
   /** Filter, search, sort, then paginate (1-based); `total` counts every match. */
   getList(params: GetListParams): Promise<GetListResult<T>>;
-  /** Rejects when no item has this id. */
+  /** Rejects with `NotFound` when no item has this id (any other rejection: the read failed). */
   getOne(id: string): Promise<T>;
   /**
    * Store a new item. Assigns an id when `data` has none. Rejects when an item
    * with the given id already exists (use `upsert` to overwrite).
    */
   create(data: Partial<T>): Promise<T>;
-  /** Shallow-merge `data` into the item. Rejects when no item has this id. */
+  /** Shallow-merge `data` into the item. Rejects with `NotFound` when no item has this id. */
   update(id: string, data: Partial<T>): Promise<T>;
   /**
    * Shallow-merge the same `data` into each listed item. Ids with no item are
    * skipped; resolves with the items that were updated.
    */
   updateMany(ids: string[], data: Partial<T>): Promise<T[]>;
-  /** Rejects when no item has this id. */
+  /** Rejects with `NotFound` when no item has this id. */
   delete(id: string): Promise<void>;
   /** Delete each listed item; ids with no item are skipped. */
   deleteMany(ids: string[]): Promise<void>;
@@ -101,7 +101,7 @@ export interface DataProvider<T> {
   upsertMany?(data: T[]): Promise<T[]>;
 
   /**
-   * Read an item with its version (zodal#118). Rejects when no item has this id.
+   * Read an item with its version (zodal#118). Rejects with `NotFound` when no item has this id.
    * Optional — present (with the two below) when `capabilities.versioned` is true.
    */
   getVersioned?(id: string): Promise<Versioned<T>>;

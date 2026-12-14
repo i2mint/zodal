@@ -498,6 +498,9 @@ function scrubProviderErrors<P extends object>(provider: P, needles: readonly st
     const keys = new Set([...Object.keys(target), ...(target instanceof Error ? ['message', 'stack', 'cause', 'errors'] : [])]);
     for (const k of keys) {
       if (!(k in target)) continue;
+      // With the secrets known, a name is scrubbed like the rest (a type name such as NotFound comes
+      // through intact). Withholding everything, a type-like name is kept so callers can test it.
+      if (k === 'name' && !needles && target instanceof Error && /^[A-Za-z_$][\w$]{0,63}$/.test(String(target.name))) continue;
       try {
         const value = target[k];
         const scrubbed = scrub(value, depth + 1, seen);

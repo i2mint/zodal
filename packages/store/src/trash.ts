@@ -27,6 +27,7 @@ import type { FilterExpression, IdOf, ItemId, Selection, View } from '@zodal/cor
 import { defaultIdOf } from '@zodal/core';
 import type { DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { Version } from './versioning.js';
+import { NotFound, isMissingItem } from './not-found.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
 import { resolveSelectionIds } from './views.js';
@@ -133,7 +134,7 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
   /** A live item, or a rejection as if it did not exist (the contract: after delete, getOne rejects). */
   async function getLive(id: ItemId): Promise<T> {
     const item = await provider.getOne(id);
-    if (markOf(item) != null) throw new Error(`Item not found: ${id} (it is in the Trash)`);
+    if (markOf(item) != null) throw new NotFound(id, 'it is in the Trash');
     return item;
   }
 
@@ -142,19 +143,43 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
    * clock), and an id that does not exist is skipped, as `deleteMany` skips it (the contract).
    */
   async function liveAmong(ids: readonly ItemId[]): Promise<ItemId[]> {
-    const out: ItemId[] = [];
-    for (const id of ids) {
-      let item: T;
-      try { item = await provider.getOne(id); } catch { continue; }
-      if (markOf(item) == null) out.push(id);
-    }
-    return out;
+    const live = await Promise.all(
+      ids.map(async (id) => {
+        try {
+          return markOf(await provider.getOne(id)) == null;
+        } catch (error) {
+          if (isMissingItem(error)) return false; // absent: skipped, as the contract says
+          throw error; // offline, forbidden...: never read as "nothing to trash"
+        }
+      }),
+    );
+    return ids.filter((_, i) => live[i]);
   }
 
   const wrapped: DataProvider<T> = {
     ...provider,
     getList: scoped(live),
     getOne: getLive,
+    // A trashed item reads as absent through getOne, getVersioned, update and updateMany (the
+    // contract: after delete, these reject or skip it). Conditional writes and upsert pass through.
+    getVersioned: provider.getVersioned
+      ? async (id: string) => {
+          const found = await provider.getVersioned!(id);
+          if (markOf(found.item) != null) throw new NotFound(id, 'it is in the Trash');
+          return found;
+        }
+      : undefined,
+    // Read, then write: a delete landing between the two still lets this update through (the
+    // inner store's own conditional writes are the way to close that).
+    async update(id, data) {
+      await getLive(id);
+      return provider.update(id, data);
+    },
+    async updateMany(ids, data) {
+      const live = await liveAmong(ids); // a trashed id is skipped, as a missing one
+      return live.length ? provider.updateMany(live, data) : [];
+    },
+    // updateIfVersion passes through: moving to the Trash is a write, so a version read before it conflicts.
     async delete(id) {
       await getLive(id);
       await provider.update(id, mark(stamp()));
