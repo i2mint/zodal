@@ -104,10 +104,13 @@ export const MembershipSchema = z.object({
 });
 export type Membership = z.infer<typeof MembershipSchema>;
 
-/** How a view is shown: which columns, grouped by what, how dense. */
+/** How a view is shown: as what (`'table'`, `'list'`, `'grid'`...), which columns, grouped by what, how dense. */
 export const PresentationSchema = z.object({
+  /** The view mode it opens in (one of the collection's `views`). */
+  mode: z.string().optional(),
   columns: z.array(z.string()).optional(),
-  groupBy: z.string().optional(),
+  /** The field it is grouped by; `null`: explicitly not grouped (absent: the collection's default). */
+  groupBy: z.string().nullable().optional(),
   density: z.string().optional(),
 });
 export type Presentation = z.infer<typeof PresentationSchema>;
@@ -443,3 +446,204 @@ export function missingFieldClauses(target: Partial<ViewShape> & { filter?: Filt
   }
   return out;
 }
+
+// -- views as overlays ------------------------------------------------------------------------
+
+/**
+ * The parts of a view an overlay sets or clears, each whole: a filter or an ordering is one value,
+ * never patched inside (a base that changes its filter's shape cannot break a view made over it).
+ */
+export const VIEW_PARTS = [
+  'membership.rule.filter',
+  'membership.rule.search',
+  'membership.pinned',
+  'membership.excluded',
+  'membership.limit',
+  'ordering',
+  'presentation.mode',
+  'presentation.columns',
+  'presentation.groupBy',
+  'presentation.density',
+] as const;
+export type ViewPart = (typeof VIEW_PARTS)[number];
+
+const VIEW_PART_SCHEMAS = {
+  'membership.rule.filter': QuerySchema.shape.filter.unwrap(),
+  'membership.rule.search': QuerySchema.shape.search.unwrap(),
+  'membership.pinned': MembershipSchema.shape.pinned.unwrap(),
+  'membership.excluded': MembershipSchema.shape.excluded.unwrap(),
+  'membership.limit': MembershipSchema.shape.limit.unwrap(),
+  ordering: OrderingSchema,
+  'presentation.mode': PresentationSchema.shape.mode.unwrap(),
+  'presentation.columns': PresentationSchema.shape.columns.unwrap(),
+  'presentation.groupBy': PresentationSchema.shape.groupBy.unwrap(),
+  'presentation.density': PresentationSchema.shape.density.unwrap(),
+} as const satisfies Record<ViewPart, z.ZodType>;
+
+/** The parts of a stored overlay this version cannot read: a newer part, or a newer value of a known one. */
+export interface ForeignViewParts {
+  /** Parts set to a value this version cannot read, as stored. */
+  values: Record<string, unknown>;
+  /** Parts cleared that this version does not know. */
+  unset: string[];
+  /**
+   * Parts read with something left out (a key a newer version added inside a known part, such
+   * as a sort key's option): what was read, and what was stored, written back while unchanged.
+   */
+  kept: Record<string, { read: unknown; raw: unknown }>;
+}
+
+const hasOwn = (o: object, key: string): boolean => Object.prototype.hasOwnProperty.call(o, key);
+
+/**
+ * Read a stored overlay part by part: what this version can read (`overlay`), and what it cannot
+ * (`foreign`: a part it does not know, or a value it cannot read, such as a filter operator added
+ * later). One unreadable part never costs the whole view, and `foreign` is written back unchanged
+ * with the record (`withForeignParts`), so an older client never erases what a newer one wrote.
+ * A part both set and cleared keeps its value. Throws only when `raw` is not an overlay at all.
+ */
+export function splitViewOverlay(raw: unknown): { overlay: ViewOverlay; foreign: ForeignViewParts } {
+  if (raw === undefined) raw = {};
+  if (!isPlainObject(raw)) throw new Error('a view overlay is an object { values, unset }');
+  const rawValues = raw.values === undefined ? {} : raw.values;
+  const rawUnset = raw.unset === undefined ? [] : raw.unset;
+  if (!isPlainObject(rawValues) || !Array.isArray(rawUnset)) throw new Error('a view overlay is an object { values, unset }');
+  const overlay = emptyViewOverlay();
+  const foreign: ForeignViewParts = { values: {}, unset: [], kept: {} };
+  for (const [part, value] of Object.entries(rawValues)) {
+    if (value === undefined) continue;
+    const schema = hasOwn(VIEW_PART_SCHEMAS, part) ? (VIEW_PART_SCHEMAS as Record<string, z.ZodType>)[part] : undefined;
+    const parsed = schema?.safeParse(value);
+    if (!parsed?.success) {
+      foreign.values[part] = value;
+      continue;
+    }
+    (overlay.values as Record<string, unknown>)[part] = parsed.data;
+    if (!jsonEqual(parsed.data, value)) foreign.kept[part] = { read: parsed.data, raw: value };
+  }
+  for (const part of rawUnset) {
+    if (typeof part !== 'string' || hasOwn(rawValues, part)) continue;
+    if ((VIEW_PARTS as readonly string[]).includes(part)) overlay.unset.push(part as ViewPart);
+    else foreign.unset.push(part);
+  }
+  return { overlay, foreign };
+}
+
+/** An overlay with the foreign parts it was read with put back, where it does not set or clear them itself. */
+export function withForeignParts(overlay: ViewOverlay, foreign: ForeignViewParts): { values: Record<string, unknown>; unset: string[] } {
+  const values: Record<string, unknown> = { ...overlay.values };
+  const unset: string[] = [...overlay.unset];
+  for (const [part, value] of Object.entries(foreign.values)) if (!hasOwn(values, part) && !unset.includes(part)) values[part] = value;
+  for (const part of foreign.unset) if (!hasOwn(values, part) && !unset.includes(part)) unset.push(part);
+  // A part read with something left out and not changed since goes back as it was stored.
+  for (const [part, { read, raw }] of Object.entries(foreign.kept ?? {})) if (hasOwn(values, part) && jsonEqual(values[part], read)) values[part] = raw;
+  return { values, unset };
+}
+
+/**
+ * A sparse change to a view, in the lossless layer form zodal-dials uses: the parts it sets
+ * (`values`, each a whole, valid value; a `null` inside a filter stays a `null`) and the parts it
+ * clears (`unset`). A saved view is stored as one over the collection's default view, and a
+ * personal tweak as one over a shared view, so a change below shows through wherever the view
+ * does not override it. Parsing reads it part by part (`splitViewOverlay`): a part this version
+ * cannot read is left out, never the whole view; keep `splitViewOverlay`'s `foreign` to write it back.
+ */
+export const ViewOverlaySchema: z.ZodType<ViewOverlay, unknown> = z.unknown().transform((raw, ctx) => {
+  if (raw === undefined) {
+    ctx.addIssue({ code: 'custom', message: 'a view overlay is required' });
+    return z.NEVER;
+  }
+  try {
+    return splitViewOverlay(raw).overlay;
+  } catch (e) {
+    ctx.addIssue({ code: 'custom', message: (e as Error).message });
+    return z.NEVER;
+  }
+});
+export type ViewOverlay = { values: Partial<{ [K in ViewPart]: z.infer<(typeof VIEW_PART_SCHEMAS)[K]> }>; unset: ViewPart[] };
+
+/** The overlay that changes nothing. */
+export function emptyViewOverlay(): ViewOverlay {
+  return { values: {}, unset: [] };
+}
+
+/** Whether an overlay changes nothing. */
+export const isEmptyViewOverlay = (o: ViewOverlay): boolean => Object.keys(o.values).length === 0 && o.unset.length === 0;
+
+
+/** A view's parts, by name (absent parts left out). */
+export function viewParts(view: Partial<ViewShape>): Partial<Record<ViewPart, unknown>> {
+  const out: Partial<Record<ViewPart, unknown>> = {};
+  for (const part of VIEW_PARTS) {
+    let value: unknown = view;
+    for (const step of part.split('.')) value = isPlainObject(value) ? value[step] : undefined;
+    if (value !== undefined) out[part] = value;
+  }
+  return out;
+}
+
+/** The view these parts make. */
+export function fromViewParts(parts: Partial<Record<ViewPart, unknown>>): ViewShape {
+  const view: Record<string, unknown> = { membership: {} };
+  for (const part of VIEW_PARTS) {
+    const value = parts[part];
+    if (value === undefined) continue;
+    const steps = part.split('.');
+    let at = view;
+    for (const step of steps.slice(0, -1)) at = (at[step] ??= {}) as Record<string, unknown>;
+    at[steps[steps.length - 1]!] = value;
+  }
+  return view as ViewShape;
+}
+
+/** The overlay that turns `base` into `view`: the parts that differ, set whole or cleared. */
+export function viewOverlay(base: Partial<ViewShape>, view: Partial<ViewShape>): ViewOverlay {
+  const from = viewParts(base);
+  const to = viewParts(view);
+  const out = emptyViewOverlay();
+  for (const part of VIEW_PARTS) {
+    if (to[part] === undefined) {
+      if (from[part] !== undefined) out.unset.push(part);
+    } else if (!jsonEqual(from[part], to[part])) {
+      (out.values as Record<string, unknown>)[part] = to[part];
+    }
+  }
+  return out;
+}
+
+/** `base` with an overlay applied: its values set, its unset parts cleared. */
+export function applyViewOverlay(base: Partial<ViewShape>, overlay: ViewOverlay): ViewShape {
+  const parts = viewParts(base);
+  for (const part of overlay.unset) delete parts[part];
+  for (const [part, value] of Object.entries(overlay.values)) if (value !== undefined) parts[part as ViewPart] = value;
+  return fromViewParts(parts);
+}
+
+/** One layer of a view: an overlay and where it comes from (`'default'`, a view id...). */
+export interface ViewLayer {
+  source: string;
+  overlay: ViewOverlay;
+}
+
+/** A view resolved from layers, with the layer that set each part. */
+export interface ResolvedViewLayers {
+  view: ViewShape;
+  /** The source of each part the view has: the last layer that set it (`'default'` for the base). */
+  provenance: Partial<Record<ViewPart, string>>;
+}
+
+/** Resolve a view from its base and the overlays above it, lowest first; every part carries its source. */
+export function resolveViewLayers(base: Partial<ViewShape>, layers: readonly ViewLayer[], { baseSource = 'default' }: { baseSource?: string } = {}): ResolvedViewLayers {
+  let view = fromViewParts(viewParts(base));
+  const provenance: Partial<Record<ViewPart, string>> = {};
+  for (const part of Object.keys(viewParts(view)) as ViewPart[]) provenance[part] = baseSource;
+  for (const { source, overlay } of layers) {
+    view = applyViewOverlay(view, overlay);
+    for (const part of overlay.unset) delete provenance[part];
+    for (const part of Object.keys(overlay.values) as ViewPart[]) provenance[part] = source;
+  }
+  return { view, provenance };
+}
+
+/** The schema of the part of a view the layers resolve. */
+export const ViewShapeSchema = ViewSchema.pick({ membership: true, ordering: true, presentation: true });

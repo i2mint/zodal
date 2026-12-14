@@ -1,0 +1,819 @@
+/**
+ * Saved views: one store with one lifecycle (i2mint/zodal#155).
+ *
+ * A view is the core `View` (membership + ordering + presentation; `docs/views-selection.md`).
+ * This store keeps a collection's views and the one being shown, with the lifecycle every
+ * surveyed product converges on:
+ *
+ * - **No autosave.** Changing the filter or sort over a view records *changes* over it; the view
+ *   is then **Modified**, and the person chooses **Save**, **Save as new view** or **Revert**.
+ *   Changes are an overlay over the active view, so when the view below moves (another person
+ *   saved the shared view), the changes stay on top of the new version.
+ * - **System views** are built in (the "All" tab, and one per `filterPresets` entry): never
+ *   written or deleted. Personal and shared views are stored.
+ * - **Versioned writes.** Each write checks that the stored view still has the version this store
+ *   read (with `updateIfVersion` when the provider offers conditional writes); a stale write is
+ *   refused with a {@link StaleViewError}, the stored view is read back, and the changes are kept.
+ *   Writes to one view run one after another, so a double click never reads as a conflict.
+ * - **Overlays.** A stored view is a sparse overlay (core `ViewOverlay`: whole parts set or
+ *   cleared) over the view below it: the collection's default view, or the shared or system view
+ *   a tweak was made over (`base`). {@link ViewStore.provenance} names the layer of each part.
+ * - **URL.** {@link ViewStore.toUrlState} gives the view and its changes; a personal view is
+ *   inlined over its nearest shared or system ancestor, so a link works for someone else.
+ *   {@link encodeViewUrlState} makes it one value (put it in the URL fragment, which is never
+ *   sent to a server), {@link ViewStore.fromUrlState} takes it back.
+ *
+ * Persisted through anything shaped like a `DataProvider` (declared here structurally, so
+ * `@zodal/ui` does not depend on `@zodal/store`). Headless: `get` / `subscribe`.
+ * `createViewStateStore` keeps the working state (view mode, collapsed groups); its own saved
+ * views (which write through on every change) are deprecated, and {@link migrateSavedViews}
+ * moves them here.
+ */
+
+import { z } from 'zod';
+import {
+  ViewOverlaySchema,
+  applyViewOverlay,
+  emptyViewOverlay,
+  isEmptyViewOverlay,
+  jsonEqual,
+  resolveViewLayers,
+  viewOverlay,
+  viewParts,
+  ViewShapeSchema,
+  VIEW_PARTS,
+  splitViewOverlay,
+  withForeignParts,
+  getZodBaseType,
+} from '@zodal/core';
+import type {
+  CollectionDefinition,
+  FilterCondition,
+  FilterExpression,
+  FilterPreset,
+  Ordering,
+  View,
+  ViewLayer,
+  ViewOverlay,
+  ViewPart,
+  ForeignViewParts,
+  ViewShape,
+} from '@zodal/core';
+import { initialView } from '../generators/view-config.js';
+import type { SavedView, ViewState } from './view-state.js';
+
+// -- the stored record ------------------------------------------------------------------------
+
+/** A stored (personal or shared) view: its overlay over the view below it, not the whole view. */
+export const StoredViewSchema = z.object({
+  id: z.string().min(1),
+  name: z.string(),
+  scope: z.enum(['personal', 'shared']),
+  /** Incremented on every write; a write against another version is refused. */
+  version: z.number().int().nonnegative(),
+  pinned: z.boolean().optional(),
+  /**
+   * The view this one overlays (a shared or system view's id). Absent or `null`: the
+   * collection's default view (`null` is how a write clears it: providers drop `undefined`).
+   */
+  base: z.string().min(1).nullable().optional(),
+  /** What this view changes over its base. */
+  overlay: ViewOverlaySchema,
+});
+export type StoredView = z.infer<typeof StoredViewSchema>;
+
+/** The slice of a `DataProvider` the views are stored through. */
+export interface ViewStoreProvider {
+  getList(params: Record<string, unknown>): Promise<{ data: unknown[] }>;
+  getOne(id: string): Promise<unknown>;
+  create(item: StoredView): Promise<unknown>;
+  update(id: string, patch: Partial<StoredView>): Promise<unknown>;
+  delete(id: string): Promise<unknown>;
+  /** Conditional writes (`capabilities.versioned`): used, when present, to make a write atomic. */
+  getVersioned?(id: string): Promise<{ item: unknown; version: string | number }>;
+  updateIfVersion?(id: string, patch: Partial<StoredView>, expected: string | number): Promise<unknown>;
+}
+
+/** A write refused because the stored view changed (or was deleted) since this store read it. */
+export class StaleViewError extends Error {
+  constructor(
+    readonly viewId: string,
+    readonly expected: number,
+    /** The stored version now, or `undefined` when the view was deleted. */
+    readonly actual: number | undefined,
+  ) {
+    super(
+      actual === undefined
+        ? `view '${viewId}' was deleted since it was read`
+        : `view '${viewId}' changed since it was read (version ${expected}, now ${actual}): your changes are kept over the new version; save again`,
+    );
+    this.name = 'StaleViewError';
+  }
+}
+
+/**
+ * Errors that say "the item is not there": zodal#168's `NotFound` (by name, across package
+ * copies), a 404, and the untyped forms adapters not on `NotFound` yet throw (`Item not found: <id>`,
+ * `ENOENT`, `NoSuchKey`; zodal#183).
+ */
+const isNotFound = (e: unknown): boolean => {
+  const x = e as { name?: unknown; status?: unknown; code?: unknown; message?: unknown } | null;
+  if (!x || typeof x !== 'object') return false;
+  return x.name === 'NotFound' || x.status === 404 || x.code === 'ENOENT' || x.name === 'NoSuchKey' || (x.status === undefined && /^Item not found: /.test(String(x.message)));
+};
+const isWriteConflict = (e: unknown) => (e as { name?: unknown } | null)?.name === 'WriteConflict';
+
+// -- the collection's built-in views ----------------------------------------------------------
+
+/**
+ * Refuse a key in an `edit` object that names no part of a view (`{ presentation: { bogus } }`),
+ * so a typo is an error, not a change that silently does nothing.
+ */
+const VIEW_OWN_FIELDS = new Set(['id', 'name', 'scope', 'version', 'pinned', 'base']);
+function checkPartNames(change: unknown): void {
+  const walk = (node: unknown, path: string) => {
+    if (node === null || typeof node !== 'object' || Array.isArray(node)) return;
+    for (const key of Object.keys(node)) {
+      if (!path && VIEW_OWN_FIELDS.has(key)) continue; // a whole View passed in: its own fields are not parts
+      const at = path ? `${path}.${key}` : key;
+      const part = VIEW_PARTS.find((p) => p === at || p.startsWith(`${at}.`));
+      if (!part) throw new Error(`edit: '${at}' is not a part of a view (parts: ${VIEW_PARTS.join(', ')})`);
+      if (part !== at) walk((node as Record<string, unknown>)[key], at);
+    }
+  };
+  walk(change, '');
+}
+
+/** The id of the built-in view that shows everything. */
+export const ALL_VIEW_ID = 'all';
+
+/**
+ * The view a collection opens on: everything, in its declared default sort, in its default view
+ * mode. Every stored view is an overlay over this (directly or through a shared view).
+ */
+export function defaultViewShape(collection: CollectionDefinition<any>): ViewShape {
+  const sort = (collection.affordances as { defaultSort?: { field: string; direction?: 'asc' | 'desc' } }).defaultSort;
+  const ordering: Ordering | undefined = sort ? { kind: 'sort', keys: [{ field: sort.field, ...(sort.direction === 'desc' ? { desc: true } : {}) }] } : undefined;
+  return { membership: {}, ...(ordering ? { ordering } : {}), presentation: { mode: initialView(collection) } };
+}
+
+/** A preset's `filters` (`{ field: value }`) as a filter: a list means any of, `null` means unset. */
+function presetFilter(filters: Record<string, unknown>): FilterExpression | undefined {
+  const conditions: FilterCondition[] = Object.entries(filters).map(([field, value]) =>
+    Array.isArray(value)
+      ? { field, operator: 'in', value }
+      : value === null
+        ? { field, operator: 'isNull', value: null }
+        : { field, operator: 'eq', value },
+  );
+  if (conditions.length === 0) return undefined;
+  return conditions.length === 1 ? conditions[0] : { and: conditions };
+}
+
+/**
+ * The built-in views: "All", then one per `filterPresets` entry (`preset:<name>`). They are
+ * membership only, over the default view, pinned among the quick views, and never written.
+ */
+export function systemViews(collection: CollectionDefinition<any>, { allName = 'All' }: { allName?: string } = {}): View[] {
+  const base = defaultViewShape(collection);
+  const presets = (collection.affordances as { filterPresets?: FilterPreset[] }).filterPresets ?? [];
+  return [
+    { id: ALL_VIEW_ID, name: allName, scope: 'system', version: 0, pinned: true, ...base },
+    ...presets.map((p): View => {
+      const filter = presetFilter(p.filters);
+      return { id: `preset:${p.name}`, name: p.label, scope: 'system', version: 0, pinned: true, ...base, membership: filter ? { rule: { filter } } : {} };
+    }),
+  ];
+}
+
+// -- the URL ----------------------------------------------------------------------------------
+
+/** What the URL carries: a view, and changes over it (an overlay). */
+export const ViewUrlStateSchema = z.object({ view: z.string().min(1), changes: ViewOverlaySchema.optional() }).strict();
+export type ViewUrlState = z.infer<typeof ViewUrlStateSchema>;
+
+/** The URL value format's version (the `j1.` prefix): a later format gets a new one. */
+const URL_FORMAT = 'j1.';
+
+const toBase64Url = (text: string): string => {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+const fromBase64Url = (text: string): string => {
+  const bin = atob(text.replace(/-/g, '+').replace(/_/g, '/'));
+  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+};
+
+/**
+ * One URL value for a view state: `v.<percent-encoded id>` when nothing changed, else
+ * `j1.<base64url JSON>`; either is safe to write into a URL as it is. Put
+ * it in the fragment (`#view=…`), which is never sent to a server, through `URLSearchParams` (it
+ * encodes the value once). `null` when the value would be longer than `maxLength` (default 2000):
+ * offer to save the view instead of sharing a link that may be cut.
+ */
+export function encodeViewUrlState(state: ViewUrlState, { maxLength = 2000 }: { maxLength?: number } = {}): string | null {
+  const s = ViewUrlStateSchema.parse(state);
+  const text = !s.changes || isEmptyViewOverlay(s.changes) ? `v.${encodeURIComponent(s.view)}` : `${URL_FORMAT}${toBase64Url(JSON.stringify(s))}`;
+  // Measured as it will travel in the URL (a percent-encoded id grows).
+  return encodeURIComponent(text).length > maxLength ? null : text;
+}
+
+/** The view state a URL value carries, or `null` for a damaged, foreign or newer-format value. */
+export function decodeViewUrlState(text: string | null | undefined): ViewUrlState | null {
+  if (!text) return null;
+  try {
+    if (text.startsWith('v.')) return ViewUrlStateSchema.parse({ view: decodeURIComponent(text.slice(2)) });
+    if (text.startsWith(URL_FORMAT)) return ViewUrlStateSchema.parse(JSON.parse(fromBase64Url(text.slice(URL_FORMAT.length))));
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+// -- the store --------------------------------------------------------------------------------
+
+export interface ViewStoreState {
+  /** Every view, resolved: the system views first, then the stored ones in the provider's order. */
+  views: View[];
+  /** The view being shown. */
+  activeId: string;
+  /** The unsaved changes over the active view. */
+  changes: ViewOverlay;
+  /** What is shown: the active view with the changes applied. */
+  draft: ViewShape;
+  /** Whether there are unsaved changes (a structural comparison, not a string compare). */
+  modified: boolean;
+  /** Whether the stored views have been read. */
+  hydrated: boolean;
+}
+
+export interface SaveAsOptions {
+  /** Default: `'personal'`. */
+  scope?: 'personal' | 'shared';
+  /** Default: an id made from the name, unique among the views. */
+  id?: string;
+  /**
+   * The view the new one overlays. Default: the active view when it is shared or system and the
+   * new one is personal (a personal tweak over it); otherwise none (the collection's default).
+   * A shared view may only overlay a shared or system view (others cannot read a personal one).
+   */
+  base?: string;
+  /** `'filter'`: save the membership only (a saved filter), leaving ordering and presentation to the base. */
+  kind?: 'view' | 'filter';
+}
+
+export interface ViewStore {
+  get(): ViewStoreState;
+  /** Called after every change. Returns the unsubscribe. */
+  subscribe(listener: (state: ViewStoreState) => void): () => void;
+  /**
+   * Read the stored views again (another tab or person may have changed them). What is shown stays,
+   * as changes over the active view's new version.
+   */
+  refresh(): Promise<ViewStoreState>;
+  /**
+   * Read the stored views (the same promise until it settles; a failed read can be retried).
+   * Records that do not parse, and views whose base is missing or loops, go to `onInvalid`.
+   */
+  hydrate(): Promise<ViewStoreState>;
+  /** Show a view, discarding unsaved changes (ask first when `modified`). Throws for an unknown id. */
+  select(id: string): void;
+  /**
+   * Change what is shown (no write). An object sets the parts it names (`{ presentation: { density } }`
+   * keeps the mode, columns and grouping; `{ membership: { rule: { search } } }` keeps the filter);
+   * a function returns the whole new view, which is how a part is cleared. Throws for a value no
+   * view can hold; a `Date` becomes its ISO string.
+   */
+  edit(change: Partial<ViewShape> | ((draft: ViewShape) => ViewShape)): void;
+  /** Drop the unsaved changes. */
+  revert(): void;
+  /** Write the changes into the active view. Refused for a system view, and when the stored view is stale. */
+  save(): Promise<View>;
+  /** Save the draft as a new view, and show it. */
+  saveAs(name: string, options?: SaveAsOptions): Promise<View>;
+  rename(id: string, name: string): Promise<View>;
+  setPinned(id: string, pinned: boolean): Promise<View>;
+  /** Delete a stored view; views made over it keep how they look (re-based onto its base). */
+  remove(id: string): Promise<void>;
+  /** Which layer set each part of the draft (`'default'`, a view id, `'changes'`). */
+  provenance(): Partial<Record<ViewPart, string>>;
+  /** The active view and its changes, for the URL; a personal view is inlined over a view others can read. */
+  toUrlState(): ViewUrlState;
+  /**
+   * Show what a URL carries. Before `hydrate` has settled it is kept and applied then. An unknown
+   * view (another person's) opens "All" and returns false.
+   */
+  fromUrlState(state: ViewUrlState | null): boolean;
+}
+
+export interface ViewStoreOptions {
+  /** Turn a stored record of an older shape into this one, before it is parsed. */
+  migrate?: (raw: unknown) => unknown;
+  /** A stored record that does not parse, or a view whose base is missing or loops. Default: `console.warn`. */
+  onInvalid?: (raw: unknown, error: unknown) => void;
+  /** The name of the "All" view. */
+  allName?: string;
+}
+
+/**
+ * Create the saved-view store of a collection.
+ *
+ * @example
+ * ```typescript
+ * const views = createViewStore(songs, createLocalStorageProvider({ storageKey: 'app.views' }));
+ * await views.hydrate();
+ * views.edit({ ordering: { kind: 'sort', keys: [{ field: 'plays', desc: true }] } });
+ * views.get().modified;                 // true: Save, Save as new view, Revert
+ * await views.saveAs('Most played');
+ * const value = encodeViewUrlState(views.toUrlState());
+ * if (value) history.pushState(null, '', `#${new URLSearchParams({ view: value })}`);
+ * ```
+ */
+export function createViewStore(
+  collection: CollectionDefinition<any>,
+  provider: ViewStoreProvider,
+  { migrate = (raw) => raw, onInvalid = (raw, e) => console.warn('[zodal] skipped a stored view', raw, e), allName }: ViewStoreOptions = {},
+): ViewStore {
+  const affordances = collection.affordances as { savedViews?: boolean; savedFilters?: boolean };
+  const defaults = defaultViewShape(collection);
+  const system = systemViews(collection, { allName });
+  const systemById = new Map(system.map((v) => [v.id, v]));
+  let stored = new Map<string, StoredView>();
+  const listeners = new Set<(s: ViewStoreState) => void>();
+  let hydrating: Promise<ViewStoreState> | null = null;
+  let hydrated = false;
+  let pendingUrl: ViewUrlState | null | undefined;
+
+  /** The layers of a view, lowest first (a system view is one layer over the default). */
+  const layersOf = (id: string): { layers: ViewLayer[]; broken?: string } => {
+    const layers: ViewLayer[] = [];
+    const seen = new Set<string>();
+    let cur: string | null | undefined = id;
+    while (cur != null) {
+      if (seen.has(cur)) return { layers, broken: `its bases loop through '${cur}'` };
+      seen.add(cur);
+      const sys = systemById.get(cur);
+      if (sys) {
+        layers.unshift({ source: sys.id, overlay: viewOverlay(defaults, sys) });
+        return { layers };
+      }
+      const rec = stored.get(cur);
+      if (!rec) return { layers, broken: `its base '${cur}' does not exist` };
+      layers.unshift({ source: rec.id, overlay: rec.overlay });
+      cur = rec.base;
+    }
+    return { layers };
+  };
+  const resolve = (id: string) => resolveViewLayers(defaults, layersOf(id).layers);
+
+  let views: View[] = [];
+  let byId = new Map<string, View>();
+  const reindex = () => {
+    views = [...system, ...[...stored.values()].map((rec): View => {
+      const { overlay: _o, base: _b, ...meta } = rec;
+      return { ...meta, ...resolve(rec.id).view };
+    })];
+    byId = new Map(views.map((v) => [v.id, v]));
+  };
+  reindex();
+
+  let activeId = ALL_VIEW_ID;
+  let changes = emptyViewOverlay();
+  let state: ViewStoreState;
+  const snapshot = (): ViewStoreState => {
+    const active = byId.get(activeId) ?? system[0]!;
+    return { views, activeId, changes, draft: applyViewOverlay(active, changes), modified: !isEmptyViewOverlay(changes), hydrated };
+  };
+  state = snapshot();
+  const emit = () => {
+    state = snapshot();
+    for (const l of listeners) l(state);
+  };
+
+  const viewOrThrow = (id: string): View => {
+    const v = byId.get(id);
+    if (!v) throw new Error(`no view '${id}' (views: ${views.map((x) => x.id).join(', ')})`);
+    return v;
+  };
+  const storedOrThrow = (id: string, action: string): StoredView => {
+    if (systemById.has(id)) throw new Error(`${action}: '${id}' is a system view; save as a new view instead`);
+    const rec = stored.get(id);
+    if (!rec) throw new Error(`${action}: no stored view '${id}'`);
+    return rec;
+  };
+  /** Ids of stored records this store could not read: still taken. */
+  let unreadableIds = new Set<string>();
+  const uniqueId = (name: string): string => {
+    const base = name.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || 'view';
+    let id = base;
+    for (let n = 2; byId.has(id) || unreadableIds.has(id); n++) id = `${base}-${n}`;
+    return id;
+  };
+  const parse = (raw: unknown) => StoredViewSchema.safeParse(migrate(raw));
+  /** The overlay parts of a stored record this version cannot read, to write back with it. */
+  const foreignIn = (raw: unknown): ForeignViewParts | undefined => {
+    try {
+      return splitViewOverlay((migrate(raw) as { overlay?: unknown } | null)?.overlay).foreign;
+    } catch {
+      return undefined;
+    }
+  };
+  /**
+   * Writes made here, in order (`seq`), by id: a read of all views that started before one of
+   * them keeps what that write left (the record, or its absence), never an older copy.
+   */
+  let seq = 0;
+  const touched = new Map<string, number>();
+  const touch = (id: string) => touched.set(id, ++seq);
+  /** Report a record once, however often the views are read again. */
+  const reported = new Set<string>();
+  const report = (raw: unknown, error: unknown) => {
+    let name: string;
+    try {
+      name = `${JSON.stringify(raw)}\u0000${(error as Error)?.message ?? String(error)}`;
+    } catch {
+      name = String(error);
+    }
+    if (reported.has(name)) return;
+    reported.add(name);
+    onInvalid(raw, error);
+  };
+  /** Changes made over the active view, kept relative to it. */
+  const setDraft = (draft: ViewShape) => {
+    changes = viewOverlay(viewOrThrow(activeId), draft);
+  };
+
+  /** Writes to one view run one after another. */
+  const queues = new Map<string, Promise<unknown>>();
+  const serial = <R>(id: string, job: () => Promise<R>): Promise<R> => {
+    const run = (queues.get(id) ?? Promise.resolve()).then(job, job);
+    const tail = run.catch(() => {});
+    queues.set(id, tail);
+    void tail.then(() => queues.get(id) === tail && queues.delete(id));
+    return run;
+  };
+
+  /** The stored version of a view now (`undefined`: deleted). Other read failures are thrown as they are. */
+  const storedVersion = async (id: string): Promise<{ version: number | undefined; raw?: unknown; opaque?: string | number }> => {
+    try {
+      if (provider.getVersioned && provider.updateIfVersion) {
+        const { item, version } = await provider.getVersioned(id);
+        const p = parse(item);
+        return { version: p.success ? p.data.version : undefined, raw: item, opaque: version };
+      }
+      const raw = await provider.getOne(id);
+      const p = parse(raw);
+      return { version: p.success ? p.data.version : undefined, raw };
+    } catch (e) {
+      if (isNotFound(e)) return { version: undefined };
+      throw e; // offline, forbidden...: not a conflict
+    }
+  };
+
+  /** Read one stored view back after a conflict; the active view's changes stay on top of it. */
+  const reload = (id: string, raw: unknown | undefined) => {
+    const p = raw === undefined ? undefined : parse(raw);
+    if (p?.success) stored.set(id, p.data);
+    else stored.delete(id);
+    touch(id);
+    reindex();
+    if (!byId.has(activeId)) activeId = ALL_VIEW_ID; // the view is gone: its changes now apply over "All"
+    emit();
+  };
+
+  /** Write a changed record, refused when the stored one is no longer at the version read. */
+  const write = (id: string, patch: (rec: StoredView) => Omit<Partial<StoredView>, 'id' | 'version'>): Promise<StoredView> =>
+    serial(id, async () => {
+      const rec = storedOrThrow(id, 'write');
+      const next = StoredViewSchema.parse({ ...rec, ...patch(rec), version: rec.version + 1 });
+      const { id: _id, ...parsed } = next;
+      const now = await storedVersion(id);
+      if (now.version !== rec.version) {
+        reload(id, now.raw);
+        throw new StaleViewError(id, rec.version, now.version);
+      }
+      // What a newer version wrote in the record just read, and this one cannot read, goes back as it was.
+      const foreign = foreignIn(now.raw);
+      const body = (foreign ? { ...parsed, overlay: withForeignParts(next.overlay, foreign) } : parsed) as Partial<StoredView>;
+      try {
+        if (now.opaque !== undefined) await provider.updateIfVersion!(id, body, now.opaque);
+        else await provider.update(id, body);
+      } catch (e) {
+        if (!isWriteConflict(e) && !isNotFound(e)) throw e;
+        const after = await storedVersion(id);
+        reload(id, after.raw);
+        throw new StaleViewError(id, rec.version, after.version);
+      }
+      stored.set(id, next);
+      touch(id);
+      reindex();
+      return next;
+    });
+
+  /** The nearest view others can read (shared or system), and the active draft as changes over it. */
+  const sharable = (): ViewUrlState => {
+    let id: string | null | undefined = activeId;
+    const seen = new Set<string>();
+    while (id != null && !seen.has(id) && stored.get(id)?.scope === 'personal') {
+      seen.add(id);
+      id = stored.get(id)!.base;
+    }
+    const anchor = id != null && byId.has(id) && stored.get(id)?.scope !== 'personal' ? id : ALL_VIEW_ID;
+    const over = viewOverlay(viewOrThrow(anchor), state.draft);
+    return isEmptyViewOverlay(over) ? { view: anchor } : { view: anchor, changes: over };
+  };
+
+  const applyUrl = (url: ViewUrlState | null): boolean => {
+    const view = url ? byId.get(url.view) : undefined;
+    activeId = view ? view.id : ALL_VIEW_ID;
+    changes = view && url?.changes ? viewOverlay(view, applyViewOverlay(view, url.changes)) : emptyViewOverlay();
+    emit();
+    return !url || !!view;
+  };
+
+  function hydrate(): Promise<ViewStoreState> {
+    if (hydrating) return hydrating;
+    const since = seq;
+    hydrating = provider.getList({}).then(
+      ({ data }) => {
+        const prior = stored;
+        stored = new Map();
+        unreadableIds = new Set();
+        for (const raw of data) {
+          const p = parse(raw);
+          if (!p.success) {
+            const id = (raw as { id?: unknown } | null)?.id;
+            if (typeof id === 'string') unreadableIds.add(id);
+            report(raw, p.error);
+          } else if (systemById.has(p.data.id)) report(raw, new Error(`'${p.data.id}' is a system view id`));
+          else stored.set(p.data.id, p.data);
+        }
+        // A write made here since the read started stands: the read may predate it.
+        for (const [id, at] of touched) {
+          if (at <= since) continue;
+          const mine = prior.get(id);
+          if (mine) stored.set(id, mine);
+          else stored.delete(id);
+        }
+        for (const rec of stored.values()) {
+          const { broken } = layersOf(rec.id);
+          if (broken) report(rec, new Error(`view '${rec.id}': ${broken}; it shows over the default view`));
+        }
+        hydrated = true;
+        reindex();
+        if (pendingUrl !== undefined) {
+          applyUrl(pendingUrl);
+          pendingUrl = undefined;
+        } else emit();
+        return state;
+      },
+      (error) => {
+        hydrating = null; // a failed read can be retried
+        throw error;
+      },
+    );
+    return hydrating;
+  }
+
+  /** Save the draft as a new view, and show it (see `ViewStore.saveAs`). */
+  const saveAsNow = async (
+    name: string,
+    { scope = 'personal', id, base, kind = 'view' }: SaveAsOptions,
+    shown: { draft: ViewShape; activeId: string },
+  ): Promise<View> => {
+    if (!hydrated) throw new Error('saveAs: call hydrate() first, so a new id never collides with a stored view not yet read');
+    if (kind === 'view' && affordances.savedViews === false) throw new Error('saveAs: this collection does not offer saved views (affordances.savedViews: false)');
+    if (kind === 'filter' && affordances.savedFilters === false) throw new Error('saveAs: this collection does not offer saved filters (affordances.savedFilters: false)');
+    const active = viewOrThrow(shown.activeId);
+    const onto = base ?? (scope === 'personal' && active.scope !== 'personal' && active.id !== ALL_VIEW_ID ? active.id : undefined);
+    if (onto !== undefined) {
+      const below = viewOrThrow(onto);
+      if (scope === 'shared' && below.scope === 'personal') throw new Error(`saveAs: a shared view cannot rest on the personal view '${onto}'`);
+    }
+    const under = onto !== undefined ? resolve(onto).view : defaults;
+    const target: ViewShape = kind === 'filter' ? { ...under, membership: shown.draft.membership } : shown.draft;
+    const viewId = id ?? uniqueId(name);
+    if (byId.has(viewId)) throw new Error(`saveAs: a view '${viewId}' already exists`);
+    const rec = StoredViewSchema.parse({ id: viewId, name, scope, version: 1, ...(onto !== undefined ? { base: onto } : {}), overlay: viewOverlay(under, target) });
+    await provider.create(rec);
+    stored.set(viewId, rec);
+    touch(viewId);
+    reindex();
+    activeId = viewId;
+    changes = viewOverlay(viewOrThrow(viewId), state.draft);
+    emit();
+    return viewOrThrow(viewId);
+  };
+
+  return {
+    get: () => state,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    hydrate,
+    select(id) {
+      viewOrThrow(id);
+      activeId = id;
+      changes = emptyViewOverlay();
+      emit();
+    },
+    edit(change) {
+      const draft = state.draft;
+      if (typeof change !== 'function') checkPartNames(change);
+      const next = typeof change === 'function' ? change(draft) : applyViewOverlay(draft, { values: viewParts(change as ViewShape) as ViewOverlay['values'], unset: [] });
+      // As stored: a Date becomes its ISO string (filters compare the two, zodal#171); a value JSON
+      // would change or drop (NaN, Infinity, a BigInt, a function) fails here, as does any value no
+      // stored view can hold, not at the next save.
+      let plain: unknown;
+      try {
+        plain = JSON.parse(JSON.stringify(next, (_k, v) => {
+          if (typeof v === 'number' && !Number.isFinite(v)) throw new Error(`${v} is not a number a view can store`);
+          if (typeof v === 'bigint' || typeof v === 'function' || typeof v === 'symbol') throw new Error(`a ${typeof v} is not a value a view can store`);
+          return v;
+        }));
+      } catch (e) {
+        throw new Error(`edit: not a view: ${(e as Error).message}`);
+      }
+      const checked = ViewShapeSchema.safeParse(plain);
+      if (!checked.success) throw new Error(`edit: not a view: ${checked.error.message}`);
+      setDraft(checked.data as ViewShape);
+      emit();
+    },
+    revert() {
+      changes = emptyViewOverlay();
+      emit();
+    },
+    async save() {
+      const id = activeId;
+      storedOrThrow(id, 'save');
+      const draft = state.draft;
+      const next = await write(id, (rec) => ({ overlay: viewOverlay(rec.base != null ? resolve(rec.base).view : defaults, draft) }));
+      if (activeId === id) changes = viewOverlay(viewOrThrow(id), state.draft); // edits made while saving stay unsaved
+      emit();
+      return viewOrThrow(next.id);
+    },
+    saveAs(name, options = {}) {
+      // What is shown now is what gets saved, even when an earlier saveAs is still running; a double
+      // click makes two views, never a collision.
+      const now = { draft: state.draft, activeId };
+      return serial('\u0000saveAs', () => saveAsNow(name, options, now));
+    },
+    async refresh() {
+      if (hydrating && !hydrated) await hydrating.catch(() => undefined); // a first read in flight: let it apply a pending link
+      hydrating = null;
+      await hydrate();
+      // The unsaved changes stay changes over the active view's new version: never what it looked
+      // like before (a later Save would undo someone else's change without a conflict).
+      if (!byId.has(activeId)) activeId = ALL_VIEW_ID; // deleted elsewhere: the changes apply over "All"
+      changes = viewOverlay(viewOrThrow(activeId), applyViewOverlay(viewOrThrow(activeId), changes));
+      emit();
+      return state;
+    },
+    async rename(id, name) {
+      await write(id, () => ({ name }));
+      emit();
+      return viewOrThrow(id);
+    },
+    async setPinned(id, pinned) {
+      await write(id, () => ({ pinned }));
+      emit();
+      return viewOrThrow(id);
+    },
+    async remove(id) {
+      const rec = storedOrThrow(id, 'remove');
+      // Views made over this one keep how they look: re-based onto its base, overlay recomputed.
+      const under = rec.base != null ? resolve(rec.base).view : defaults;
+      for (const child of [...stored.values()].filter((s) => s.base === id)) {
+        const look = resolve(child.id).view;
+        await write(child.id, () => ({ base: rec.base ?? null, overlay: viewOverlay(under, look) }));
+      }
+      await serial(id, () => Promise.resolve(provider.delete(id)));
+      stored.delete(id);
+      touch(id);
+      reindex();
+      if (activeId === id) {
+        activeId = ALL_VIEW_ID;
+        changes = emptyViewOverlay();
+      }
+      emit();
+    },
+    provenance() {
+      const { provenance } = resolve(activeId);
+      for (const part of changes.unset) delete provenance[part];
+      for (const part of Object.keys(changes.values) as ViewPart[]) provenance[part] = 'changes';
+      return provenance;
+    },
+    toUrlState: sharable,
+    fromUrlState(url) {
+      if (!hydrated) {
+        pendingUrl = url;
+        return true;
+      }
+      return applyUrl(url);
+    },
+  };
+}
+
+// -- moving the old saved views here ----------------------------------------------------------
+
+/** How a column filter (`{ id, value }`) becomes a filter condition. */
+export type ColumnFilterToCondition = (filter: { id: string; value: unknown }, collection: CollectionDefinition<any>) => FilterExpression;
+
+/** Whether a field holds numbers or dates (a two-value filter on it is a range). */
+function isRangeField(collection: CollectionDefinition<any>, field: string): boolean {
+  const schema = (collection.schema as { shape?: Record<string, unknown> } | undefined)?.shape?.[field];
+  if (!schema) return false;
+  try {
+    return ['number', 'int', 'bigint', 'date'].includes(getZodBaseType(schema as never));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The default reads a column filter as the table applied it, from the field's `filterable` (the
+ * filter function the column generator gave it): a text search (`search`, `fuzzy`, or `true` on a
+ * string) is a substring match (`contains`); an array field's `contains` is any of
+ * (`arrayContainsAny`), `containsAll` all of (`and` of `arrayContains`); on a number or date
+ * field a two-value list is a range (`[min, max]`, either end open when `null` or absent); another
+ * list is any of (`in`), a scalar is equal (`eq`). Anything else has no portable meaning and
+ * throws, so no filter is dropped, narrowed or widened silently.
+ */
+export const defaultColumnFilterToCondition: ColumnFilterToCondition = ({ id, value }, collection) => {
+  const open = (v: unknown) => v === null || v === undefined || v === '';
+  const filterable = (collection.fieldAffordances as Record<string, { filterable?: unknown }> | undefined)?.[id]?.filterable;
+  const portable = (v: unknown) => ['string', 'number', 'boolean'].includes(typeof v);
+  if ((filterable === 'search' || filterable === 'fuzzy' || filterable === true) && typeof value === 'string') {
+    return { field: id, operator: 'contains', value }; // what the table's substring filter did
+  }
+  if (filterable === 'contains' || filterable === 'containsAll') {
+    const values = Array.isArray(value) ? value : [value];
+    if (!values.length || !values.every(portable)) throw new Error(`migrateSavedViews: array filter '${id}' holds ${JSON.stringify(value)}; pass toCondition`);
+    if (filterable === 'contains') return { field: id, operator: 'arrayContainsAny', value: values };
+    const all = values.map((v): FilterCondition => ({ field: id, operator: 'arrayContains', value: v }));
+    return all.length === 1 ? all[0]! : { and: all };
+  }
+  if (Array.isArray(value) && (filterable === 'range' || isRangeField(collection, id))) {
+    if (value.length !== 2) throw new Error(`migrateSavedViews: range filter '${id}' holds ${value.length} values, not [min, max]`);
+    const [min, max] = value;
+    const parts: FilterCondition[] = [
+      ...(open(min) ? [] : [{ field: id, operator: 'gte' as const, value: min }]),
+      ...(open(max) ? [] : [{ field: id, operator: 'lte' as const, value: max }]),
+    ];
+    if (parts.length === 0) throw new Error(`migrateSavedViews: range filter '${id}' has both ends open; drop it on purpose with toCondition`);
+    return parts.length === 1 ? parts[0]! : { and: parts };
+  }
+  if (Array.isArray(value)) {
+    if (value.some((v) => v === undefined || (typeof v === 'object' && v !== null))) {
+      throw new Error(`migrateSavedViews: column filter '${id}' holds ${JSON.stringify(value)}, which has no portable meaning; pass toCondition`);
+    }
+    return { field: id, operator: 'in', value };
+  }
+  if (value === null) return { field: id, operator: 'isNull', value: null };
+  if (['string', 'number', 'boolean'].includes(typeof value)) return { field: id, operator: 'eq', value };
+  throw new Error(`migrateSavedViews: column filter '${id}' holds ${JSON.stringify(value)}, which has no portable meaning; pass toCondition`);
+};
+
+/**
+ * The saved views of a `createViewStateStore` record, as stored views of this store: search and
+ * column filters become the membership rule, sorting the ordering, view mode and group the
+ * presentation (`groupBy: null`, "not grouped", stays explicit). Collapsed groups are working
+ * state, not part of a view, and stay behind. An id taken by a system view gets a new one.
+ * Never drops or widens a filter silently: one the converter cannot read throws.
+ */
+export function migrateSavedViews(
+  viewState: Pick<ViewState, 'savedViews'>,
+  collection: CollectionDefinition<any>,
+  { toCondition = defaultColumnFilterToCondition, scope = 'personal' }: { toCondition?: ColumnFilterToCondition; scope?: 'personal' | 'shared' } = {},
+): StoredView[] {
+  const defaults = defaultViewShape(collection);
+  const taken = new Set(systemViews(collection).map((v) => v.id));
+  const freeId = (id: string) => {
+    let out = id;
+    for (let n = 2; taken.has(out); n++) out = `${id}-${n}`;
+    taken.add(out);
+    return out;
+  };
+  return viewState.savedViews.map((saved: SavedView) => {
+    const conditions = saved.columnFilters.map((f) => toCondition(f, collection));
+    const filter = conditions.length === 0 ? undefined : conditions.length === 1 ? conditions[0] : { and: conditions };
+    const rule = { ...(filter ? { filter } : {}), ...(saved.globalFilter ? { search: saved.globalFilter } : {}) };
+    const shape: ViewShape = {
+      membership: Object.keys(rule).length ? { rule } : {},
+      ...(saved.sorting.length
+        ? { ordering: { kind: 'sort' as const, keys: saved.sorting.map((s) => ({ field: s.id, ...(s.desc ? { desc: true } : {}) })) } }
+        : defaults.ordering ? { ordering: defaults.ordering } : {}),
+      presentation: {
+        ...defaults.presentation,
+        ...(saved.viewMode !== undefined ? { mode: saved.viewMode } : {}),
+        ...(saved.groupBy !== undefined ? { groupBy: saved.groupBy } : {}),
+      },
+    };
+    return StoredViewSchema.parse({ id: freeId(saved.id), name: saved.name, scope, version: 1, overlay: viewOverlay(defaults, shape) });
+  });
+}
