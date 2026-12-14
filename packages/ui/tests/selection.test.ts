@@ -241,16 +241,44 @@ describe('selection: review fixes', () => {
     expect(store.selectors.getHiddenSelectedCount(s)).toBe(0);
   });
 
-  it('a row changed or added locally since the provider answered is evaluated, not vouched for', () => {
+  it('a row the provider returned stays its answer while shown, even edited here; a row made here is evaluated', () => {
     const { store } = setup();
     let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 2, { query: { search: 'fuzzy' } });
     s = store.actions.setGlobalFilter(s, 'fuzzy');
     s = store.actions.selectAllMatching(s);
-    expect(s.rowSelection).toEqual({ s1: true, s2: true }); // vouched for by the provider
-    // A local edit replaces s1 with a new object; a new row s9 appears: neither contains 'fuzzy'.
+    expect(s.rowSelection).toEqual({ s1: true, s2: true });
     s = store.actions.replaceItems(s, [{ ...songs[0]!, title: 'Changed' }, songs[1]!, { id: 's9', title: 'New', genre: 'pop' }]);
-    expect(s.rowSelection).toEqual({ s2: true });
+    expect(s.rowSelection).toEqual({ s1: true, s2: true });
+    expect(store.selectors.getSelectedCount(s)).toBe(2);
   });
+
+  it('the count shown is live: a row removed leaves it, and comes back with it (an undone delete)', () => {
+    const { store } = setup();
+    let s = store.actions.setItems(store.initialState, songs.slice(0, 3), 100, { query: { search: 'fuzzy' } });
+    s = store.actions.selectAllMatching(s, { search: 'fuzzy' });
+    expect(s.selection).toMatchObject({ expectedCount: 100 });
+    const without = store.actions.replaceItems(s, [songs[0]!, songs[2]!]);
+    expect(store.selectors.getSelectedCount(without)).toBe(99);
+    const back = store.actions.replaceItems(without, songs.slice(0, 3));
+    expect(back.rowSelection).toEqual({ s1: true, s2: true, s3: true });
+    expect(store.selectors.getSelectedCount(back)).toBe(100);
+  });
+
+  it('keyless rows are never vouched for, and duplicate keys count once', () => {
+    const keyless = createCollectionStore<{ title: string }>(defineCollection(z.object({ title: z.string() })), { key: () => undefined });
+    let s = keyless.actions.setItems(keyless.initialState, [{ title: 'a' }, { title: 'b' }], 10, { query: { search: 'fuzzy' } });
+    expect(s.itemsAnswer?.keys).toEqual([]);
+    const { store } = setup();
+    s = store.actions.setItems(store.initialState, [songs[0]!, songs[0]!], 2, { query: { search: 'x' } }) as never;
+    expect((s as any).itemsAnswer.keys).toEqual(['s1']);
+  });
+
+  it('a malformed filter matches nothing locally instead of throwing', () => {
+    const { store, state } = setup();
+    const s = store.actions.selectAllMatching(state, { filter: { and: undefined } } as never);
+    expect(s.rowSelection).toEqual({});
+  });
+
 
   it('a query passed in gets no borrowed count: the count is what it matches', () => {
     const { store } = setup();

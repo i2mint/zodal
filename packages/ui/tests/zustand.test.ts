@@ -243,7 +243,10 @@ describe('createZustandStoreSlice: selection', () => {
     const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider));
     await store.getState().fetchData!();
     store.getState().selectAllMatching();
-    const { collectionStore } = store.getState();
+    const collectionStore = store.getState().getCollectionStore();
+    // Persisted as JSON and merged back, the state keeps a working store.
+    const restored = { ...store.getState(), ...JSON.parse(JSON.stringify(store.getState())) };
+    expect(restored.getCollectionStore().selectors.getSelectedCount(restored)).toBe(3);
     expect(collectionStore.selectors.getSelectedItems(store.getState()).map((x) => x.id)).toEqual(['1', '2', '3']);
   });
 

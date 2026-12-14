@@ -155,7 +155,9 @@ export function shownSelectedCount(state: SelectionState, ctx: ShownContext): nu
 export function selectedCount(state: SelectionState, ctx: ShownContext & { total?: number }): number {
   const s = state.selection;
   if (s.kind === 'ids') return s.ids.length;
-  const matched = s.expectedCount ?? ctx.total ?? (ctx.matches ? ctx.shown.filter(ctx.matches).length : 0);
+  // The live count first (`ctx.total`): `expectedCount` is the count the person saw when they
+  // selected, which an action checks against when it runs, not what the bar shows now.
+  const matched = ctx.total ?? s.expectedCount ?? (ctx.matches ? ctx.shown.filter(ctx.matches).length : 0);
   return Math.max(0, matched + (s.include?.length ?? 0) - (s.exclude?.length ?? 0));
 }
 

@@ -72,9 +72,10 @@ export type ZustandCollectionState<T> = CollectionState<T> &
   BoundCollectionActions<T> & {
     /**
      * The pure store the slice is built on, with its `selectors` (`getSelectedItems`,
-     * `getSelectedCount`, `getSelectionCheckState`...): call them with the slice's state.
+     * `getSelectedCount`, `getSelectionCheckState`...): call them with the slice's state. A function,
+     * like the actions, so persisting the state (JSON) leaves it out.
      */
-    collectionStore: CollectionStore<T>;
+    getCollectionStore(): CollectionStore<T>;
   };
 
 /**
@@ -113,7 +114,7 @@ export function createZustandStoreSlice<T>(
   const m = provider ? createMutations<any>(provider as DataProvider<any>, get, setSynced, { ...mutations, idField: collection.idField }) : undefined;
   return {
     ...store.initialState,
-    collectionStore: store,
+    getCollectionStore: () => store,
 
     setItems(items: T[], total?: number, source?: ItemsSource<T>) {
       set((s: CollectionState<T>) => store.actions.setItems(s, items, total, source));
