@@ -27,6 +27,7 @@
  * the auth state changes so listeners and `subscribe` follow at once.
  */
 
+import { isNotFound } from './not-found.js';
 import type { ContentRef } from '@zodal/core';
 import type { ContentWriteInit, DataProvider, DataChangeEvent, GetListParams, GetListResult } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
@@ -355,7 +356,7 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
         await p.getOne(id);
       } catch (error) {
         const status = statusOf(error);
-        if (status !== undefined && status !== 404) throw error; // not "missing": do not create
+        if (!isNotFound(error) && status !== undefined && status !== 404) throw error; // not "missing": do not create
         return p.create(data);
       }
       return p.update(id, data);

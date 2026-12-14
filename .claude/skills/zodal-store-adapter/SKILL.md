@@ -439,7 +439,7 @@ The in-memory provider in `@zodal/store` (`packages/store/src/in-memory.ts`) is 
 - [ ] All 7 required methods implemented
 - [ ] `getCapabilities()` reports honest capabilities
 - [ ] `FilterExpression` translated or evaluated client-side via `filterToFunction()`
-- [ ] `getOne()` throws on not-found
+- [ ] `getOne()`, `getVersioned()`, `update()` and `delete()` reject with `NotFound` (from `@zodal/store`) when the item is absent: map the backend's native "absent" to it (404, `NoSuchKey`, `PGRST116` or zero rows, `ENOENT`); any other failure keeps its own error, so callers can tell "absent" from "the read failed"
 - [ ] `getList()` returns `{ data, total }` (total is pre-pagination count)
 - [ ] Pagination uses 1-based page numbers
 - [ ] Tests cover CRUD, filtering, sorting, pagination

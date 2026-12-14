@@ -27,6 +27,7 @@ import type { FilterExpression, IdOf, ItemId, Selection, View } from '@zodal/cor
 import { defaultIdOf } from '@zodal/core';
 import type { DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { Version } from './versioning.js';
+import { NotFound } from './not-found.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
 import { resolveSelectionIds } from './views.js';
@@ -133,7 +134,7 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
   /** A live item, or a rejection as if it did not exist (the contract: after delete, getOne rejects). */
   async function getLive(id: ItemId): Promise<T> {
     const item = await provider.getOne(id);
-    if (markOf(item) != null) throw new Error(`Item not found: ${id} (it is in the Trash)`);
+    if (markOf(item) != null) throw new NotFound(id, 'it is in the Trash');
     return item;
   }
 

@@ -22,6 +22,7 @@
  * `at` into the record and leaves the other fields alone.
  */
 
+import { isNotFound } from './not-found.js';
 import type { DataProvider, GetListParams, GetListResult, DataChangeEvent } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
@@ -119,8 +120,9 @@ const statusOf = (error: unknown): number | undefined => {
   return typeof status === 'number' ? status : undefined;
 };
 
-/** The default `fallbackOn`: no status (network failure) or a 5xx. */
+/** The default `fallbackOn`: no status (network failure) or a 5xx; never a `NotFound` (the item is gone). */
 export function isUnreachable(error: unknown): boolean {
+  if (isNotFound(error)) return false;
   const status = statusOf(error);
   return status === undefined || status >= 500;
 }
@@ -339,7 +341,7 @@ export function createTieredProvider<T extends Record<string, any>>(
       try {
         item = await cold.getOne(id);
       } catch (error) {
-        if (statusOf(error) === 404 && cachedItem !== undefined) {
+        if ((isNotFound(error) || statusOf(error) === 404) && cachedItem !== undefined) {
           await cacheJob(() => forget([id])); // deleted remotely: drop the copy
         } else if (cachedItem !== undefined && fallbackOn(error)) {
           onFallback({ op: 'getOne', id, error });
