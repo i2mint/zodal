@@ -2,6 +2,7 @@
 import { describe, it, expect } from 'vitest';
 import { NotFound, isNotFound, createInMemoryProvider, withTrash, createTieredProvider, createAuthAwareProvider } from '../src/index.js';
 import type { DataProvider } from '../src/index.js';
+import { isMissingItem } from '../src/not-found.js';
 
 describe('NotFound', () => {
   it('names the id, and is recognised across package copies by name', () => {
@@ -103,6 +104,22 @@ describe('NotFound', () => {
     await t.updateMany(['1', '2'], { name: 'z' });
     expect((await t.trashed.getOne('1')).name).toBe('a');
     expect((await t.getOne('2')).name).toBe('z');
+  });
+
+  it('isMissingItem: a missing item, never a failed read', () => {
+    const cases: [unknown, boolean][] = [
+      [new NotFound('1'), true],
+      [Object.assign(new Error('x'), { status: 404 }), true],
+      [Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' }), true],
+      [Object.assign(new Error('The specified key does not exist.'), { name: 'NoSuchKey' }), true],
+      [new Error('Item not found: 1'), true],
+      [Object.assign(new Error('The bucket does not exist'), { name: 'NoSuchBucket', $metadata: { httpStatusCode: 404 } }), false],
+      [Object.assign(new Error('Item not found: 1'), { status: 500 }), false],
+      [new Error('Bucket not found: b'), false],
+      [new TypeError('fetch failed'), false],
+      [null, false],
+    ];
+    for (const [error, missing] of cases) expect([error, isMissingItem(error)]).toEqual([error, missing]);
   });
 });
 

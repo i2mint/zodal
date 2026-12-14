@@ -143,18 +143,17 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
    * clock), and an id that does not exist is skipped, as `deleteMany` skips it (the contract).
    */
   async function liveAmong(ids: readonly ItemId[]): Promise<ItemId[]> {
-    const out: ItemId[] = [];
-    for (const id of ids) {
-      let item: T;
-      try {
-        item = await provider.getOne(id);
-      } catch (error) {
-        if (isMissingItem(error)) continue; // absent: skipped, as the contract says
-        throw error; // offline, forbidden...: never read as "nothing to trash"
-      }
-      if (markOf(item) == null) out.push(id);
-    }
-    return out;
+    const live = await Promise.all(
+      ids.map(async (id) => {
+        try {
+          return markOf(await provider.getOne(id)) == null;
+        } catch (error) {
+          if (isMissingItem(error)) return false; // absent: skipped, as the contract says
+          throw error; // offline, forbidden...: never read as "nothing to trash"
+        }
+      }),
+    );
+    return ids.filter((_, i) => live[i]);
   }
 
   const wrapped: DataProvider<T> = {
@@ -177,7 +176,8 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
       return provider.update(id, data);
     },
     async updateMany(ids, data) {
-      return provider.updateMany(await liveAmong(ids), data); // a trashed id is skipped, as a missing one
+      const live = await liveAmong(ids); // a trashed id is skipped, as a missing one
+      return live.length ? provider.updateMany(live, data) : [];
     },
     // updateIfVersion passes through: moving to the Trash is a write, so a version read before it conflicts.
     async delete(id) {

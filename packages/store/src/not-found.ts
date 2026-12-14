@@ -27,8 +27,10 @@ export function isNotFound(error: unknown): error is NotFound {
  * Whether a read failed because the item is absent, for code that must also work over adapters
  * not yet throwing {@link NotFound} (zodal#183): a `NotFound`, a 404 `status`, or the untyped
  * forms those adapters throw (the message `Item not found: <id>`, a filesystem `ENOENT`, S3's
- * `NoSuchKey`). Never S3's `NoSuchBucket` or another 404 in `$metadata`: a missing bucket is not
- * a missing item. Internal; the untyped forms go once the adapters have moved.
+ * `NoSuchKey`). It does not look at `$metadata` (S3's `NoSuchBucket` is a 404 there), though an
+ * adapter that turns every 404 into `Item not found` makes a wrong bucket or route read as missing
+ * items (zodal#183 asks the adapters to map only "no such item"). Internal; the untyped forms go
+ * once the adapters have moved.
  */
 export function isMissingItem(error: unknown): boolean {
   if (isNotFound(error)) return true;
