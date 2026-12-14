@@ -16,7 +16,6 @@
  * `pointerdown`) itself. The decision and its research: `docs/adr/0001-feedback-principle.md`.
  */
 
-
 /**
  * The response-time limits, in milliseconds. One source of truth for every renderer and app.
  *

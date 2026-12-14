@@ -189,6 +189,7 @@ describe('labels a person types', () => {
     expect(withLabelName(S, 'all', 'All of it')).toBe(S);
     expect(withLabelName({ ...S, reserved: ['later'] }, 'later', 'Later').names).toBeUndefined();
     expect(withLabelName(S, 'Foo Bar', 'Foo Bar')).toBe(S);
+    for (const id of ['my_label', 'a--b', 'a-', 'archive/a-', '\uFB01']) expect(withLabelName(S, id, 'X'), id).toBe(S);
     expect(withLabelName(S, 'nofamily/x', 'X')).toBe(S);
     expect(withLabelName(S, 'saved/a/b', 'AB')).toBe(S);
     const closed = { ...S, families: S.families.map(f => (f.id === 'saved' ? { ...f, allowCustom: false } : f)) };

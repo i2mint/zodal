@@ -343,13 +343,15 @@ function keptName(scheme: LabelScheme, id: string): string | undefined {
 
 /** Could `resolveCustomLabel` give this id for something a person typed? */
 function isTypedId(scheme: LabelScheme, id: string): boolean {
+  // A part the resolver gives is its own slug (`slugifyLabel` returns a slug unchanged).
+  const slugged = (part: string) => part.length > 0 && part.length <= MAX_LABEL_LENGTH && slugifyLabel(part) === part;
   const [head, tail, ...rest] = id.split(LABEL_SEPARATOR);
   if (rest.length > 0 || !head) return false;
   if (tail !== undefined) {
     const family = scheme.families.find(f => f.id === head);
-    return family !== undefined && family.allowCustom !== false && isSlug(tail);
+    return family !== undefined && family.allowCustom !== false && slugged(tail);
   }
-  return scheme.allowCustom !== false && isSlug(head) && head !== MAIN_VIEW && head !== ALL_VIEW
+  return scheme.allowCustom !== false && slugged(head) && head !== MAIN_VIEW && head !== ALL_VIEW
     && !(scheme.reserved ?? []).includes(head);
 }
 

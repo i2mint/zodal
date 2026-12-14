@@ -59,8 +59,8 @@ export interface LabelControllerMessages {
   undone: string;
   nothingToUndo: string;
   saveFailed: string;
-  /** `saveNames` failed: the typed name is shown until the page reloads. */
-  nameSaveFailed: string;
+  /** `saveNames` failed: the typed name is shown until the page reloads. Optional, so a full set of messages written before it still type-checks. */
+  nameSaveFailed?: string;
   /** After a label with no family was taken off. */
   removed: (name: string) => string;
   /** One change to several items: the count and what one of them would have said. */
@@ -92,7 +92,12 @@ export interface LabelControllerOptions {
   labels?: Record<string, readonly string[]>;
   /** Store one item's labels. A rejected promise takes the change back and says so. */
   save?: (id: string, labels: string[], change: LabelChange) => void | Promise<void>;
-  /** Store the names people typed for their labels (`scheme.names` after `nameLabel`), beside the labels. */
+  /**
+   * Store the names people typed for their labels (`scheme.names` after `nameLabel`), beside the
+   * labels. Each call carries the whole map, one after another: a save that never settles holds
+   * back the ones after it. Names saved elsewhere meanwhile (another tab) are not merged in; a
+   * store that needs that merges on its side.
+   */
   saveNames?: (names: Readonly<Record<string, string>>) => void | Promise<void>;
   /** Show an undo toast. Default: none; `undo()` still works. */
   offerUndo?: (offer: UndoOffer) => void;
@@ -205,7 +210,9 @@ export function createLabelController(options: LabelControllerOptions = {}): Lab
     if (!options.saveNames) return;
     const mine = ++namesTurn;
     const send = () => options.saveNames!(names);
-    const failed = () => { if (namesTurn === mine) say(messages.nameSaveFailed); };
+    const failed = () => {
+      if (namesTurn === mine) say(messages.nameSaveFailed ?? DEFAULT_LABEL_CONTROLLER_MESSAGES.nameSaveFailed ?? '');
+    };
     namesSaving = namesSaving.then(send).then(undefined, failed);
   }
 
