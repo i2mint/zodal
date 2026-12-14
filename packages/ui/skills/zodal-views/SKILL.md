@@ -7,7 +7,7 @@ description: Views, selection, bulk actions, playlists and trash in a zodal app 
 
 Views, selection, bulk actions, collections (playlists) and trash are **one model** in zodal: four serialisable types in `@zodal/core`, a few pure functions over them, a store in `@zodal/ui`, a resolver and a trash wrapper in `@zodal/store`, and renderers in `@zodal/ui-shadcn`. Bulk actions themselves run through `acture/selection`, and their Undo through `undo-toast`. This skill says which piece answers which request; the full design is [docs/views-selection.md](https://github.com/i2mint/zodal/blob/main/docs/views-selection.md).
 
-Versions: the views, selection and trash pieces of `@zodal/core`, `@zodal/store` and `@zodal/ui` ship in 0.3.0; the renderers named here need `@zodal/ui-shadcn` 0.3.5 or later. Check what is installed (`npm ls @zodal/ui-shadcn`) before importing them; until a release has them, use the repository's build.
+Versions: the views, selection and trash pieces of `@zodal/core`, `@zodal/store` and `@zodal/ui` come with their next minor release, 0.3.0 (`matched` included); the renderers named here need `@zodal/ui-shadcn` 0.3.5 or later; acture reads `matched` from 1.5.0. Check what is installed (`npm ls`) before importing them; until a release has them, use the repository's build.
 
 Do not write your own saved-view record, selection map, select-all logic or soft delete. Every app that did got the same things wrong: a selection keyed by row index, which breaks on sort; "select all" that only selects the page; a delete with no Undo; a saved view that drops a filter silently.
 
@@ -35,28 +35,10 @@ Do not write your own saved-view record, selection map, select-all logic or soft
 
 ## Wiring a bulk action
 
-The two seams of acture's `planSelection` that connect it to zodal and to undo-toast:
+acture's `planSelection` takes two seams that connect it to zodal and to undo-toast:
 
-```ts
-import { resolveSelectionIds } from '@zodal/store';
-import { advise } from 'undo-toast';
-
-const seams = {
-  // The provider runs the query; `matched` (before the exceptions) lets acture check expectedCount.
-  resolve: async (selection) => {
-    // idOf names items as the selection does (the store's key; default: the item's `id`).
-    const { ids, matched } = await resolveSelectionIds(provider, selection, { idOf: (item) => store.keyOf(item, -1) });
-    return { items: await Promise.all(ids.map((id) => provider.getOne(String(id)))), matched };
-  },
-  // undo-toast's advice says whether to ask; acture wants a confirmation or null.
-  policy: ({ reversal, count, verb, context }) => {
-    const a = advise(context ?? {}, { reversal, count, verb });
-    return a.surface === 'confirm' ? { question: `${verb}?`, confirmLabel: a.confirmLabel ?? verb, typeToConfirm: a.typeToConfirm, thenOffer: false } : null;
-  },
-};
-```
-
-acture's [hand-written selection commands](https://github.com/i2mint/acture/blob/main/docs/hand-written-selection-commands.md) shows the rest (the Undo offer through `offerUndo`, one history entry per bulk action).
+- `resolve`: `resolveSelectionIds` gives the ids and `matched` (the count before the exceptions, which acture checks against `expectedCount`). Fetch the items from those ids and leave out the ones that no longer exist: they are the action's to report, not a reason to fail. Use the same key for acture's `key` seam as the selection does (the store's key). A helper that returns the items directly is i2mint/zodal#189.
+- `policy`: decide with undo-toast's `advise`, passing the count and `unseen` (the hidden targets), and ask when there is no Undo; the confirmation's button is acture's `verb`, which already holds the count. (The adapter in acture's doc repeats the count and can skip the question: i2mint/acture#145.) acture's [hand-written selection commands](https://github.com/i2mint/acture/blob/main/docs/hand-written-selection-commands.md) shows the rest (the Undo offer, one history entry per bulk action).
 
 ## Words
 

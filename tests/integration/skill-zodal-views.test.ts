@@ -21,8 +21,8 @@ const skill = readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
 
 /** Pieces of other packages the skill names, by package: checked by their own repositories. */
 const ELSEWHERE: Record<string, string[]> = {
-  'acture/selection': ['liftToSelection', 'planSelection', 'createSelectionCommands', 'policy', 'resolve'],
-  'undo-toast': ['advise', 'offerUndo'],
+  'acture/selection': ['liftToSelection', 'planSelection', 'createSelectionCommands', 'policy', 'resolve', 'verb'],
+  'undo-toast': ['advise', 'offerUndo', 'unseen'],
   '@zodal/ui-shadcn': ['SelectAllCheckbox', 'RowCheckbox', 'SelectionBanner', 'ActionBar', 'SelectionBar', 'TrashView', 'ViewSwitcher', 'pickPresentation', 'CHIPS_MAX', 'MENU_MAX'],
   'TanStack Table': ['getRowId'],
   'zodal-dials (not yet: i2mint/zodal-dials#52)': ['combine'],
@@ -39,7 +39,7 @@ const PROPERTIES: Record<string, string[]> = {
   SelectionState: ['selection'],
   BoundCollectionActions: ['fetchData'],
   ViewStoreState: ['modified'],
-  ViewPresentation: [],
+  SelectionSchema: ['expectedCount'],
 };
 
 /** Words in code style that are values or type words, not API names. */
@@ -80,14 +80,17 @@ function sourceText(): string {
   return ['core', 'store', 'ui'].flatMap((p) => read(path.join(root, 'packages', p, 'src'))).join('\n');
 }
 
-/** The body of `interface <name>` (or `type <name> = {`) in the source, or '' when absent. */
+/** The body of `interface <name>`, `type <name> = {` or a schema `const <name> = z...(...)` in the source, or '' when absent. */
 function bodyOf(source: string, name: string): string {
-  const start = source.search(new RegExp(`(?:interface|type) ${name}\\b[^{]*\\{`));
+  const declared = source.search(new RegExp(`(?:interface|type) ${name}\\b[^{]*\\{`));
+  const schema = declared < 0 ? source.search(new RegExp(`const ${name} = z\\.`)) : -1;
+  const start = declared >= 0 ? declared : schema;
   if (start < 0) return '';
+  const [open, shut] = declared >= 0 ? ['{', '}'] : ['(', ')'];
   let depth = 0;
-  for (let i = source.indexOf('{', start); i < source.length; i++) {
-    if (source[i] === '{') depth++;
-    else if (source[i] === '}' && --depth === 0) return source.slice(start, i + 1);
+  for (let i = source.indexOf(open, start); i < source.length; i++) {
+    if (source[i] === open) depth++;
+    else if (source[i] === shut && --depth === 0) return source.slice(start, i + 1);
   }
   return '';
 }
