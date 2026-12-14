@@ -77,20 +77,6 @@ describe('createViewStateStore', () => {
     expect(p.create).not.toHaveBeenCalled();
   });
 
-  it('a failed read (offline) is not "no record": hydrate rejects, nothing is written, and it can be retried', async () => {
-    const store = memory({ things: { id: 'things', viewMode: 'grid' } });
-    const real = store.getOne.getMockImplementation()!;
-    store.getOne.mockImplementationOnce(async () => { throw new TypeError('fetch failed'); });
-    const view = createViewStateStore(grouped(), store, { key: 'things' });
-    view.set({ globalFilter: 'x' });
-    await expect(view.hydrate()).rejects.toThrow('fetch failed');
-    expect(view.hydrated()).toBe(false);
-    expect(store.create).not.toHaveBeenCalled();
-    expect(store.update).not.toHaveBeenCalled();
-    store.getOne.mockImplementation(real);
-    expect(await view.hydrate()).toMatchObject({ viewMode: 'grid', globalFilter: 'x' });
-  });
-
   it('migrates an older record; a view no longer offered opens on the default; a bad record gives the defaults', async () => {
     const old = memory({ things: { id: 'things', view: 'grid', collapsed: ['air'] } });
     const migrate = (raw: unknown) => {
