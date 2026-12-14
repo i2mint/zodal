@@ -40,13 +40,14 @@ const PROPERTIES: Record<string, string[]> = {
   BoundCollectionActions: ['fetchData'],
   ViewStoreState: ['modified'],
   SelectionSchema: ['expectedCount'],
+  ViewStateSchema: ['savedViews'],
 };
 
 /** Words in code style that are values or type words, not API names. */
 const VALUE_WORDS = new Set([
   'query', 'ids', 'kind', 'some', 'manual', 'sort', 'rule', 'pinned', 'excluded', 'limit', 'keys', 'membership', 'ordering',
   'include', 'exclude', 'destructive', 'filter', 'variant', 'scope', 'true', 'false', 'null', 'items', 'rows', 'total', 'name',
-  'view', 'views', 'key', 'id', 'collection', 'provider', 'selection', 'fields', 'affordances', 'state', 'list', 'viewState',
+  'view', 'views', 'key', 'id', 'collection', 'provider', 'selection', 'fields', 'affordances', 'state', 'list', 'viewState', 'store', 'item', 'filterA', 'filterB',
 ]);
 
 /** What the store objects the skill describes carry (methods, selectors, fields). */
