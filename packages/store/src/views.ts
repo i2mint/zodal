@@ -29,6 +29,12 @@ export interface ResolvedSelectionIds {
    * user saw when choosing (the data moved). An action should say so before it runs.
    */
   countChanged: boolean;
+  /**
+   * For a query selection: how many items the query matches now, before the exceptions (what
+   * `expectedCount` is compared with). acture's `planSelection` takes it as `matched` from its
+   * `resolve` seam to make the same check; `undefined` for an explicit selection.
+   */
+  matched?: number;
 }
 
 /**
@@ -60,5 +66,5 @@ export async function resolveSelectionIds<T>(
   const ids = [...out];
   // `expectedCount` is the count of matches the person saw, before their exceptions.
   const countChanged = selection.expectedCount !== undefined && matched.size !== selection.expectedCount;
-  return { ids, countChanged };
+  return { ids, countChanged, matched: matched.size };
 }

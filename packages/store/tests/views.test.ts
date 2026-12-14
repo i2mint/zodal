@@ -19,13 +19,14 @@ describe('resolveSelectionIds against a provider', () => {
     const got = await resolveSelectionIds(provider, sel, { pageSize: 4 });
     expect(got.ids).toEqual(['i3', 'i5', 'i7', 'i9', 'i11', 'i0']);
     expect(got.countChanged).toBe(false);
+    expect(got.matched).toBe(6); // before the exceptions: what acture's planSelection checks expectedCount against
     expect(spy.mock.calls.length).toBe(2);
     expect(spy.mock.calls[0]![0]).toMatchObject({ filter: xs.filter, pagination: { page: 1, pageSize: 4 } });
   });
   it('says when the count moved since the user chose', async () => {
     const provider = createInMemoryProvider(items);
     const got = await resolveSelectionIds(provider, selectMatching(xs, 3));
-    expect(got).toEqual({ ids: ['a', 'c'], countChanged: true });
+    expect(got).toEqual({ ids: ['a', 'c'], countChanged: true, matched: 2 });
   });
   it('compares the matches, not the ids after exceptions, with the count the user saw', async () => {
     const provider = createInMemoryProvider(items);

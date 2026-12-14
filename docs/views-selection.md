@@ -46,7 +46,7 @@ Each has a Zod schema (`QuerySchema`, `SelectionSchema`, `OrderingSchema`, `Memb
 | Select these | `selectIds(ids)` |
 | Select all matching | `selectMatching(query, count)`, then `toggleSelected` records exceptions |
 | Shift-click | `selectRange(selection, anchor, id, shownIds, matches)` |
-| Save the selection as a playlist | `freezeSelection(selection, items)` gives the ids |
+| Save the selection as a playlist | `freezeSelection(selection, items)` gives the ids of the items given; for "all matching" with only a page loaded, take them from `resolveSelectionIds(provider, selection, { idOf })` |
 | Do X to the selection | `resolveSelectionIds(provider, selection, { idOf })` (the provider runs the query; `countChanged` says if the matches moved since the user chose; `idOf` must name items as the selection does: `store.keyOf` when the store has its own `key`) |
 
 ## Functions
@@ -62,7 +62,7 @@ Each has a Zod schema (`QuerySchema`, `SelectionSchema`, `OrderingSchema`, `Memb
 
 `@zodal/store`:
 
-- `resolveSelectionIds(provider, selection, { idOf, pageSize })` against any `DataProvider`: the provider runs the query, server side when it can, so "all matching" never has to be held as ids in the browser. `countChanged` says whether the count moved since the user chose (`expectedCount`).
+- `resolveSelectionIds(provider, selection, { idOf, pageSize })` against any `DataProvider`: the provider runs the query, server side when it can, so "all matching" never has to be held as ids in the browser. `countChanged` says whether the count moved since the user chose (`expectedCount`), and `matched` is the count of matches before the exceptions (what acture's `planSelection` takes from its `resolve` seam to make the same check).
 
 - `withTrash(provider, { field, retentionDays, stamp, idOf })` (i2mint/zodal#156): delete becomes Move to Trash (a `deletedAt` mark in the provider's own storage). The live provider hides trashed items from `getList` and `getOne` (the DataProvider contract still holds); `moveToTrash`, `restore` and `purge` take ids or a `Selection`, so a bulk move and its Undo are one call each; `trashed` is the Trash as a provider (its delete purges); `trashView` is the system view; `emptyTrash` and `purgeExpired` delete for real. Capabilities report `softDelete: true`, so a UI knows Undo is available instead of a confirmation.
 
