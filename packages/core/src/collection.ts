@@ -313,51 +313,76 @@ function resolveCollectionAffordances(
   return merged;
 }
 
+/** At most this many names in a warning, each list (the rest summed up as "and N more"). */
+const LIST_AT_MOST = 20;
+/** Warnings already printed: one per distinct message, however often a collection is defined. */
+const warned = new Set<string>();
+
 /**
  * Report the keys of `config.fields` that name no field of the schema, each with the closest
- * field name when one is near (a typo), as `mode` says: warn, throw, or say nothing.
+ * field name when one is a likely typo, as `mode` says: warn (once per message), throw, or say
+ * nothing.
  */
 function checkFieldKeys(
   schema: z.ZodObject<any>,
   fields: Partial<Record<string, unknown>> | undefined,
   mode: 'warn' | 'throw' | 'ignore',
 ): void {
+  if (mode !== 'warn' && mode !== 'throw' && mode !== 'ignore') throw new Error(`defineCollection: unknownFields is 'warn', 'throw' or 'ignore', not ${JSON.stringify(mode)}`);
   if (!fields || mode === 'ignore') return;
-  if (mode !== 'warn' && mode !== 'throw') throw new Error(`defineCollection: unknownFields is 'warn', 'throw' or 'ignore', not ${JSON.stringify(mode)}`);
   const names = Object.keys(schema.shape as Record<string, unknown>);
   const known = new Set(names);
   const unknown = Object.keys(fields).filter((key) => !known.has(key));
   if (!unknown.length) return;
-  const describe = (key: string) => {
-    const near = closestName(key, names);
+  const list = (items: string[]) => items.length > LIST_AT_MOST ? `${items.slice(0, LIST_AT_MOST).join(', ')} and ${items.length - LIST_AT_MOST} more` : items.join(', ');
+  const describe = (key: string, i: number) => {
+    const head = key.split('.')[0];
+    if (key.includes('.') && known.has(head)) return `'${key}' (config.fields is top-level only: set it on the '${head}' field's own schema)`;
+    const near = i < LIST_AT_MOST ? closestName(key, names) : undefined;
     return near ? `'${key}' (did you mean '${near}'?)` : `'${key}'`;
   };
-  const message = `defineCollection: config.fields names ${unknown.length === 1 ? 'a field' : 'fields'} the schema does not have: ${unknown.map(describe).join(', ')}. Its settings do nothing. Fields: ${names.join(', ')}.`;
+  const message = `defineCollection: config.fields names ${unknown.length === 1 ? 'a field' : 'fields'} the schema does not have: ${list(unknown.map(describe))}. Their settings do nothing. Fields: ${list(names)}.`;
   if (mode === 'throw') throw new Error(message);
+  if (warned.has(message)) return;
+  warned.add(message);
   console.warn(`${message} (unknownFields: 'throw' refuses it, 'ignore' silences this.)`);
 }
 
-/** The name in `names` nearest to `key` (case ignored), when it is a likely typo of it. */
+/**
+ * The one name in `names` nearest to `key` (case ignored) when it is a likely typo: at most a
+ * third of the key's letters off, never for a key under three letters, and never on a tie.
+ */
 function closestName(key: string, names: readonly string[]): string | undefined {
-  // Edits, with two swapped letters counted as one (optimal string alignment).
-  const distance = (a: string, b: string): number => {
-    const d: number[][] = Array.from({ length: a.length + 1 }, (_, i) => Array.from({ length: b.length + 1 }, (_, j) => (i === 0 ? j : j === 0 ? i : 0)));
-    for (let i = 1; i <= a.length; i++) {
-      for (let j = 1; j <= b.length; j++) {
-        d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-        if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
-      }
-    }
-    return d[a.length][b.length];
-  };
+  const MIN_LENGTH = 3;
+  const MAX_LENGTH = 64;
+  if (key.length < MIN_LENGTH || key.length > MAX_LENGTH) return undefined;
+  const limit = Math.floor(key.length / 3);
   const lower = key.toLowerCase();
-  let best: { name: string; d: number } | undefined;
+  // Edits, with two swapped letters counted as one (optimal string alignment), on three rows.
+  const distance = (a: string, b: string): number => {
+    let before: number[] = [];
+    let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+    for (let i = 1; i <= a.length; i++) {
+      const row = [i];
+      for (let j = 1; j <= b.length; j++) {
+        row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) row[j] = Math.min(row[j], before[j - 2] + 1);
+      }
+      before = prev;
+      prev = row;
+    }
+    return prev[b.length];
+  };
+  let best: string | undefined;
+  let bestD = Infinity;
+  let tie = false;
   for (const name of names) {
+    if (Math.abs(name.length - key.length) > limit) continue; // too far apart in length to be a typo
     const d = distance(lower, name.toLowerCase());
-    if (!best || d < best.d) best = { name, d };
+    if (d < bestD) [best, bestD, tie] = [name, d, false];
+    else if (d === bestD) tie = true;
   }
-  // A typo: at most a third of the key's letters off (at least one), never a wholly other word.
-  return best && best.d <= Math.max(1, Math.floor(key.length / 3)) ? best.name : undefined;
+  return best !== undefined && !tie && bestD <= limit ? best : undefined;
 }
 
 function resolveAllFieldAffordances(

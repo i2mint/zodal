@@ -234,6 +234,8 @@ defineCollection(schema, {
 });
 ```
 
+A key of `fields` that names no field of the schema warns once (with the closest field name); `unknownFields: 'throw'` refuses the collection, `'ignore'` silences it. Keys are top-level field names only.
+
 ### Custom renderer for a field type
 ```typescript
 import { createRendererRegistry, zodTypeIs, PRIORITY } from '@zodal/ui';
