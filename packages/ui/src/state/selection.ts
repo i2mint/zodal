@@ -46,6 +46,13 @@ export interface ShownContext {
    * while the selection is a query; an explicit selection never reads it.
    */
   matches?: (id: ItemId) => boolean;
+  /**
+   * Whether `matches` is current for an id (it is loaded, or the provider's answer covers it).
+   * With a live `total`, an exception is then counted only while it is one: an excluded id that
+   * no longer matches is not subtracted, an included id that now matches is not added again.
+   * An id it does not know (another page) is counted as the selection holds it.
+   */
+  knows?: (id: ItemId) => boolean;
 }
 
 /** The header checkbox: nothing shown is selected, some are, or all of them. */
@@ -159,7 +166,12 @@ export function selectedCount(state: SelectionState, ctx: ShownContext & { total
   // The live count first (`ctx.total`): `expectedCount` is the count the person saw when they
   // selected, which an action checks against when it runs, not what the bar shows now.
   const matched = ctx.total ?? s.expectedCount ?? (ctx.matches ? ctx.shown.filter(ctx.matches).length : 0);
-  return Math.max(0, matched + (s.include?.length ?? 0) - (s.exclude?.length ?? 0));
+  const { matches, knows } = ctx;
+  if (ctx.total === undefined || !matches || !knows) return Math.max(0, matched + (s.include?.length ?? 0) - (s.exclude?.length ?? 0));
+  // A live count is of what matches now: the exceptions count only while they are exceptions.
+  const included = (s.include ?? []).filter((id) => !(knows(id) && matches(id))).length;
+  const excluded = (s.exclude ?? []).filter((id) => !knows(id) || matches(id)).length;
+  return Math.max(0, matched + included - excluded);
 }
 
 /**

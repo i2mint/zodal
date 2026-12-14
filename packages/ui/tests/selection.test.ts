@@ -289,20 +289,66 @@ describe('selection: review fixes', () => {
     s = store.actions.selectAllMatching(s, wide);
     expect(s.rowSelection).toEqual({ s1: true, s3: true, s4: true });
     expect(store.selectors.getSelectedCount(s)).toBe(3);
-    // A rolled-back edit (an equal copy) stays; an edit the browser judges out of the filter leaves.
+    // The browser's filter did not pass these rows as returned: it cannot judge an edit to them either.
     s = store.actions.replaceItems(s, s.items.map((x) => (x.id === 's1' ? { ...x } : x.id === 's3' ? { ...x, genre: 'rock' } : x)));
-    expect(s.rowSelection).toEqual({ s1: true, s4: true });
+    expect(s.rowSelection).toEqual({ s1: true, s3: true, s4: true });
+    // Where it did (the same filter, case and all), an edit out of it leaves.
+    let t = store.actions.setItems(store.initialState, songs.filter((x) => x.genre === 'jazz'), 3, { query: jazz });
+    t = store.actions.selectAllMatching(t, jazz);
+    t = store.actions.replaceItems(t, t.items.map((x) => (x.id === 's3' ? { ...x, genre: 'rock' } : { ...x })));
+    expect(t.rowSelection).toEqual({ s1: true, s4: true });
+    expect(store.selectors.getSelectedCount(t)).toBe(2);
   });
 
-  it('an unticked row, removed and restored, comes back unticked', () => {
+  it('an unticked row, deleted, is counted once, before and after the next fetch', () => {
     const { store } = setup();
     let s = store.actions.setItems(store.initialState, songs, 5, { query: {} });
     s = store.actions.selectAllMatching(s, {});
     s = store.actions.toggleSelected(s, 's2');
     s = store.actions.syncSelection(store.actions.replaceItems(s, songs.filter((x) => x.id !== 's2')), ['s2']);
-    s = store.actions.replaceItems(s, songs);
-    expect(s.rowSelection.s2).toBeUndefined();
     expect(store.selectors.getSelectedCount(s)).toBe(4);
+    s = store.actions.setItems(s, songs.filter((x) => x.id !== 's2'), 4, { query: {} });
+    expect(store.selectors.getSelectedCount(s)).toBe(4);
+  });
+
+  it('an edit to a row the browser reads differently keeps it ticked and counted', () => {
+    const { store } = setup();
+    const wide = { filter: { field: 'genre', operator: 'eq' as const, value: 'Jazz' } }; // the provider ignores case
+    let s = store.actions.setItems(store.initialState, songs.filter((x) => x.genre === 'jazz'), 3, { query: wide });
+    s = store.actions.selectAllMatching(s, wide);
+    s = store.actions.replaceItems(s, s.items.map((x) => (x.id === 's1' ? { ...x, title: 'Renamed' } : x)));
+    expect(s.rowSelection).toEqual({ s1: true, s3: true, s4: true });
+    expect(store.selectors.getSelectedCount(s)).toBe(3);
+  });
+
+  it('exceptions count while they are exceptions, also after the next fetch', () => {
+    const { store } = setup();
+    const jazzRows = (rows: Song[]) => rows.filter((x) => x.genre === 'jazz');
+    // An unticked row edited out of the filter, then fetched again: 2 selected (s3, s4).
+    let s = store.actions.setItems(store.initialState, jazzRows(songs), 3, { query: jazz });
+    s = store.actions.selectAllMatching(s, jazz);
+    s = store.actions.toggleSelected(s, 's1');
+    const edited = songs.map((x) => (x.id === 's1' ? { ...x, genre: 'rock' } : x));
+    s = store.actions.setItems(s, jazzRows(edited), 2, { query: jazz });
+    expect(store.selectors.getSelectedCount(s)).toBe(2);
+    // A ticked row outside the filter edited into it, then fetched again: 4 selected, not 5.
+    let t = store.actions.setItems(store.initialState, jazzRows(songs), 3, { query: jazz });
+    t = store.actions.selectAllMatching(t, jazz);
+    t = store.actions.toggleSelected(t, 's2'); // ticked from elsewhere (a search, a link): not loaded
+    expect(store.selectors.getSelectedCount(t)).toBe(4);
+    const moved = songs.map((x) => (x.id === 's2' ? { ...x, genre: 'jazz' } : x));
+    t = store.actions.setItems(t, jazzRows(moved), 4, { query: jazz });
+    expect(store.selectors.getSelectedCount(t)).toBe(4);
+  });
+
+  it("an id such as '__proto__' is a row like any other", () => {
+    const store = createCollectionStore<Song>(defineCollection(Song));
+    const rows: Song[] = [{ id: '__proto__', title: 'P', genre: 'jazz' }, { id: 'a', title: 'A', genre: 'jazz' }];
+    let s = store.actions.setItems(store.initialState, rows, 2, { query: jazz });
+    s = store.actions.selectAllMatching(s, jazz);
+    expect(store.selectors.getSelectedCount(s)).toBe(2);
+    const back = JSON.parse(JSON.stringify(s));
+    expect(store.selectors.getSelectedCount(store.actions.replaceItems(back, back.items))).toBe(2);
   });
 
   it('an unticked row edited out of the filter is not subtracted twice', () => {
