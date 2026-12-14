@@ -275,16 +275,21 @@ export function createCollectionStore<T>(
    * the items and the query are the same objects. A filter operator the core evaluator does not
    * know matches nothing here (never everything), unless an `evaluate` option knows it.
    */
-  let memo: { items: readonly T[]; query: Query; matches: (id: ItemId) => boolean } | undefined;
-  const matcher = (query: Query, items: readonly T[]) => (id: ItemId): boolean => {
-    if (memo?.items !== items || memo.query !== query) {
-      const keys = new Map(items.map((item, i) => [item, keyAt(item, i)]));
-      const matches = !options.evaluate && usesUnknownOperator(query.filter)
-        ? () => false
-        : queryMatcher(query, items, { idOf: (item) => keys.get(item) ?? keyAt(item, -1), ...(options.evaluate ? { evaluate: options.evaluate } : {}) });
-      memo = { items, query, matches };
-    }
-    return memo.matches(id);
+  let memo: { items: readonly T[]; byQuery: Map<string, (id: ItemId) => boolean> } | undefined;
+  const matcher = (query: Query, items: readonly T[]) => {
+    const name = JSON.stringify(query);
+    return (id: ItemId): boolean => {
+      if (memo?.items !== items) memo = { items, byQuery: new Map() };
+      let matches = memo.byQuery.get(name);
+      if (!matches) {
+        const keys = new Map(items.map((item, i) => [item, keyAt(item, i)]));
+        matches = !options.evaluate && usesUnknownOperator(query.filter)
+          ? () => false
+          : queryMatcher(query, items, { idOf: (item) => keys.get(item) ?? keyAt(item, -1), ...(options.evaluate ? { evaluate: options.evaluate } : {}) });
+        memo.byQuery.set(name, matches);
+      }
+      return matches(id);
+    };
   };
   /** What the person sees, for the selection functions. */
   const shownOf = (state: CollectionState<T>, shown?: readonly ItemId[]): ShownContext & { total?: number } => {
@@ -299,13 +304,17 @@ export function createCollectionStore<T>(
     const loaded = keysOf(state.items);
     const present = new Set(loaded);
     const answered = new Set(answer.keys);
-    const vouched = (id: ItemId) => answered.has(id) && present.has(id);
-    const matches = (id: ItemId) => vouched(id) || evaluated(id);
-    // Its count, less the rows it returned that are not shown now (removed here, or pending
-    // removal), plus the rows here it did not return that the evaluator says match.
-    const gone = answer.keys.filter((id) => !present.has(id)).length;
-    const added = loaded.filter((id) => !answered.has(id) && evaluated(id)).length;
-    return { shown: keys, matches, total: Math.max(0, answer.total - gone) + added };
+    // A row it returned still has to pass the part of the query the browser can redo (the filter,
+    // when every operator is known and no custom evaluator is set): an edit here can take it out.
+    const filterHolds = s.query.filter && !options.evaluate && !usesUnknownOperator(s.query.filter) ? matcher({ filter: s.query.filter }, state.items) : () => true;
+    const vouched = (id: ItemId) => answered.has(id) && present.has(id) && filterHolds(id);
+    const matches = (id: ItemId) => vouched(id) || (!answered.has(id) && evaluated(id));
+    // Its count, less the rows it returned that are not shown now or no longer pass the filter, plus
+    // the keyed rows made here that match (a keyless row may be one of its own: never added).
+    const lost = answer.keys.filter((id) => !present.has(id) || !filterHolds(id)).length;
+    const keyed = new Set(state.items.flatMap((item) => ownKey(item) ?? []));
+    const added = loaded.filter((id) => keyed.has(id) && !answered.has(id) && evaluated(id)).length;
+    return { shown: keys, matches, total: Math.max(0, answer.total - lost) + added };
   };
   /** The state with `rowSelection` re-derived from `selection` over the loaded items. */
   const derive = (state: CollectionState<T>): CollectionState<T> => ({ ...state, rowSelection: sel.toRowSelection(state, shownOf(state)) });

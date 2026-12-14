@@ -148,8 +148,9 @@ export function shownSelectedCount(state: SelectionState, ctx: ShownContext): nu
 }
 
 /**
- * How many items are selected in all. Explicit: the ids. A query: the count the person saw
- * (`expectedCount`, else `total`, else the shown matches), plus the included, minus the excluded
+ * How many items are selected in all. Explicit: the ids. A query: the live count of matches
+ * (`total`: pass it only when it counts this selection's query), else the count the person saw
+ * (`expectedCount`), else the shown matches; plus the included, minus the excluded
  * (the core keeps `include` to non-matching ids and `exclude` to matching ones).
  */
 export function selectedCount(state: SelectionState, ctx: ShownContext & { total?: number }): number {

@@ -273,6 +273,34 @@ describe('selection: review fixes', () => {
     expect((s as any).itemsAnswer.keys).toEqual(['s1']);
   });
 
+  it('a row the provider returned leaves the selection when an edit here takes it out of the filter', () => {
+    const { store } = setup();
+    let s = store.actions.setItems(store.initialState, songs.filter((x) => x.genre === 'jazz'), 3, { query: jazz });
+    s = store.actions.selectAllMatching(s, jazz);
+    s = store.actions.replaceItems(s, s.items.map((x) => (x.id === 's1' ? { ...x, genre: 'rock' } : x)));
+    expect(s.rowSelection).toEqual({ s3: true, s4: true });
+    expect(store.selectors.getSelectedCount(s)).toBe(2);
+  });
+
+  it('a removed row that was excluded is not subtracted twice', () => {
+    const { store } = setup();
+    let s = store.actions.setItems(store.initialState, songs, 5, { query: {} });
+    s = store.actions.selectAllMatching(s, {});
+    s = store.actions.toggleSelected(s, 's2');
+    expect(store.selectors.getSelectedCount(s)).toBe(4);
+    s = store.actions.syncSelection(store.actions.replaceItems(s, songs.filter((x) => x.id !== 's2')), ['s2']);
+    expect(store.selectors.getSelectedCount(s)).toBe(4);
+  });
+
+  it('keyless rows the provider returned are not counted again', () => {
+    type Row = { slug?: string; title: string };
+    const rows: Row[] = [{ slug: 'a', title: 'x' }, { title: 'y' }, { title: 'z' }];
+    const keyed = createCollectionStore<Row>(defineCollection(z.object({ slug: z.string().optional(), title: z.string() })), { key: (r) => r.slug });
+    let s = keyed.actions.setItems(keyed.initialState, rows, 340, { query: {} });
+    s = keyed.actions.selectAllMatching(s, {});
+    expect(keyed.selectors.getSelectedCount(s)).toBe(340);
+  });
+
   it('a malformed filter matches nothing locally instead of throwing', () => {
     const { store, state } = setup();
     const s = store.actions.selectAllMatching(state, { filter: { and: undefined } } as never);

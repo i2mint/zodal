@@ -352,7 +352,7 @@ export function selectRange(
 export function forgetSelected(selection: Selection, ids: readonly ItemId[]): Selection {
   const gone = new Set(ids);
   if (selection.kind === 'ids') return { kind: 'ids', ids: selection.ids.filter((x) => !gone.has(x)) };
-  return { ...selection, include: selection.include?.filter((x) => !gone.has(x)) };
+  return { ...selection, include: selection.include?.filter((x) => !gone.has(x)), exclude: selection.exclude?.filter((x) => !gone.has(x)) };
 }
 
 /** Structural equality of two JSON values (objects by key, not key order; `undefined` keys ignored). */

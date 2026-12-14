@@ -47,7 +47,7 @@ Each has a Zod schema (`QuerySchema`, `SelectionSchema`, `OrderingSchema`, `Memb
 | Select all matching | `selectMatching(query, count)`, then `toggleSelected` records exceptions |
 | Shift-click | `selectRange(selection, anchor, id, shownIds, matches)` |
 | Save the selection as a playlist | `freezeSelection(selection, items)` gives the ids |
-| Do X to the selection | `resolveSelectionIds(provider, selection)` (the provider runs the query; `countChanged` says if the data moved since the user chose) |
+| Do X to the selection | `resolveSelectionIds(provider, selection, { idOf })` (the provider runs the query; `countChanged` says if the matches moved since the user chose; `idOf` must name items as the selection does: `store.keyOf` when the store has its own `key`) |
 
 ## Functions
 
