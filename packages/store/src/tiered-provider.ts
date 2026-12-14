@@ -252,7 +252,7 @@ export function createTieredProvider<T extends Record<string, any>>(
     const records = new Map(log.map((r) => [r.id, r]));
     const residents = items.map((item, index) => {
       const id = idOf(item);
-  return { id, index, record: records.get(id) };
+      return { id, index, record: records.get(id) };
     });
     await forget(selectEvictions(residents, maxItems));
   }

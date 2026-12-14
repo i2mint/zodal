@@ -22,3 +22,17 @@ export class NotFound extends Error {
 export function isNotFound(error: unknown): error is NotFound {
   return error instanceof NotFound || (error as { name?: unknown } | null)?.name === 'NotFound';
 }
+
+/**
+ * Whether a read failed because the item is absent, for code that must also work over adapters
+ * not yet throwing {@link NotFound} (zodal#183): a `NotFound`, a 404 `status`, or the untyped
+ * forms those adapters throw (the message `Item not found: <id>`, a filesystem `ENOENT`, S3's
+ * `NoSuchKey`). Never S3's `NoSuchBucket` or another 404 in `$metadata`: a missing bucket is not
+ * a missing item. Internal; the untyped forms go once the adapters have moved.
+ */
+export function isMissingItem(error: unknown): boolean {
+  if (isNotFound(error)) return true;
+  const e = error as { status?: unknown; code?: unknown; name?: unknown; message?: unknown } | null;
+  if (!e || typeof e !== 'object') return false;
+  return e.status === 404 || e.code === 'ENOENT' || e.name === 'NoSuchKey' || (e.status === undefined && /^Item not found: /.test(String(e.message)));
+}

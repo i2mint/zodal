@@ -27,7 +27,7 @@ import type { FilterExpression, IdOf, ItemId, Selection, View } from '@zodal/cor
 import { defaultIdOf } from '@zodal/core';
 import type { DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { Version } from './versioning.js';
-import { NotFound, isNotFound } from './not-found.js';
+import { NotFound, isMissingItem } from './not-found.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
 import { resolveSelectionIds } from './views.js';
@@ -149,7 +149,7 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
       try {
         item = await provider.getOne(id);
       } catch (error) {
-        if (isNotFound(error)) continue; // absent: skipped, as the contract says
+        if (isMissingItem(error)) continue; // absent: skipped, as the contract says
         throw error; // offline, forbidden...: never read as "nothing to trash"
       }
       if (markOf(item) == null) out.push(id);
@@ -161,7 +161,8 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     ...provider,
     getList: scoped(live),
     getOne: getLive,
-    // A trashed item reads as absent through every way in (the contract: after delete, these reject).
+    // A trashed item reads as absent through getOne, getVersioned, update and updateMany (the
+    // contract: after delete, these reject or skip it). Conditional writes and upsert pass through.
     getVersioned: provider.getVersioned
       ? async (id: string) => {
           const found = await provider.getVersioned!(id);
@@ -169,9 +170,14 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
           return found;
         }
       : undefined,
+    // Read, then write: a delete landing between the two still lets this update through (the
+    // inner store's own conditional writes are the way to close that).
     async update(id, data) {
       await getLive(id);
       return provider.update(id, data);
+    },
+    async updateMany(ids, data) {
+      return provider.updateMany(await liveAmong(ids), data); // a trashed id is skipped, as a missing one
     },
     // updateIfVersion passes through: moving to the Trash is a write, so a version read before it conflicts.
     async delete(id) {

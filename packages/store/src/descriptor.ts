@@ -498,7 +498,9 @@ function scrubProviderErrors<P extends object>(provider: P, needles: readonly st
     const keys = new Set([...Object.keys(target), ...(target instanceof Error ? ['message', 'stack', 'cause', 'errors'] : [])]);
     for (const k of keys) {
       if (!(k in target)) continue;
-      if (k === 'name' && target instanceof Error) continue; // the error's type (NotFound, WriteConflict): kept, so callers can test it
+      // The error's type (NotFound, WriteConflict) is kept, so callers can test it; a name that is
+      // not a type name (built from a URL or a server's text) is scrubbed like the rest.
+      if (k === 'name' && target instanceof Error && /^[A-Za-z_$][\w$]{0,63}$/.test(String(target.name))) continue;
       try {
         const value = target[k];
         const scrubbed = scrub(value, depth + 1, seen);

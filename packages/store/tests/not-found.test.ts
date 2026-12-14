@@ -81,4 +81,28 @@ describe('NotFound', () => {
     const missing = createAuthAwareProvider({ local: { ...inner, upsert: undefined }, remote: () => null });
     await expect(missing.upsert!({ id: '2', name: 'b' })).resolves.toMatchObject({ id: '2' });
   });
+
+  it('over an adapter not on NotFound yet, withTrash still skips a missing id, and upsert still creates', async () => {
+    type Row = { id: string; name?: string; deletedAt?: string | null };
+    const inner = createInMemoryProvider<Row>([{ id: '1' }], { idField: 'id' });
+    const untyped: DataProvider<Row> = { ...inner, upsert: undefined, getOne: (id) => inner.getOne(id).catch(() => Promise.reject(new Error(`Item not found: ${id}`))) };
+    const t = withTrash(untyped);
+    await t.deleteMany(['1', 'gone']);
+    await expect(t.getOne('1')).rejects.toThrow();
+    const enoent: DataProvider<Row> = { ...inner, upsert: undefined, getOne: () => Promise.reject(Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' })) };
+    await expect(createAuthAwareProvider({ local: enoent, remote: () => null }).upsert!({ id: '7' })).resolves.toMatchObject({ id: '7' });
+    let created = 0;
+    const bucket: DataProvider<Row> = { ...inner, upsert: undefined, getOne: () => Promise.reject(new Error('Bucket not found: b')), create: (d) => { created++; return inner.create(d); } };
+    await expect(createAuthAwareProvider({ local: bucket, remote: () => null }).upsert!({ id: '8' })).rejects.toThrow('Bucket');
+    expect(created).toBe(0);
+  });
+
+  it('withTrash: updateMany skips a trashed id, as a missing one', async () => {
+    const t = withTrash(createInMemoryProvider([{ id: '1', name: 'a' }, { id: '2', name: 'b' }] as { id: string; name: string; deletedAt?: string | null }[], { idField: 'id' }));
+    await t.delete('1');
+    await t.updateMany(['1', '2'], { name: 'z' });
+    expect((await t.trashed.getOne('1')).name).toBe('a');
+    expect((await t.getOne('2')).name).toBe('z');
+  });
 });
+
