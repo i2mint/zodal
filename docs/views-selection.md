@@ -66,6 +66,15 @@ Each has a Zod schema (`QuerySchema`, `SelectionSchema`, `OrderingSchema`, `Memb
 
 - `withTrash(provider, { field, retentionDays, stamp, idOf })` (i2mint/zodal#156): delete becomes Move to Trash (a `deletedAt` mark in the provider's own storage). The live provider hides trashed items from `getList` and `getOne` (the DataProvider contract still holds); `moveToTrash`, `restore` and `purge` take ids or a `Selection`, so a bulk move and its Undo are one call each; `trashed` is the Trash as a provider (its delete purges); `trashView` is the system view; `emptyTrash` and `purgeExpired` delete for real. Capabilities report `softDelete: true`, so a UI knows Undo is available instead of a confirmation.
 
+### Selection state in a list (`@zodal/ui`, i2mint/zodal#155)
+
+`createCollectionStore` holds a core `Selection`, not a row-index map: `state.selection`, the shift-click `selectionAnchor`, and touch `selectMode`. Items are named by key (`collection.key.keyOf`, or the store's `key` option), so a selection survives a sort, a filter change, a new page and Back, and serialises into a URL.
+
+- Actions: `toggleSelected(id)` (sets the anchor), `selectRange(id, shown?)` (shift-click from the anchor; a second shift-click re-draws from the same anchor), `selectAllShown(shown?)`, `selectAllMatching(query?, expectedCount?)` (the query defaults to the store's `toQuery` of the current search and filters; the count to `totalCount`), `setSelectMode(on)` (leaving clears), `setSelection(selection)`, `clearSelection`, and `setRowSelection(record)` for a TanStack change.
+- Selectors: `getSelectedItems`, `getSelectedCount` ("all matching" counts the result set the person saw, plus and minus its exceptions), `getSelectionCheckState(shown?)` (`'none' | 'some' | 'all'`: `'some'` is the indeterminate header box), `getHiddenSelectedCount(shown?)` ("3 selected items are hidden by the filter"), `isAllMatching` (for the "All 340 matching selected, Clear" bar).
+- `rowSelection` stays in the state as a derived projection for TanStack Table, keyed by item key: give the table `getRowId` with the same key and write changes back with `setRowSelection`.
+- The pure functions behind both the store and `createSelectionSlice` are exported as `selectionState` (namespaced, since the core functions share their names).
+
 ### Declaring it: the `trash` affordance
 
 `affordances: { trash: true }` (or `{ field, retentionDays }`) on `defineCollection` says delete means Move to Trash. `resolveTrashAffordance(collection.affordances)` from `@zodal/core` returns `{ field, retentionDays? }` (or `null`), which is exactly what `withTrash` takes, so the schema and the data wrapper share one declaration; renderers use it to label the action Move to Trash, show the Trash view, and keep Remove for membership.

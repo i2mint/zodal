@@ -28,6 +28,12 @@ export interface BoundCollectionActions<T> {
   setGlobalFilter(filter: string): void;
   setPagination(pagination: CollectionState<T>['pagination']): void;
   setRowSelection(selection: Record<string, boolean>): void;
+  setSelection(selection: CollectionState<T>['selection']): void;
+  toggleSelected(id: string): void;
+  selectRange(id: string, shown?: readonly string[]): void;
+  selectAllShown(shown?: readonly string[]): void;
+  selectAllMatching(query?: import('@zodal/core').Query, expectedCount?: number): void;
+  setSelectMode(on: boolean): void;
   setColumnVisibility(visibility: Record<string, boolean>): void;
   setColumnOrder(order: string[]): void;
   setGrouping(grouping: string[]): void;
@@ -98,6 +104,24 @@ export function createZustandStoreSlice<T>(
     },
     setRowSelection(selection: Record<string, boolean>) {
       set((s: CollectionState<T>) => store.actions.setRowSelection(s, selection));
+    },
+    setSelection(selection: CollectionState<T>['selection']) {
+      set((s: CollectionState<T>) => store.actions.setSelection(s, selection));
+    },
+    toggleSelected(id: string) {
+      set((s: CollectionState<T>) => store.actions.toggleSelected(s, id));
+    },
+    selectRange(id: string, shown?: readonly string[]) {
+      set((s: CollectionState<T>) => store.actions.selectRange(s, id, shown));
+    },
+    selectAllShown(shown?: readonly string[]) {
+      set((s: CollectionState<T>) => store.actions.selectAllShown(s, shown));
+    },
+    selectAllMatching(query?: import('@zodal/core').Query, expectedCount?: number) {
+      set((s: CollectionState<T>) => store.actions.selectAllMatching(s, query, expectedCount));
+    },
+    setSelectMode(on: boolean) {
+      set((s: CollectionState<T>) => store.actions.setSelectMode(s, on));
     },
     setColumnVisibility(visibility: Record<string, boolean>) {
       set((s: CollectionState<T>) => store.actions.setColumnVisibility(s, visibility));

@@ -62,8 +62,8 @@ describe('createZustandStoreSlice', () => {
     expect(store.getState().globalFilter).toBe('alpha');
     expect(store.getState().pagination.pageIndex).toBe(0); // reset on filter
 
-    store.getState().setRowSelection({ '0': true, '2': true });
-    expect(store.getState().rowSelection).toEqual({ '0': true, '2': true });
+    store.getState().setRowSelection({ '1': true, '3': true }); // keyed by item key
+    expect(store.getState().rowSelection).toEqual({ '1': true, '3': true });
 
     store.getState().clearSelection();
     expect(store.getState().rowSelection).toEqual({});
@@ -75,7 +75,7 @@ describe('createZustandStoreSlice', () => {
 
     store.getState().setItems(sampleData, 3);
     store.getState().selectAll();
-    expect(store.getState().rowSelection).toEqual({ '0': true, '1': true, '2': true });
+    expect(store.getState().rowSelection).toEqual({ '1': true, '2': true, '3': true });
   });
 
   it('reset preserves items but clears UI state', () => {

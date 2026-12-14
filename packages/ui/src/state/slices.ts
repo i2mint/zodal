@@ -6,7 +6,9 @@
  * Use createCollectionStore() for the composed version.
  */
 
-import type { CollectionDefinition, PaginationConfig, SortingState, ColumnFilter, PaginationState } from '@zodal/core';
+import type { CollectionDefinition, PaginationConfig, SortingState, ColumnFilter, PaginationState, ItemId, Query, Selection } from '@zodal/core';
+import * as sel from './selection.js';
+import type { SelectionState, ShownContext } from './selection.js';
 
 // ============================================================================
 // Sorting Slice
@@ -137,41 +139,46 @@ export function createPaginationSlice(collection: CollectionDefinition<any>): Pa
 // Selection Slice
 // ============================================================================
 
-export interface SelectionSliceState {
-  rowSelection: Record<string, boolean>;
-}
+/** The selection slice's state: a core `Selection`, the range anchor, and touch select mode. */
+export type SelectionSliceState = SelectionState;
 
+/**
+ * The selection slice's actions. Those that depend on what is shown take a {@link ShownContext}:
+ * the shown ids in order, and `matches` while the selection is a query.
+ */
 export interface SelectionSliceActions {
-  setRowSelection(state: SelectionSliceState, selection: Record<string, boolean>): SelectionSliceState;
+  setSelection(state: SelectionSliceState, selection: Selection): SelectionSliceState;
+  toggleSelected(state: SelectionSliceState, id: ItemId, ctx?: Pick<ShownContext, 'matches'>): SelectionSliceState;
+  selectRange(state: SelectionSliceState, id: ItemId, ctx: ShownContext): SelectionSliceState;
+  selectAllShown(state: SelectionSliceState, ctx: ShownContext): SelectionSliceState;
+  selectAllMatching(state: SelectionSliceState, query: Query, expectedCount?: number): SelectionSliceState;
+  setSelectMode(state: SelectionSliceState, on: boolean): SelectionSliceState;
+  /** A TanStack `rowSelection` change, read back over the shown rows. */
+  setRowSelection(state: SelectionSliceState, rowSelection: Record<string, boolean>, ctx: ShownContext): SelectionSliceState;
   clearSelection(state: SelectionSliceState): SelectionSliceState;
-  toggleRow(state: SelectionSliceState, rowIndex: string): SelectionSliceState;
 }
 
 export interface SelectionSlice {
   initialState: SelectionSliceState;
   actions: SelectionSliceActions;
+  /** TanStack's `rowSelection` for the shown rows, keyed by item key (a derived projection). */
+  rowSelection(state: SelectionSliceState, ctx: ShownContext): Record<string, boolean>;
 }
 
 export function createSelectionSlice(_collection: CollectionDefinition<any>): SelectionSlice {
   return {
-    initialState: {
-      rowSelection: {},
-    },
+    initialState: sel.initialSelectionState(),
     actions: {
-      setRowSelection(state, selection) {
-        return { ...state, rowSelection: selection };
-      },
-      clearSelection(state) {
-        return { ...state, rowSelection: {} };
-      },
-      toggleRow(state, rowIndex) {
-        const current = state.rowSelection[rowIndex] ?? false;
-        return {
-          ...state,
-          rowSelection: { ...state.rowSelection, [rowIndex]: !current },
-        };
-      },
+      setSelection: sel.setSelection,
+      toggleSelected: (state, id, ctx) => sel.toggleSelected(state, id, ctx),
+      selectRange: sel.selectRange,
+      selectAllShown: sel.selectAllShown,
+      selectAllMatching: sel.selectAllMatching,
+      setSelectMode: sel.setSelectMode,
+      setRowSelection: sel.fromRowSelection,
+      clearSelection: sel.clearSelection,
     },
+    rowSelection: sel.toRowSelection,
   };
 }
 

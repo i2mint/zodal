@@ -119,27 +119,32 @@ describe('createPaginationSlice', () => {
 });
 
 describe('createSelectionSlice', () => {
-  it('initial state has empty selection', () => {
-    const collection = defineCollection(TestSchema);
-    const slice = createSelectionSlice(collection);
-    expect(slice.initialState.rowSelection).toEqual({});
+  const ctx = { shown: ['a', 'b', 'c'] };
+  it('initial state has an empty core selection', () => {
+    const slice = createSelectionSlice(defineCollection(TestSchema));
+    expect(slice.initialState).toEqual({ selection: { kind: 'ids', ids: [] }, selectionAnchor: null, selectMode: false });
   });
 
-  it('toggleRow toggles a row', () => {
-    const collection = defineCollection(TestSchema);
-    const slice = createSelectionSlice(collection);
-    let state = slice.actions.toggleRow(slice.initialState, '0');
-    expect(state.rowSelection['0']).toBe(true);
-    state = slice.actions.toggleRow(state, '0');
-    expect(state.rowSelection['0']).toBe(false);
+  it('toggleSelected toggles an item by key', () => {
+    const slice = createSelectionSlice(defineCollection(TestSchema));
+    let state = slice.actions.toggleSelected(slice.initialState, 'b');
+    expect(slice.rowSelection(state, ctx)).toEqual({ b: true });
+    state = slice.actions.toggleSelected(state, 'b');
+    expect(slice.rowSelection(state, ctx)).toEqual({});
+  });
+
+  it('setRowSelection reads a TanStack record back over the shown rows', () => {
+    const slice = createSelectionSlice(defineCollection(TestSchema));
+    let state = slice.actions.setSelection(slice.initialState, { kind: 'ids', ids: ['z'] });
+    state = slice.actions.setRowSelection(state, { a: true, c: true }, ctx);
+    expect(state.selection).toEqual({ kind: 'ids', ids: ['z', 'a', 'c'] }); // 'z' is not shown: kept
   });
 
   it('clearSelection empties selection', () => {
-    const collection = defineCollection(TestSchema);
-    const slice = createSelectionSlice(collection);
-    let state = slice.actions.setRowSelection(slice.initialState, { '0': true, '1': true });
+    const slice = createSelectionSlice(defineCollection(TestSchema));
+    let state = slice.actions.selectAllShown(slice.initialState, ctx);
     state = slice.actions.clearSelection(state);
-    expect(state.rowSelection).toEqual({});
+    expect(slice.rowSelection(state, ctx)).toEqual({});
   });
 });
 

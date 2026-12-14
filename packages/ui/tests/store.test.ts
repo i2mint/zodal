@@ -129,9 +129,11 @@ describe('store actions', () => {
     expect(state.pagination).toEqual({ pageIndex: 2, pageSize: 50 });
   });
 
-  it('setRowSelection updates selection', () => {
-    const state = store.actions.setRowSelection(store.initialState, { '0': true, '2': true });
-    expect(state.rowSelection).toEqual({ '0': true, '2': true });
+  it('setRowSelection reads a TanStack change, keyed by item key', () => {
+    let state = store.actions.setItems(store.initialState, sampleProjects);
+    state = store.actions.setRowSelection(state, { '1': true, '3': true });
+    expect(state.rowSelection).toEqual({ '1': true, '3': true });
+    expect(state.selection).toEqual({ kind: 'ids', ids: ['1', '3'] });
   });
 
   it('setColumnVisibility updates visibility', () => {
@@ -150,15 +152,17 @@ describe('store actions', () => {
   });
 
   it('clearSelection clears row selection', () => {
-    let state = store.actions.setRowSelection(store.initialState, { '0': true, '1': true });
+    let state = store.actions.setItems(store.initialState, sampleProjects);
+    state = store.actions.setRowSelection(state, { '1': true, '2': true });
     state = store.actions.clearSelection(state);
     expect(state.rowSelection).toEqual({});
+    expect(state.selection).toEqual({ kind: 'ids', ids: [] });
   });
 
   it('selectAll selects all items', () => {
     let state = store.actions.setItems(store.initialState, sampleProjects);
     state = store.actions.selectAll(state);
-    expect(state.rowSelection).toEqual({ '0': true, '1': true, '2': true });
+    expect(state.rowSelection).toEqual({ '1': true, '2': true, '3': true });
   });
 
   it('reset restores initial sort/filter/selection but preserves pageSize', () => {
@@ -166,7 +170,7 @@ describe('store actions', () => {
     state = store.actions.setItems(state, sampleProjects);
     state = store.actions.setSorting(state, [{ id: 'name', desc: true }]);
     state = store.actions.setGlobalFilter(state, 'test');
-    state = store.actions.setRowSelection(state, { '0': true });
+    state = store.actions.setRowSelection(state, { '1': true });
     state = store.actions.setPagination(state, { pageIndex: 3, pageSize: 50 });
 
     state = store.actions.reset(state);
@@ -174,6 +178,7 @@ describe('store actions', () => {
     expect(state.globalFilter).toBe('');
     expect(state.columnFilters).toEqual([]);
     expect(state.rowSelection).toEqual({});
+    expect(state.selection).toEqual({ kind: 'ids', ids: [] });
     expect(state.pagination.pageIndex).toBe(0);
     expect(state.pagination.pageSize).toBe(50); // preserved
     expect(state.items).toEqual(sampleProjects); // items preserved
@@ -198,14 +203,14 @@ describe('store selectors', () => {
 
   it('getSelectedItems returns selected items', () => {
     let state = store.actions.setItems(store.initialState, sampleProjects);
-    state = store.actions.setRowSelection(state, { '0': true, '2': true });
+    state = store.actions.setRowSelection(state, { '1': true, '3': true });
     const selected = store.selectors.getSelectedItems(state);
     expect(selected).toEqual([sampleProjects[0], sampleProjects[2]]);
   });
 
   it('getSelectedCount returns number of selected items', () => {
     let state = store.actions.setItems(store.initialState, sampleProjects);
-    state = store.actions.setRowSelection(state, { '0': true, '2': true });
+    state = store.actions.setRowSelection(state, { '1': true, '3': true });
     expect(store.selectors.getSelectedCount(state)).toBe(2);
   });
 
@@ -235,12 +240,12 @@ describe('store selectors', () => {
 
   it('isAllSelected returns false when partially selected', () => {
     let state = store.actions.setItems(store.initialState, sampleProjects);
-    state = store.actions.setRowSelection(state, { '0': true });
+    state = store.actions.setRowSelection(state, { '1': true });
     expect(store.selectors.isAllSelected(state)).toBe(false);
   });
 
   it('hasSelection returns true when items are selected', () => {
-    let state = store.actions.setRowSelection(store.initialState, { '0': true });
+    let state = store.actions.toggleSelected(store.initialState, '1');
     expect(store.selectors.hasSelection(state)).toBe(true);
   });
 

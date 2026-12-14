@@ -1,0 +1,167 @@
+/**
+ * The selection slice on core `Selection` (i2mint/zodal#155): toggle, range from an anchor, all
+ * shown, all matching with exceptions, select mode, and `rowSelection` as a derived projection.
+ */
+import { describe, it, expect } from 'vitest';
+import { z } from 'zod';
+import { defineCollection } from '@zodal/core';
+import { createCollectionStore } from '../src/state/store.js';
+import * as sel from '../src/state/selection.js';
+
+const Song = z.object({ id: z.string(), title: z.string(), genre: z.string() });
+type Song = z.infer<typeof Song>;
+const songs: Song[] = [
+  { id: 's1', title: 'Blue', genre: 'jazz' },
+  { id: 's2', title: 'Red', genre: 'rock' },
+  { id: 's3', title: 'Green', genre: 'jazz' },
+  { id: 's4', title: 'Gold', genre: 'jazz' },
+  { id: 's5', title: 'Grey', genre: 'rock' },
+];
+const jazz = { filter: { field: 'genre', operator: 'eq' as const, value: 'jazz' } };
+
+const setup = () => {
+  const store = createCollectionStore<Song>(defineCollection(Song));
+  return { store, state: store.actions.setItems(store.initialState, songs) };
+};
+
+describe('selection in createCollectionStore', () => {
+  it('toggles by key and sets the anchor', () => {
+    const { store, state } = setup();
+    const s = store.actions.toggleSelected(state, 's2');
+    expect(s.selection).toEqual({ kind: 'ids', ids: ['s2'] });
+    expect(s.selectionAnchor).toBe('s2');
+    expect(s.rowSelection).toEqual({ s2: true });
+  });
+
+  it('shift-click selects the range from the anchor, in shown order; a second one re-draws from the same anchor', () => {
+    const { store, state } = setup();
+    let s = store.actions.toggleSelected(state, 's2');
+    s = store.actions.selectRange(s, 's4');
+    expect(store.selectors.getSelectedItems(s).map((x) => x.id)).toEqual(['s2', 's3', 's4']);
+    expect(s.selectionAnchor).toBe('s2');
+    // A range from an unselected anchor unselects.
+    s = store.actions.toggleSelected(s, 's3'); // anchor s3, now unselected
+    s = store.actions.selectRange(s, 's4');
+    expect(store.selectors.getSelectedItems(s).map((x) => x.id)).toEqual(['s2']);
+  });
+
+  it('a range with no anchor toggles the item', () => {
+    const { store, state } = setup();
+    const s = store.actions.selectRange(state, 's3');
+    expect(s.selection).toEqual({ kind: 'ids', ids: ['s3'] });
+    expect(s.selectionAnchor).toBe('s3');
+  });
+
+  it('all matching: a query with exceptions, the header state, the count and the hidden count', () => {
+    const { store, state } = setup();
+    let s = store.actions.selectAllMatching(state, jazz, 3);
+    expect(store.selectors.isAllMatching(s)).toBe(true);
+    expect(s.rowSelection).toEqual({ s1: true, s3: true, s4: true });
+    expect(store.selectors.getSelectionCheckState(s)).toBe('some');
+    expect(store.selectors.getSelectedCount(s)).toBe(3);
+
+    s = store.actions.toggleSelected(s, 's3'); // except this one
+    s = store.actions.toggleSelected(s, 's2'); // and this one too
+    expect(s.selection).toMatchObject({ kind: 'query', exclude: ['s3'], include: ['s2'] });
+    expect(s.rowSelection).toEqual({ s1: true, s2: true, s4: true });
+    expect(store.selectors.getSelectedCount(s)).toBe(3); // 3 matching - 1 + 1
+
+    // Only s1 and s2 shown: two selected items are hidden.
+    expect(store.selectors.getHiddenSelectedCount(s, ['s1', 's2'])).toBe(1);
+    expect(store.selectors.getHiddenSelectedCount(s, ['s2', 's5'])).toBe(2);
+    expect(store.selectors.getSelectionCheckState(s, ['s1', 's2'])).toBe('all');
+  });
+
+  it('all matching counts the whole result set (totalCount) when the provider pages', () => {
+    const { store } = setup();
+    let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 340);
+    s = store.actions.setGlobalFilter(s, 'g');
+    s = store.actions.selectAllMatching(s);
+    expect(s.selection).toEqual({ kind: 'query', query: { search: 'g' }, expectedCount: 340 });
+    expect(store.selectors.getSelectedCount(s)).toBe(340);
+  });
+
+  it('all matching from column filters needs a toQuery (no silent wrong query)', () => {
+    const { store, state } = setup();
+    const s = store.actions.setColumnFilters(state, [{ id: 'genre', value: ['jazz'] }]);
+    expect(() => store.actions.selectAllMatching(s)).toThrow(/toQuery/);
+    const store2 = createCollectionStore<Song>(defineCollection(Song), {
+      toQuery: (st) => ({ filter: { field: 'genre', operator: 'in', value: st.columnFilters[0]!.value as string[] } }),
+    });
+    const s2 = store2.actions.selectAllMatching(store2.actions.setColumnFilters(store2.actions.setItems(store2.initialState, songs), [{ id: 'genre', value: ['jazz'] }]));
+    expect(s2.rowSelection).toEqual({ s1: true, s3: true, s4: true });
+  });
+
+  it('the selection survives a filter change and a new page of items', () => {
+    const { store, state } = setup();
+    let s = store.actions.toggleSelected(state, 's1');
+    s = store.actions.setGlobalFilter(s, 'zzz');
+    s = store.actions.setItems(s, songs.slice(2)); // s1 no longer loaded
+    expect(s.selection).toEqual({ kind: 'ids', ids: ['s1'] });
+    expect(s.rowSelection).toEqual({});
+    expect(store.selectors.getHiddenSelectedCount(s)).toBe(1);
+    s = store.actions.setItems(s, songs);
+    expect(s.rowSelection).toEqual({ s1: true });
+  });
+
+  it('setRowSelection changes only the loaded rows', () => {
+    const { store } = setup();
+    let s = store.actions.setItems(store.initialState, songs.slice(0, 2));
+    s = store.actions.setSelection(s, { kind: 'ids', ids: ['s5'] });
+    s = store.actions.setRowSelection(s, { s1: true });
+    expect(s.selection).toEqual({ kind: 'ids', ids: ['s5', 's1'] });
+  });
+
+  it('select all shown keeps what is selected elsewhere; the header box reads all', () => {
+    const { store, state } = setup();
+    let s = store.actions.setSelection(state, { kind: 'ids', ids: ['x9'] });
+    s = store.actions.selectAllShown(s, ['s1', 's2']);
+    expect(s.selection).toEqual({ kind: 'ids', ids: ['x9', 's1', 's2'] });
+    expect(store.selectors.getSelectionCheckState(s, ['s1', 's2'])).toBe('all');
+    expect(store.selectors.getSelectionCheckState(s)).toBe('some');
+    expect(store.selectors.getSelectionCheckState(state)).toBe('none');
+  });
+
+  it('select mode: entering keeps the selection, leaving clears it', () => {
+    const { store, state } = setup();
+    let s = store.actions.setSelectMode(state, true);
+    s = store.actions.toggleSelected(s, 's1');
+    expect(s.selectMode).toBe(true);
+    s = store.actions.setSelectMode(s, false);
+    expect(s.selectMode).toBe(false);
+    expect(store.selectors.hasSelection(s)).toBe(false);
+    expect(s.rowSelection).toEqual({});
+  });
+
+  it('keys items by the collection key, or by a key option', () => {
+    const Track = z.object({ path: z.string(), title: z.string() });
+    const tracks = [{ path: 'a.mp3', title: 'A' }, { path: 'b.mp3', title: 'B' }];
+    const byIdField = createCollectionStore<z.infer<typeof Track>>(defineCollection(Track, { idField: 'path' }));
+    let s = byIdField.actions.selectAll(byIdField.actions.setItems(byIdField.initialState, tracks));
+    expect(s.rowSelection).toEqual({ 'a.mp3': true, 'b.mp3': true });
+
+    const byOption = createCollectionStore<z.infer<typeof Track>>(defineCollection(Track), { key: (t) => t.title });
+    s = byOption.actions.toggleSelected(byOption.actions.setItems(byOption.initialState, tracks), 'B');
+    expect(byOption.selectors.getSelectedItems(s)).toEqual([tracks[1]]);
+  });
+});
+
+describe('selection functions', () => {
+  it('fromRowSelection unselects a shown row that the record leaves out', () => {
+    const s0 = sel.setSelection(sel.initialSelectionState(), { kind: 'ids', ids: ['a', 'b'] });
+    const s = sel.fromRowSelection(s0, { b: true }, { shown: ['a', 'b'] });
+    expect(s.selection).toEqual({ kind: 'ids', ids: ['b'] });
+  });
+
+  it('a query selection without matches is refused with a hint (the core rule)', () => {
+    const s0 = sel.selectAllMatching(sel.initialSelectionState(), jazz);
+    expect(() => sel.toggleSelected(s0, 's1')).toThrow(/queryMatcher/);
+  });
+
+  it('selectedCount of a query with no expected count falls back to the total, then to the shown matches', () => {
+    const s = sel.selectAllMatching(sel.initialSelectionState(), jazz);
+    const matches = (id: string) => id === 'a';
+    expect(sel.selectedCount(s, { shown: ['a', 'b'], matches, total: 12 })).toBe(12);
+    expect(sel.selectedCount(s, { shown: ['a', 'b'], matches })).toBe(1);
+  });
+});
