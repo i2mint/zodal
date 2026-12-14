@@ -20,7 +20,7 @@ import type {
 } from '@zodal/core';
 import { FILTER_OPERATORS, forgetSelected, jsonEqual, queryMatcher, selectionPredicate } from '@zodal/core';
 import { availableViews, initialView } from '../generators/view-config.js';
-import { FEEDBACK_MS } from '../feedback.js';
+import { FEEDBACK_MS } from '../logic/feedback.js';
 import * as sel from './selection.js';
 import type { RowSelectionUpdate, SelectionCheckState, SelectionState, ShownContext } from './selection.js';
 

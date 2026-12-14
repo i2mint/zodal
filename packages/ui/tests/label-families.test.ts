@@ -19,6 +19,7 @@ import {
   isHidden,
   labelInFamily,
   labelSchemeProblems,
+  withLabelName,
   labelViews,
   removeLabel,
   resolveCustomLabel,
@@ -146,6 +147,36 @@ describe('labels a person types', () => {
     const inUse = ['saved/wait-for-bob', 'urgent', 'copied', 'archive/done'];
     expect(familyOptions(S, 'saved', inUse).map(l => l.id)).toEqual(['saved/pinned', 'saved/follow-up', 'saved/wait-for-bob']);
     expect(freeLabelOptions(S, inUse).map(l => l.id)).toEqual(['urgent']);
+  });
+  it('keep the name as typed once kept with withLabelName (i2mint/zodal#179)', () => {
+    const typed = resolveCustomLabel(S, 'Wait for Bob (Q3)', 'saved');
+    expect(typed).toEqual({ ok: true, id: 'saved/wait-for-bob-q3', name: 'Wait for Bob (Q3)' });
+    if (!typed.ok) return;
+    const named = withLabelName(S, typed.id, typed.name);
+    expect(named.names).toEqual({ 'saved/wait-for-bob-q3': 'Wait for Bob (Q3)' });
+    expect(S.names).toBeUndefined(); // the frozen default is left alone
+    expect(describeLabel(named, 'saved/wait-for-bob-q3')).toEqual({ id: 'saved/wait-for-bob-q3', name: 'Wait for Bob (Q3)' });
+    expect(familyOptions(named, 'saved', ['saved/wait-for-bob-q3']).at(-1)?.name).toBe('Wait for Bob (Q3)');
+    // Typing it again, in other casing, gives back the label under its kept name.
+    expect(resolveCustomLabel(named, 'wait for bob q3', 'saved')).toEqual({ ok: true, id: 'saved/wait-for-bob-q3', name: 'Wait for Bob (Q3)' });
+    const free = withLabelName(named, 'urgent', '  URGENT ');
+    expect(describeLabel(free, 'urgent').name).toBe('URGENT');
+    expect(freeLabelOptions(free, ['urgent'])[0]?.name).toBe('URGENT');
+  });
+
+  it('withLabelName leaves the scheme as it is when there is nothing to keep', () => {
+    expect(withLabelName(S, 'archive/done', 'All done')).toBe(S); // the scheme names its own labels
+    expect(withLabelName(S, 'archive', 'Bin')).toBe(S);
+    expect(withLabelName(S, 'copied', 'Copied!')).toBe(S);
+    expect(withLabelName(S, 'urgent', '   ')).toBe(S);
+    const once = withLabelName(S, 'urgent', 'Urgent!');
+    expect(withLabelName(once, 'urgent', 'Urgent!')).toBe(once);
+    expect(withLabelName(once, 'urgent', 'URGENT').names).toEqual({ urgent: 'URGENT' });
+  });
+
+  it('a scheme\'s names must be non-empty strings', () => {
+    expect(labelSchemeProblems({ ...S, names: { urgent: '' } })).toEqual(['the name of label "urgent" must be a non-empty string']);
+    expect(labelSchemeProblems({ ...S, names: { urgent: 'Urgent' } })).toEqual([]);
   });
 });
 

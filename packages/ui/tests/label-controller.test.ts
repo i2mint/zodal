@@ -143,3 +143,54 @@ describe('slugs', () => {
     expect(resolveCustomLabel({ families: [], reserved: ['asks'] }, 'Asks')).toEqual({ ok: false, reason: 'reserved' });
   });
 });
+
+describe('typed label names (i2mint/zodal#179)', () => {
+  it('nameLabel keeps the name, replaces the scheme, and saves the names', async () => {
+    const saved: Record<string, string>[] = [];
+    const c = createLabelController({ saveNames: names => { saved.push({ ...names }); } });
+    const before = c.scheme;
+    expect(c.nameLabel('urgent', 'URGENT!')).toBe(true);
+    expect(c.scheme).not.toBe(before);
+    expect(c.scheme.names).toEqual({ urgent: 'URGENT!' });
+    expect(saved).toEqual([{ urgent: 'URGENT!' }]);
+    expect(c.nameLabel('urgent', 'URGENT!')).toBe(false); // nothing new: no save
+    expect(c.nameLabel('archive/done', 'All done')).toBe(false); // the scheme names its own
+    expect(saved).toHaveLength(1);
+    const changed = c.apply('a', 'urgent');
+    expect(changed?.message).toContain('URGENT!');
+  });
+
+  it('starts from the names the host stored, and says when saving them fails', async () => {
+    const announce = vi.fn();
+    const c = createLabelController({
+      scheme: { ...S, names: { 'saved/wait-for-bob': 'Wait for Bob' } },
+      saveNames: () => Promise.reject(new Error('offline')),
+      announce,
+    });
+    expect(resolveCustomLabel(c.scheme, 'wait for bob', 'saved')).toEqual({ ok: true, id: 'saved/wait-for-bob', name: 'Wait for Bob' });
+    c.nameLabel('urgent', 'Urgent');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(announce).toHaveBeenCalledWith("Could not save the label's name");
+    expect(c.scheme.names).toEqual({ 'saved/wait-for-bob': 'Wait for Bob', urgent: 'Urgent' }); // still shown
+
+    const thrower = createLabelController({ saveNames: () => { throw new Error('no'); }, announce });
+    expect(thrower.nameLabel('x', 'X')).toBe(true);
+    expect(announce).toHaveBeenLastCalledWith("Could not save the label's name");
+  });
+
+  it('refuses a scheme whose names are not strings', () => {
+    expect(() => createLabelController({ scheme: { ...S, names: { x: '' } } })).toThrow(/name of label "x"/);
+  });
+});
+
+describe('action feedback on the logic entry (i2mint/zodal#179)', () => {
+  it('is the same as the root entry\'s', async () => {
+    const logic = await import('../src/logic.js');
+    const root = await import('../src/index.js');
+    expect(logic.FEEDBACK_MS).toBe(root.FEEDBACK_MS);
+    expect(logic.createActionFeedback).toBe(root.createActionFeedback);
+    expect(logic.isCommandFailure({ ok: false, error: {} })).toBe(true);
+    expect(logic.feedbackFor(50)).toBe(root.feedbackFor(50));
+  });
+});

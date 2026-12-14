@@ -411,7 +411,7 @@ Each part of the design has a precedent in zodal's code, so the proposal adds at
 - Neither depends on lucide, Radix or cmdk.
 
 **Feedback rules apply to the new button like any pressable**
-- `FEEDBACK_MS` in `packages/ui/src/feedback.ts`, and `usePress` in `zodal-ui-shadcn`.
+- `FEEDBACK_MS` in `packages/ui/src/logic/feedback.ts`, and `usePress` in `zodal-ui-shadcn`.
 
 ### 6.2 (a) The affordances
 

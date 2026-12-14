@@ -21,7 +21,7 @@ The question: where should the principle live so that every element built with z
 
 All four, each doing the job it is good at, with the code default as the load-bearing one.
 
-1. **One headless state machine and one set of numbers, in `@zodal/ui`** (`src/feedback.ts`):
+1. **One headless state machine and one set of numbers, in `@zodal/ui`** (`src/logic/feedback.ts`, also on the zod-free `@zodal/ui/logic` entry):
    - `FEEDBACK_MS = { instant: 100, indicator: 400, flow: 1000, attention: 10000 }`: the limits, stated once.
    - `feedbackFor(expectedMs)`: the ladder, from `'none'` through `'pending'`, `'indicator'`, `'skeleton'` and `'progress'` to `'background'`.
    - `createActionFeedback(action, options)`:
