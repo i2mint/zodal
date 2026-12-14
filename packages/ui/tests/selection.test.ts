@@ -187,6 +187,51 @@ describe('selection: review fixes', () => {
     expect(s.rowSelection).toEqual({}); // Red does not contain 'g'
   });
 
+  it('the provider\'s answer is plain state: a second store over the same state reads it too', () => {
+    const one = createCollectionStore<Song>(defineCollection(Song));
+    let s = one.actions.setItems(one.initialState, songs.slice(0, 2), 2, { query: { search: 'fuzzy' } });
+    s = one.actions.selectAllMatching(s, { search: 'fuzzy' });
+    const two = createCollectionStore<Song>(defineCollection(Song));
+    const copy = JSON.parse(JSON.stringify(s));
+    expect(two.selectors.getSelectedItems(copy).map((x) => x.id)).toEqual(['s1', 's2']);
+    expect(two.selectors.getSelectionCheckState(copy)).toBe('all');
+  });
+
+  it('an explicit query equal to the answered one gets the provider\'s count', () => {
+    const { store } = setup();
+    let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 300, { query: { search: 'a' } });
+    s = store.actions.selectAllMatching(s, { search: 'a' });
+    expect(s.selection).toMatchObject({ expectedCount: 300 });
+    expect(store.selectors.getSelectedCount(s)).toBe(300);
+    expect(store.selectors.getHiddenSelectedCount(s)).toBe(298);
+  });
+
+  it('a local edit of an answered row leaves the count, and a non-matching new row does not join it', () => {
+    const { store } = setup();
+    let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 40, { query: { search: 'fuzzy' } });
+    s = store.actions.setSelection(s, { kind: 'query', query: { search: 'fuzzy' } }); // no count, e.g. from the URL
+    expect(store.selectors.getSelectedCount(s)).toBe(40);
+    s = store.actions.replaceItems(s, [...s.items, { id: 's9', title: 'New', genre: 'pop' }], 41);
+    expect(store.selectors.getSelectedCount(s)).toBe(40);
+    expect(s.rowSelection).toEqual({ s1: true, s2: true });
+  });
+
+  it('a filter operator the browser does not know matches nothing locally (never everything)', () => {
+    const { store } = setup();
+    const query = { filter: { field: 'title', operator: 'fullText', value: 'x' } } as never;
+    let s = store.actions.setItems(store.initialState, songs.slice(0, 1), 1, { query });
+    s = store.actions.selectAllMatching(s, query);
+    s = store.actions.replaceItems(s, [...s.items, songs[1]!]);
+    expect(s.rowSelection).toEqual({ s1: true });
+  });
+
+  it('a custom evaluator runs only for rows the provider did not vouch for', () => {
+    const store = createCollectionStore<Song>(defineCollection(Song), { evaluate: () => { throw new Error('server-only search'); } });
+    let s = store.actions.setItems(store.initialState, songs.slice(0, 2), 2, { query: { search: 'fuzzy' } });
+    s = store.actions.selectAllMatching(s, { search: 'fuzzy' });
+    expect(s.rowSelection).toEqual({ s1: true, s2: true });
+  });
+
   it('a client-side search: "all matching" counts what matches, not every loaded item', () => {
     const { store, state } = setup(); // 5 songs loaded, no provider query recorded
     let s = store.actions.setGlobalFilter(state, 'gr'); // Green, Grey
@@ -203,7 +248,7 @@ describe('selection: review fixes', () => {
     s = store.actions.selectAllMatching(s);
     expect(s.rowSelection).toEqual({ s1: true, s2: true }); // vouched for by the provider
     // A local edit replaces s1 with a new object; a new row s9 appears: neither contains 'fuzzy'.
-    s = store.actions.syncSelection({ ...s, items: [{ ...songs[0]!, title: 'Changed' }, songs[1]!, { id: 's9', title: 'New', genre: 'pop' }] });
+    s = store.actions.replaceItems(s, [{ ...songs[0]!, title: 'Changed' }, songs[1]!, { id: 's9', title: 'New', genre: 'pop' }]);
     expect(s.rowSelection).toEqual({ s2: true });
   });
 

@@ -214,13 +214,37 @@ describe('createZustandStoreSlice: selection', () => {
     const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider));
     store.getState().setGlobalFilter('zzz');
     await store.getState().fetchData!();
-    expect(store.getState().itemsQuery).toEqual({ search: 'zzz' });
+    expect(store.getState().itemsAnswer).toMatchObject({ query: { search: 'zzz' }, keys: ['1', '2', '3'], total: 3 });
     store.getState().selectAllMatching();
     expect(store.getState().rowSelection).toEqual({ '1': true, '2': true, '3': true });
     expect(store.getState().selection).toMatchObject({ expectedCount: 3 });
     // A fetch whose params drop the search records what was actually sent.
     await store.getState().fetchData!({ search: undefined });
-    expect(store.getState().itemsQuery).toEqual({});
+    expect(store.getState().itemsAnswer?.query).toEqual({});
+  });
+
+  it('a create pending during a fetch is not counted as the answer (the provider\'s count is)', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    let release!: () => void;
+    const slow = { ...provider, create: (d: any) => new Promise<any>((r) => { release = () => r(provider.create(d)); }) };
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), slow, { mode: 'optimistic' }));
+    const pending = store.getState().createItem!({ id: '9', name: 'Zed', status: 'active', priority: 1 });
+    store.getState().setGlobalFilter('Alp');
+    await store.getState().fetchData!();
+    store.getState().selectAllMatching();
+    expect(store.getState().selection).toMatchObject({ expectedCount: 1 });
+    expect(store.getState().rowSelection).toEqual({ '1': true });
+    release();
+    await pending;
+  });
+
+  it('exposes the pure store, so its selectors read the slice\'s state', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider));
+    await store.getState().fetchData!();
+    store.getState().selectAllMatching();
+    const { collectionStore } = store.getState();
+    expect(collectionStore.selectors.getSelectedItems(store.getState()).map((x) => x.id)).toEqual(['1', '2', '3']);
   });
 
   it('an optimistic create under "all matching" is evaluated, not taken as a match', async () => {

@@ -93,6 +93,8 @@ export type {
   CollectionActions,
   CollectionStore,
   CollectionStoreOptions,
+  ItemsAnswer,
+  ItemsSource,
 } from './state/store.js';
 
 // Selection state on the core Selection (zodal#155): pure (state, ...) → state functions that the

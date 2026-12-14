@@ -15,8 +15,10 @@ import type {
   ItemId,
   Query,
   Selection,
+  FilterCondition,
+  FilterExpression,
 } from '@zodal/core';
-import { forgetSelected, jsonEqual, queryMatcher, selectionPredicate } from '@zodal/core';
+import { FILTER_OPERATORS, forgetSelected, jsonEqual, queryMatcher, selectionPredicate } from '@zodal/core';
 import { availableViews, initialView } from '../generators/view-config.js';
 import { FEEDBACK_MS } from '../feedback.js';
 import * as sel from './selection.js';
@@ -55,6 +57,25 @@ function settledStatus(state: Pick<CollectionState<unknown>, 'error' | 'items'>)
   return state.items.length ? 'ready' : 'empty';
 }
 
+/** What a provider answered for the loaded items (see `CollectionState.itemsAnswer`). */
+export interface ItemsAnswer {
+  /** The query it ran. */
+  query: Query;
+  /** The keys of the rows it returned that are still shown as it returned them. */
+  keys: ItemId[];
+  /** Its count of matches, less the rows it returned that were changed or removed here since. */
+  total: number;
+}
+
+/** What `setItems` is told a provider answered. */
+export interface ItemsSource<T> {
+  query: Query;
+  /** The rows it returned (default: the items). */
+  rows?: readonly T[];
+  /** Its count of matches (default: the total given to `setItems`). */
+  total?: number;
+}
+
 /**
  * The full state shape for a collection UI.
  * Compatible with TanStack Table's state model.
@@ -83,13 +104,15 @@ export interface CollectionState<T> extends SelectionState {
    */
   rowSelection: Record<string, boolean>;
   /**
-   * The query the loaded `items` are the result of, when a provider ran it (`setItems`' fourth
-   * argument; the zustand slice's `fetchData` sets it). While "all matching" selects this same
-   * query, the rows the provider returned for it count as matching, whatever the browser's
-   * evaluator would say (a row changed or added locally since is evaluated), and `totalCount` is
-   * its count.
+   * What a provider answered for the loaded `items` (`setItems`' fourth argument; the zustand
+   * slice's `fetchData` sets it): the query it ran, the keys of the rows it returned that are still
+   * shown as it returned them, and its count of matches, less the rows changed or removed here
+   * since. While "all matching" selects this same query, those rows count as matching whatever the
+   * browser's evaluator would say (a ranked or fuzzy search it cannot redo), and the count is the
+   * provider's; a row added or changed locally since is judged by the evaluator until the next fetch.
+   * Plain data, so a second store over the same state, or a state saved and restored, reads it too.
    */
-  itemsQuery?: Query;
+  itemsAnswer?: ItemsAnswer;
   columnVisibility: Record<string, boolean>;
   columnOrder: string[];
   grouping: string[];
@@ -117,11 +140,18 @@ export interface CollectionState<T> extends SelectionState {
  */
 export interface CollectionActions<T> {
   /**
-   * The loaded items. `source`: the query a provider ran to get them, and the rows it returned
+   * The loaded items. `source`: what a provider answered — the query it ran, the rows it returned
    * (default: `items`; pass the provider's own rows when `items` also holds local ones, such as
-   * unconfirmed mutations). See `itemsQuery`.
+   * unconfirmed mutations) and its count (default: `total`). See `itemsAnswer`. A host that pages
+   * should pass it, or "all matching" is counted from the loaded page only.
    */
-  setItems(state: CollectionState<T>, items: T[], total?: number, source?: { query: Query; rows?: readonly T[] }): CollectionState<T>;
+  setItems(state: CollectionState<T>, items: T[], total?: number, source?: ItemsSource<T>): CollectionState<T>;
+  /**
+   * Change the loaded items locally (an edit, a create, a removal not yet fetched again): a row
+   * the provider returned that is changed or gone stops counting as its answer, and the selection
+   * is re-derived. The zustand slice routes the mutation overlays through it.
+   */
+  replaceItems(state: CollectionState<T>, items: T[], total?: number): CollectionState<T>;
   setSorting(state: CollectionState<T>, sorting: SortingState[]): CollectionState<T>;
   setColumnFilters(state: CollectionState<T>, filters: ColumnFilter[]): CollectionState<T>;
   setGlobalFilter(state: CollectionState<T>, filter: string): CollectionState<T>;
@@ -150,8 +180,8 @@ export interface CollectionActions<T> {
   /** Enter or leave touch select mode; leaving clears the selection. */
   setSelectMode(state: CollectionState<T>, on: boolean): CollectionState<T>;
   /**
-   * Re-derive `rowSelection` and drop selected ids that are gone: for code that changes `items`
-   * without `setItems` (the mutation overlays do this through the zustand slice).
+   * Re-derive `rowSelection` and drop `removedIds` from the selection. To change `items`, use
+   * `replaceItems` (or `setItems`), which keep `itemsAnswer` true.
    */
   syncSelection(state: CollectionState<T>, removedIds?: readonly ItemId[]): CollectionState<T>;
   setColumnVisibility(state: CollectionState<T>, visibility: Record<string, boolean>): CollectionState<T>;
@@ -229,18 +259,24 @@ export function createCollectionStore<T>(
     return `#${index}`;
   };
   const keysOf = (items: readonly T[]): ItemId[] => items.map(keyAt);
-  /** The query a provider returned each row for (rows by identity: a changed row is a new object). */
-  const returnedFor = new WeakMap<object, Query>();
-  /** Whether the loaded items are the provider's answer to this query. */
-  const answers = (state: CollectionState<T>, query: Query) => state.itemsQuery !== undefined && jsonEqual(query, state.itemsQuery);
-  /** The last query matcher built, reused while the items and the query are the same objects. */
+  /** The provider's answer, when the loaded items are its answer to this query. */
+  const answerFor = (state: CollectionState<T>, query: Query): ItemsAnswer | undefined =>
+    state.itemsAnswer && jsonEqual(query, state.itemsAnswer.query) ? state.itemsAnswer : undefined;
+  /**
+   * The browser's judgement of a query over the loaded items, built on first use and reused while
+   * the items and the query are the same objects. A filter operator the core evaluator does not
+   * know matches nothing here (never everything), unless an `evaluate` option knows it.
+   */
   let memo: { items: readonly T[]; query: Query; matches: (id: ItemId) => boolean } | undefined;
-  const matcher = (query: Query, items: readonly T[]) => {
+  const matcher = (query: Query, items: readonly T[]) => (id: ItemId): boolean => {
     if (memo?.items !== items || memo.query !== query) {
       const keys = new Map(items.map((item, i) => [item, keyAt(item, i)]));
-      memo = { items, query, matches: queryMatcher(query, items, { idOf: (item) => keys.get(item) ?? keyAt(item, -1), ...(options.evaluate ? { evaluate: options.evaluate } : {}) }) };
+      const matches = !options.evaluate && usesUnknownOperator(query.filter)
+        ? () => false
+        : queryMatcher(query, items, { idOf: (item) => keys.get(item) ?? keyAt(item, -1), ...(options.evaluate ? { evaluate: options.evaluate } : {}) });
+      memo = { items, query, matches };
     }
-    return memo.matches;
+    return memo.matches(id);
   };
   /** What the person sees, for the selection functions. */
   const shownOf = (state: CollectionState<T>, shown?: readonly ItemId[]): ShownContext & { total?: number } => {
@@ -248,14 +284,14 @@ export function createCollectionStore<T>(
     const keys = shown ?? keysOf(state.items);
     if (s.kind !== 'query') return { shown: keys };
     const evaluated = matcher(s.query, state.items);
-    if (!answers(state, s.query)) return { shown: keys, matches: evaluated };
-    // The provider ran this very query: the rows it returned for it are matches, as it said; a row
-    // made or changed here since is a new object, and the evaluator decides.
-    const vouched = new Set<ItemId>();
-    state.items.forEach((item, i) => {
-      if (item && typeof item === 'object' && jsonEqual(returnedFor.get(item as object), s.query)) vouched.add(keyAt(item, i));
-    });
-    return { shown: keys, matches: (id) => vouched.has(id) || evaluated(id), total: state.totalCount };
+    const answer = answerFor(state, s.query);
+    if (!answer) return { shown: keys, matches: evaluated };
+    // The provider ran this very query: the rows it returned are matches, as it said, and its count
+    // holds; a row made or changed here since is judged by the evaluator, and counted if it matches.
+    const vouched = new Set(answer.keys);
+    const matches = (id: ItemId) => vouched.has(id) || evaluated(id);
+    const added = keysOf(state.items).filter((id) => !vouched.has(id) && evaluated(id)).length;
+    return { shown: keys, matches, total: answer.total + added };
   };
   /** The state with `rowSelection` re-derived from `selection` over the loaded items. */
   const derive = (state: CollectionState<T>): CollectionState<T> => ({ ...state, rowSelection: sel.toRowSelection(state, shownOf(state)) });
@@ -298,8 +334,27 @@ export function createCollectionStore<T>(
   // Pure action functions (state, args) → newState
   const actions: CollectionActions<T> = {
     setItems(state, items, total, source) {
-      if (source) for (const row of source.rows ?? items) if (row && typeof row === 'object') returnedFor.set(row as object, source.query);
-      return derive({ ...state, items, totalCount: total ?? items.length, itemsQuery: source?.query });
+      const totalCount = total ?? items.length;
+      let itemsAnswer: ItemsAnswer | undefined;
+      if (source) {
+        const rows = source.rows ?? items;
+        const present = new Set<unknown>(items);
+        const keys = items.flatMap((item, i) => (present.has(item) && rows.includes(item) ? [keyAt(item, i)] : []));
+        // The rows it returned that are not shown as returned (replaced or hidden locally) leave its count.
+        const missing = rows.filter((row) => !present.has(row)).length;
+        itemsAnswer = { query: source.query, keys, total: Math.max(0, (source.total ?? totalCount) - missing) };
+      }
+      return derive({ ...state, items, totalCount, itemsAnswer });
+    },
+    replaceItems(state, items, total) {
+      let itemsAnswer = state.itemsAnswer;
+      if (itemsAnswer) {
+        const before = new Map(state.items.map((item, i) => [keyAt(item, i), item]));
+        const after = new Map(items.map((item, i) => [keyAt(item, i), item]));
+        const keys = itemsAnswer.keys.filter((id) => before.get(id) !== undefined && after.get(id) === before.get(id));
+        itemsAnswer = { ...itemsAnswer, keys, total: Math.max(0, itemsAnswer.total - (itemsAnswer.keys.length - keys.length)) };
+      }
+      return derive({ ...state, items, totalCount: total ?? state.totalCount, itemsAnswer });
     },
     setSorting(state, sorting) {
       return { ...state, sorting };
@@ -333,8 +388,9 @@ export function createCollectionStore<T>(
     },
     selectAllMatching(state, query, expectedCount) {
       const q = query ?? toQuery(state);
-      // `totalCount` is this query's count only when the loaded items are its answer.
-      return derive(sel.selectAllMatching(state, q, expectedCount ?? (answers(state, q) ? state.totalCount : undefined)));
+      // The provider's count, when the loaded items are its answer to this query; otherwise none.
+      const count = answerFor(state, q) ? shownOf({ ...state, selection: { kind: 'query', query: q } }).total : undefined;
+      return derive(sel.selectAllMatching(state, q, expectedCount ?? count));
     },
     setSelectMode(state, on) {
       return derive(sel.setSelectMode(state, on));
@@ -453,10 +509,19 @@ export interface CollectionStoreOptions<T> {
   toQuery?: (state: CollectionState<T>) => Query;
   /**
    * How a query selection's query runs over the loaded items, to tell which rows it covers, when
-   * they are not the result of that query (see `itemsQuery`). Default: the core evaluator; pass
+   * they are not the provider's answer to that query (see `itemsAnswer`). Default: the core evaluator; pass
    * one for a ranked or custom query language.
    */
   evaluate?: (items: readonly T[], query: Query) => readonly T[];
+}
+
+/** Whether a filter uses an operator the core evaluator does not know (it would match everything). */
+function usesUnknownOperator(filter: FilterExpression | undefined): boolean {
+  if (!filter) return false;
+  if ('and' in filter) return filter.and.some(usesUnknownOperator);
+  if ('or' in filter) return filter.or.some(usesUnknownOperator);
+  if ('not' in filter) return usesUnknownOperator(filter.not);
+  return !(FILTER_OPERATORS as readonly string[]).includes((filter as FilterCondition).operator);
 }
 
 function defaultToQuery(state: CollectionState<unknown>): Query {

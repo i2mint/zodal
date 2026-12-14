@@ -30,7 +30,7 @@ const sliderFilters = toFilterConfig(collection, { data: rows });
 // Pure-function state management
 const store = createCollectionStore(collection);
 let state = store.initialState;
-state = store.actions.setItems(state, items, total);
+state = store.actions.setItems(state, items, total, { query }); // what the provider answered (see itemsAnswer)
 
 // AI-consumable description
 const prompt = toPrompt(collection);
