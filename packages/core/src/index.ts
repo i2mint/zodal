@@ -215,6 +215,18 @@ export {
   toSortingState,
   filterConditions,
   missingFieldClauses,
+  ViewShapeSchema,
+  VIEW_PARTS,
+  ViewOverlaySchema,
+  splitViewOverlay,
+  withForeignParts,
+  emptyViewOverlay,
+  isEmptyViewOverlay,
+  viewParts,
+  fromViewParts,
+  viewOverlay,
+  applyViewOverlay,
+  resolveViewLayers,
 } from './views.js';
 export type {
   ItemId,
@@ -230,4 +242,9 @@ export type {
   ResolveOptions,
   SelectionOptions,
   MissingFieldClause,
+  ViewOverlay,
+  ForeignViewParts,
+  ViewPart,
+  ViewLayer,
+  ResolvedViewLayers,
 } from './views.js';

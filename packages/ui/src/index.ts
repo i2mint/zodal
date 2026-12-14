@@ -115,6 +115,31 @@ export type {
   HydrateOptions,
 } from './state/view-state.js';
 
+// Saved views: one store, no autosave, overlays, URL (zodal#155)
+export {
+  StoredViewSchema,
+  ViewUrlStateSchema,
+  StaleViewError,
+  ALL_VIEW_ID,
+  createViewStore,
+  defaultViewShape,
+  systemViews,
+  encodeViewUrlState,
+  decodeViewUrlState,
+  migrateSavedViews,
+  defaultColumnFilterToCondition,
+} from './state/views.js';
+export type {
+  StoredView,
+  ViewStoreProvider,
+  ViewStoreState,
+  ViewStore,
+  ViewStoreOptions,
+  SaveAsOptions,
+  ViewUrlState,
+  ColumnFilterToCondition,
+} from './state/views.js';
+
 // Zustand adapter
 export { createZustandStoreSlice } from './state/zustand.js';
 export { createMutations } from './state/mutations.js';

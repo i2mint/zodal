@@ -1,0 +1,626 @@
+/**
+ * The saved-view store (i2mint/zodal#155): lifecycle (Modified, Save, Save as, Revert, a stale
+ * shared write refused), overlays and provenance, system views from presets, the URL round trip,
+ * and the migration from `createViewStateStore`'s saved views.
+ */
+import { describe, it, expect } from 'vitest';
+import { z } from 'zod';
+import { defineCollection, resolveView, splitViewOverlay } from '@zodal/core';
+import type { View } from '@zodal/core';
+import { createInMemoryProvider } from '@zodal/store';
+import {
+  ALL_VIEW_ID,
+  StaleViewError,
+  createViewStore,
+  decodeViewUrlState,
+  encodeViewUrlState,
+  migrateSavedViews,
+  systemViews,
+} from '../src/state/views.js';
+import type { StoredView, ViewStoreProvider } from '../src/state/views.js';
+
+const Song = z.object({ id: z.string(), title: z.string(), genre: z.string(), plays: z.number() });
+const songs = defineCollection(Song, {
+  affordances: {
+    defaultSort: { field: 'title', direction: 'asc' },
+    filterPresets: [{ name: 'jazz', label: 'Jazz', filters: { genre: 'jazz' } }],
+    views: ['table', 'grid'],
+  },
+} as never);
+const byPlays = { kind: 'sort' as const, keys: [{ field: 'plays', desc: true }] };
+const jazzRule = { rule: { filter: { field: 'genre', operator: 'eq' as const, value: 'jazz' } } };
+
+const memory = (records: StoredView[] = []) => createInMemoryProvider<StoredView>(records.map((r) => ({ ...r })), { idField: 'id' });
+/** The same storage without conditional writes: the store falls back to read-then-write. */
+const plain = (p: ReturnType<typeof memory>): ViewStoreProvider => ({
+  getList: (params) => p.getList(params),
+  getOne: (id) => p.getOne(id),
+  create: (item) => p.create(item),
+  update: (id, patch) => p.update(id, patch),
+  delete: (id) => p.delete(id),
+});
+
+describe('system views', () => {
+  it('"All" then one per filter preset, membership only, over the default view', () => {
+    const [all, jazz] = systemViews(songs);
+    expect(all).toMatchObject({ id: ALL_VIEW_ID, scope: 'system', membership: {}, ordering: { kind: 'sort', keys: [{ field: 'title' }] } });
+    expect(jazz).toMatchObject({ id: 'preset:jazz', name: 'Jazz', membership: jazzRule });
+    expect(jazz!.ordering).toEqual(all!.ordering);
+  });
+
+  it('cannot be saved over, renamed or removed', async () => {
+    const views = createViewStore(songs, memory());
+    await views.hydrate();
+    views.select('preset:jazz');
+    views.edit({ ordering: byPlays });
+    await expect(views.save()).rejects.toThrow(/system view/);
+    await expect(views.remove('all')).rejects.toThrow(/system view/);
+  });
+});
+
+describe('lifecycle: no autosave', () => {
+  it('an edit marks Modified and writes nothing; Revert drops it', async () => {
+    const provider = memory();
+    const views = createViewStore(songs, provider);
+    await views.hydrate();
+    views.edit({ ordering: byPlays });
+    expect(views.get().modified).toBe(true);
+    expect((await provider.getList({})).data).toEqual([]);
+    views.revert();
+    expect(views.get().modified).toBe(false);
+  });
+
+  it('Modified is structural: the same view built another way is not modified', async () => {
+    const views = createViewStore(songs, memory());
+    await views.hydrate();
+    views.edit((d) => ({ presentation: { ...d.presentation }, membership: { ...d.membership }, ...(d.ordering ? { ordering: { ...d.ordering } } : {}) }));
+    expect(views.get().modified).toBe(false);
+  });
+
+  it('Save as stores a sparse overlay, shows the new view, and Save writes the next change', async () => {
+    const provider = memory();
+    const views = createViewStore(songs, provider);
+    await views.hydrate();
+    views.edit({ ordering: byPlays });
+    const saved = await views.saveAs('Most played');
+    expect(saved).toMatchObject({ id: 'most-played', scope: 'personal', version: 1, ordering: byPlays });
+    expect(views.get()).toMatchObject({ activeId: 'most-played', modified: false });
+    const stored = (await provider.getOne('most-played')) as StoredView;
+    expect(stored.overlay).toEqual({ values: { ordering: byPlays }, unset: [] }); // only what differs from the default, whole
+
+    views.edit({ membership: jazzRule.rule ? jazzRule : {} });
+    expect(views.get().modified).toBe(true);
+    const again = await views.save();
+    expect(again.version).toBe(2);
+    expect(views.get().modified).toBe(false);
+    expect(((await provider.getOne('most-played')) as StoredView).version).toBe(2);
+  });
+
+  it('a saved filter keeps only the membership', async () => {
+    const views = createViewStore(songs, memory());
+    await views.hydrate();
+    views.edit({ membership: jazzRule, ordering: byPlays });
+    const filter = await views.saveAs('Jazz only', { kind: 'filter' });
+    expect(filter.membership).toEqual(jazzRule);
+    expect(filter.ordering).toEqual(systemViews(songs)[0]!.ordering);
+  });
+
+  for (const [name, wrap] of [['conditional writes', (p: ReturnType<typeof memory>) => p], ['read then write', plain]] as const) {
+    it(`a stale shared write is refused, the draft kept and the stored view read back (${name})`, async () => {
+      const shared: StoredView = { id: 'team', name: 'Team', scope: 'shared', version: 3, overlay: { values: { ordering: byPlays }, unset: [] } };
+      const storage = memory([shared]);
+      const views = createViewStore(songs, wrap(storage));
+      await views.hydrate();
+      views.select('team');
+      views.edit({ membership: jazzRule });
+      // Someone else saves the shared view meanwhile: a new name and a new order.
+      const theirs = { kind: 'sort' as const, keys: [{ field: 'title', desc: true }] };
+      await storage.update('team', { version: 4, name: 'Team (theirs)', overlay: { values: { ordering: theirs }, unset: [] } });
+      const error = await views.save().catch((e) => e);
+      expect(error).toBeInstanceOf(StaleViewError);
+      expect(error).toMatchObject({ viewId: 'team', expected: 3, actual: 4 });
+      // My change is kept, on top of their version (their order is not lost).
+      expect(views.get().draft).toMatchObject({ membership: jazzRule, ordering: theirs });
+      expect(views.get().views.find((v) => v.id === 'team')).toMatchObject({ name: 'Team (theirs)', version: 4 });
+      // Saved again over the version now read, it goes through, with both changes.
+      await expect(views.save()).resolves.toMatchObject({ version: 5, membership: jazzRule, ordering: theirs });
+    });
+  }
+
+  it('remove keeps the views made over it looking the same', async () => {
+    const shared: StoredView = { id: 'team', name: 'Team', scope: 'shared', version: 1, overlay: { values: { ordering: byPlays }, unset: [] } };
+    const storage = memory([shared]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    views.select('team');
+    views.edit({ membership: jazzRule });
+    const mine = await views.saveAs('Mine'); // a personal tweak over the shared view
+    await views.remove('team');
+    const after = views.get().views.find((v) => v.id === 'mine')!;
+    expect({ membership: after.membership, ordering: after.ordering }).toEqual({ membership: mine.membership, ordering: mine.ordering });
+    expect(((await storage.getOne('mine')) as StoredView).base).toBeNull(); // cleared in storage, not left dangling
+  });
+});
+
+describe('overlays and provenance', () => {
+  it('a personal tweak over a shared view follows the shared view where it does not override it', async () => {
+    const storage = memory([{ id: 'team', name: 'Team', scope: 'shared', version: 1, overlay: { values: { ordering: byPlays }, unset: [] } }]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    views.select('team');
+    views.edit({ membership: jazzRule });
+    expect(views.provenance()).toMatchObject({ 'membership.rule.filter': 'changes', ordering: 'team' });
+    await views.saveAs('Mine');
+    expect(views.provenance()).toEqual({ 'membership.rule.filter': 'mine', ordering: 'team', 'presentation.mode': 'default' });
+
+    // The team changes its order: my view follows, a new store reading the storage sees it.
+    await storage.update('team', { version: 2, overlay: { values: { ordering: { kind: 'sort', keys: [{ field: 'title', desc: true }] } }, unset: [] } });
+    const fresh = createViewStore(songs, storage);
+    await fresh.hydrate();
+    const mine = fresh.get().views.find((v) => v.id === 'mine')!;
+    expect(mine.ordering).toEqual({ kind: 'sort', keys: [{ field: 'title', desc: true }] });
+    expect(mine.membership).toEqual(jazzRule);
+  });
+
+  it('the resolved views resolve items (core resolveView)', async () => {
+    const views = createViewStore(songs, memory());
+    await views.hydrate();
+    const items = [
+      { id: '1', title: 'B', genre: 'jazz', plays: 1 },
+      { id: '2', title: 'A', genre: 'rock', plays: 9 },
+      { id: '3', title: 'C', genre: 'jazz', plays: 5 },
+    ];
+    const jazz = views.get().views.find((v) => v.id === 'preset:jazz') as View;
+    expect(resolveView(jazz, items).map((x) => x.id)).toEqual(['1', '3']);
+  });
+
+  it('a stored record that does not parse is skipped, not the others', async () => {
+    const seen: unknown[] = [];
+    const storage = memory([
+      { id: 'ok', name: 'OK', scope: 'personal', version: 1, overlay: { values: {}, unset: [] } },
+      { id: 'bad', name: 'Bad', scope: 'nope', version: 1, overlay: { values: {}, unset: [] } } as unknown as StoredView,
+    ]);
+    const views = createViewStore(songs, storage, { onInvalid: (raw) => seen.push(raw) });
+    await views.hydrate();
+    expect(views.get().views.map((v) => v.id)).toEqual(['all', 'preset:jazz', 'ok']);
+    expect(seen).toHaveLength(1);
+  });
+});
+
+describe('the URL', () => {
+  it('round-trips the active view and its unsaved changes; Back restores the earlier state', async () => {
+    const storage = memory([{ id: 'team', name: 'Team', scope: 'shared', version: 1, overlay: { values: { ordering: byPlays }, unset: [] } }]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    views.select('team');
+    const before = encodeViewUrlState(views.toUrlState());
+    expect(before).toBe('v.team');
+    views.edit({ membership: jazzRule });
+    const after = encodeViewUrlState(views.toUrlState())!;
+    expect(after.startsWith('j1.')).toBe(true);
+
+    // A link opened elsewhere shows the same thing, Modified.
+    const other = createViewStore(songs, storage);
+    await other.hydrate();
+    expect(other.fromUrlState(decodeViewUrlState(after))).toBe(true);
+    expect(other.get()).toMatchObject({ activeId: 'team', modified: true });
+    expect(other.get().draft).toEqual(views.get().draft);
+
+    // Back: the earlier URL brings the earlier state.
+    views.fromUrlState(decodeViewUrlState(before));
+    expect(views.get()).toMatchObject({ activeId: 'team', modified: false });
+  });
+
+  it('a damaged or foreign value reads as null; an unknown view opens "All"', async () => {
+    expect(decodeViewUrlState('j1.not-base64-json')).toBeNull();
+    expect(decodeViewUrlState('j9.e30')).toBeNull(); // a newer format
+    expect(decodeViewUrlState('x.team')).toBeNull();
+    expect(decodeViewUrlState(`j1.${btoa(JSON.stringify({ view: 'a', token: 'secret' }))}`)).toBeNull(); // strict: nothing beyond the view
+    const views = createViewStore(songs, memory());
+    await views.hydrate();
+    expect(views.fromUrlState({ view: 'someone-elses' })).toBe(false);
+    expect(views.get().activeId).toBe('all');
+  });
+
+  it('a change this version cannot read is dropped from a link, and the rest applies', async () => {
+    const views = createViewStore(songs, memory());
+    await views.hydrate();
+    const url = decodeViewUrlState(`j1.${btoa(JSON.stringify({ view: 'all', changes: { values: { ordering: { kind: 'bogus' }, 'membership.rule.search': 'blue' } } }))}`)!;
+    expect(url.changes).toEqual({ values: { 'membership.rule.search': 'blue' }, unset: [] });
+    expect(views.fromUrlState(url)).toBe(true);
+    expect(views.get().draft.membership.rule).toEqual({ search: 'blue' });
+  });
+});
+
+describe('migrating createViewStateStore saved views', () => {
+  it('search, filters, sort, mode and group become the view; collapsed groups stay behind', async () => {
+    const records = migrateSavedViews(
+      {
+        savedViews: [
+          { id: 'mine', name: 'Mine', viewMode: 'grid', collapsedGroups: ['x'], sorting: [{ id: 'plays', desc: true }], globalFilter: 'blue', columnFilters: [{ id: 'genre', value: ['jazz', 'soul'] }], groupBy: 'genre' },
+        ],
+      },
+      songs,
+    );
+    const views = createViewStore(songs, memory(records));
+    await views.hydrate();
+    views.select('mine');
+    expect(views.get().draft).toEqual({
+      membership: { rule: { filter: { field: 'genre', operator: 'in', value: ['jazz', 'soul'] }, search: 'blue' } },
+      ordering: byPlays,
+      presentation: { mode: 'grid', groupBy: 'genre' },
+    });
+  });
+
+  it('never drops a filter it cannot read', () => {
+    const saved = { id: 'r', name: 'R', collapsedGroups: [], sorting: [], globalFilter: '', columnFilters: [{ id: 'plays', value: { min: 3 } }] };
+    expect(() => migrateSavedViews({ savedViews: [saved] }, songs)).toThrow(/toCondition/);
+  });
+});
+
+describe('review findings', () => {
+  const team: StoredView = { id: 'team', name: 'Team', scope: 'shared', version: 1, overlay: { values: { ordering: byPlays }, unset: [] } };
+
+  it('a save while offline fails as it is, and the view stays', async () => {
+    const storage = memory([team]);
+    const views = createViewStore(songs, { ...plain(storage), getOne: async () => { throw Object.assign(new Error('ECONNRESET'), { name: 'TypeError' }); } });
+    await views.hydrate();
+    views.select('team');
+    views.edit({ membership: jazzRule });
+    const error = await views.save().catch((e) => e);
+    expect(error).not.toBeInstanceOf(StaleViewError);
+    expect(error.message).toBe('ECONNRESET');
+    expect(views.get()).toMatchObject({ activeId: 'team', modified: true });
+  });
+
+  it('a view deleted elsewhere (NotFound) is a stale write, and the changes stay over "All"', async () => {
+    const storage = memory([team]);
+    const notFound = Object.assign(new Error('gone'), { name: 'NotFound' });
+    const views = createViewStore(songs, { ...plain(storage), getOne: async () => { throw notFound; } });
+    await views.hydrate();
+    views.select('team');
+    views.edit({ membership: jazzRule });
+    await expect(views.save()).rejects.toMatchObject({ name: 'StaleViewError', actual: undefined });
+    expect(views.get()).toMatchObject({ activeId: 'all', modified: true });
+    expect(views.get().draft.membership).toEqual(jazzRule);
+  });
+
+  it('a double click on Save writes twice in order, never a false conflict', async () => {
+    const views = createViewStore(songs, memory([team]));
+    await views.hydrate();
+    views.select('team');
+    views.edit({ membership: jazzRule });
+    const [a, b] = await Promise.allSettled([views.save(), views.save()]);
+    expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
+  });
+
+  it('a conflict between the read and the conditional write reports the version now', async () => {
+    const storage = memory([team]);
+    const views = createViewStore(songs, {
+      ...storage,
+      getList: (p) => storage.getList(p),
+      updateIfVersion: async (id, patch, expected) => {
+        await storage.update(id, { version: 7 }); // someone wins the race
+        return storage.updateIfVersion!(id, patch, expected);
+      },
+    } as ViewStoreProvider);
+    await views.hydrate();
+    views.select('team');
+    views.edit({ membership: jazzRule });
+    await expect(views.save()).rejects.toMatchObject({ name: 'StaleViewError', actual: 7 });
+  });
+
+  it('a link to a personal view is inlined over a view the recipient can read', async () => {
+    const storage = memory([team]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    views.select('team');
+    views.edit({ membership: jazzRule });
+    await views.saveAs('Mine'); // personal, over the team view
+    const url = views.toUrlState();
+    expect(url.view).toBe('team');
+    const someoneElse = createViewStore(songs, memory([team]));
+    await someoneElse.hydrate();
+    expect(someoneElse.fromUrlState(url)).toBe(true);
+    expect(someoneElse.get().draft).toEqual(views.get().draft);
+  });
+
+  it('a URL value too long to share safely is refused (null)', () => {
+    const ids = Array.from({ length: 2000 }, (_, i) => `item-${i}`);
+    expect(encodeViewUrlState({ view: 'all', changes: { values: { ordering: { kind: 'manual', ids } }, unset: [] } })).toBeNull();
+  });
+
+  it('a link opened before hydrate is applied once the views are read', async () => {
+    const views = createViewStore(songs, memory([team]));
+    expect(views.fromUrlState({ view: 'team', changes: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } })).toBe(true);
+    await views.hydrate();
+    expect(views.get()).toMatchObject({ activeId: 'team', modified: true });
+  });
+
+  it('a failed hydrate can be retried', async () => {
+    const storage = memory([team]);
+    let fail = true;
+    const views = createViewStore(songs, { ...plain(storage), getList: async (p) => { if (fail) throw new Error('offline'); return storage.getList(p); } });
+    await expect(views.hydrate()).rejects.toThrow('offline');
+    fail = false;
+    await expect(views.hydrate()).resolves.toMatchObject({ hydrated: true });
+  });
+
+  it('a shared view cannot rest on a personal one', async () => {
+    const views = createViewStore(songs, memory());
+    await views.hydrate();
+    views.edit({ membership: jazzRule });
+    await views.saveAs('Mine');
+    await expect(views.saveAs('Ours', { scope: 'shared', base: 'mine' })).rejects.toThrow(/personal/);
+  });
+
+  it('a dangling or looping base is reported while hydrating', async () => {
+    const seen: string[] = [];
+    const views = createViewStore(
+      songs,
+      memory([
+        { id: 'c', name: 'C', scope: 'personal', version: 1, base: 'gone', overlay: { values: {}, unset: [] } },
+        { id: 'a', name: 'A', scope: 'shared', version: 1, base: 'b', overlay: { values: {}, unset: [] } },
+        { id: 'b', name: 'B', scope: 'shared', version: 1, base: 'a', overlay: { values: {}, unset: [] } },
+      ]),
+      { onInvalid: (_raw, e) => seen.push((e as Error).message) },
+    );
+    await views.hydrate();
+    expect(seen.join('\n')).toMatch(/'gone' does not exist/);
+    expect(seen.join('\n')).toMatch(/loop/);
+    expect(views.get().views.map((v) => v.id)).toEqual(['all', 'preset:jazz', 'c', 'a', 'b']);
+  });
+
+  it('savedViews: false refuses saving views; savedFilters: false refuses saved filters', async () => {
+    const locked = defineCollection(Song, { affordances: { savedViews: false, savedFilters: false } } as never);
+    const views = createViewStore(locked, memory());
+    await views.hydrate();
+    await expect(views.saveAs('x')).rejects.toThrow(/savedViews/);
+    await expect(views.saveAs('y', { kind: 'filter' })).rejects.toThrow(/savedFilters/);
+  });
+
+  it('migration: ranges on number fields, an explicit "no grouping", and ids that collide with system views', () => {
+    const [rec, all] = migrateSavedViews(
+      {
+        savedViews: [
+          { id: 'r', name: 'R', collapsedGroups: [], sorting: [], globalFilter: '', columnFilters: [{ id: 'plays', value: [10, null] }], groupBy: null },
+          { id: 'all', name: 'All mine', collapsedGroups: [], sorting: [], globalFilter: '', columnFilters: [] },
+        ],
+      },
+      songs,
+    );
+    expect(rec!.overlay.values).toMatchObject({ 'membership.rule.filter': { field: 'plays', operator: 'gte', value: 10 }, 'presentation.groupBy': null });
+    expect(all!.id).toBe('all-2');
+  });
+});
+
+describe('review round 2', () => {
+  const team: StoredView = { id: 'team', name: 'Team', scope: 'shared', version: 1, overlay: { values: { 'membership.rule.filter': { field: 'genre', operator: 'eq', value: 'jazz' } }, unset: [] } };
+  const rock = { field: 'genre', operator: 'eq' as const, value: 'rock' };
+
+  it('one person changes the filter, another the search: after the conflict, a second save keeps both', async () => {
+    const storage = memory([team]);
+    const a = createViewStore(songs, storage);
+    const b = createViewStore(songs, storage);
+    await Promise.all([a.hydrate(), b.hydrate()]);
+    a.select('team');
+    b.select('team');
+    b.edit({ membership: { rule: { filter: rock } } });
+    await b.save();
+    a.edit({ membership: { rule: { search: 'blue' } } }); // keeps the filter it shows
+    await expect(a.save()).rejects.toBeInstanceOf(StaleViewError);
+    const saved = await a.save();
+    expect(saved.membership.rule).toEqual({ filter: rock, search: 'blue' });
+  });
+
+  it('a view deleted elsewhere is a stale write with the real in-memory provider (untyped "not found")', async () => {
+    const storage = memory([team]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    views.select('team');
+    views.edit({ membership: { rule: { search: 'x' } } });
+    await storage.delete('team');
+    await expect(views.save()).rejects.toMatchObject({ name: 'StaleViewError', actual: undefined });
+    expect(views.get().activeId).toBe('all');
+  });
+
+  it('edit sets the parts it names and keeps the others', async () => {
+    const views = createViewStore(songs, memory());
+    await views.hydrate();
+    views.select('preset:jazz');
+    views.edit({ presentation: { density: 'compact' } });
+    views.edit({ membership: { pinned: ['s1'] } });
+    const { draft, changes } = views.get();
+    expect(draft.presentation).toMatchObject({ density: 'compact' });
+    expect(draft.presentation?.mode).toBeDefined();
+    expect(draft.membership.rule?.filter).toBeDefined();
+    expect(changes.unset).toEqual([]);
+  });
+
+  it('a Date in a filter is kept as its ISO string; a value no view can hold fails at edit', async () => {
+    const views = createViewStore(songs, memory());
+    await views.hydrate();
+    views.edit({ membership: { rule: { filter: { field: 'plays', operator: 'gte', value: new Date('2026-01-01T00:00:00Z') as never } } } });
+    expect(views.get().draft.membership.rule?.filter).toEqual({ field: 'plays', operator: 'gte', value: '2026-01-01T00:00:00.000Z' });
+    expect(() => views.edit({ ordering: { kind: 'nope' } as never })).toThrow(/not a view/);
+    await expect(views.saveAs('Since 2026')).resolves.toMatchObject({ id: 'since-2026' });
+  });
+
+  it('migration reads a column filter as the table applied it', () => {
+    const Tagged = z.object({ id: z.string(), title: z.string(), tags: z.array(z.string()) });
+    const tagged = defineCollection(Tagged, { fields: { tags: { filterable: 'contains' } } });
+    const [rec] = migrateSavedViews(
+      { savedViews: [{ id: 'x', name: 'X', collapsedGroups: [], sorting: [], globalFilter: '', columnFilters: [{ id: 'title', value: 'beat' }, { id: 'tags', value: ['a', 'b'] }] }] },
+      tagged,
+    );
+    expect(rec!.overlay.values['membership.rule.filter']).toEqual({
+      and: [
+        { field: 'title', operator: 'contains', value: 'beat' },
+        { field: 'tags', operator: 'arrayContainsAny', value: ['a', 'b'] },
+      ],
+    });
+  });
+
+  it('a double click on Save as makes two views, never a collision', async () => {
+    const views = createViewStore(songs, memory());
+    await views.hydrate();
+    views.edit({ membership: { rule: { search: 'x' } } });
+    const [a, b] = await Promise.all([views.saveAs('Dup'), views.saveAs('Dup')]);
+    expect([a.id, b.id]).toEqual(['dup', 'dup-2']);
+  });
+
+  it('refresh reads views made elsewhere and keeps what is shown', async () => {
+    const storage = memory([team]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    views.select('team');
+    views.edit({ membership: { rule: { search: 'blue' } } });
+    await storage.create({ ...team, id: 'other', name: 'Other' });
+    await views.refresh();
+    expect(views.get().views.map((v) => v.id)).toContain('other');
+    expect(views.get()).toMatchObject({ activeId: 'team', modified: true });
+  });
+
+  it('a view id with URL characters survives the URL', () => {
+    const value = encodeViewUrlState({ view: 'a+b&c#d %e' })!;
+    expect(value).toBe(`v.${encodeURIComponent('a+b&c#d %e')}`);
+    expect(decodeViewUrlState(value)).toEqual({ view: 'a+b&c#d %e' });
+  });
+});
+
+describe('review round 3', () => {
+  const team: StoredView = { id: 'team', name: 'Team', scope: 'shared', version: 1, overlay: { values: { 'membership.rule.filter': { field: 'genre', operator: 'eq', value: 'jazz' } }, unset: [] } };
+  const rock = { field: 'genre', operator: 'eq' as const, value: 'rock' };
+
+  it('refresh after someone else saved the active view shows their version, unmodified, and keeps my own changes', async () => {
+    const storage = memory([team]);
+    const alice = createViewStore(songs, storage);
+    const bob = createViewStore(songs, storage);
+    await Promise.all([alice.hydrate(), bob.hydrate()]);
+    alice.select('team');
+    bob.select('team');
+    alice.edit({ membership: { rule: { filter: rock } } });
+    await alice.save();
+    await bob.refresh();
+    expect(bob.get()).toMatchObject({ modified: false });
+    expect(bob.get().draft.membership.rule?.filter).toEqual(rock);
+    bob.edit({ membership: { rule: { search: 'blue' } } });
+    await alice.save().catch(() => undefined);
+    await bob.refresh();
+    expect(bob.get().changes).toEqual({ values: { 'membership.rule.search': 'blue' }, unset: [] });
+  });
+
+  it('parts written by a newer version survive a write from this one; a view with an unreadable value still opens', async () => {
+    const newer = { id: 'n', name: 'N', scope: 'personal', version: 1, overlay: { values: { 'presentation.zoom': 3, ordering: { kind: 'random' }, 'presentation.mode': 'grid' }, unset: [] } };
+    const storage = memory([newer as unknown as StoredView]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    expect(views.get().views.map((v) => v.id)).toContain('n');
+    await views.rename('n', 'Renamed');
+    const raw = (await storage.getOne('n')) as { name: string; overlay: { values: Record<string, unknown> } };
+    expect(raw.name).toBe('Renamed');
+    expect(raw.overlay.values).toMatchObject({ 'presentation.zoom': 3, ordering: { kind: 'random' }, 'presentation.mode': 'grid' });
+  });
+
+  it('a record it cannot read still takes its id, and is reported once however often it is read', async () => {
+    const seen: unknown[] = [];
+    const storage = memory([{ id: 'fav', name: 'Fav', scope: 'nope', version: 1, overlay: {} } as unknown as StoredView]);
+    const views = createViewStore(songs, storage, { onInvalid: (raw) => seen.push(raw) });
+    await views.hydrate();
+    await views.refresh();
+    await views.refresh();
+    expect(seen).toHaveLength(1);
+    await expect(views.saveAs('Fav')).resolves.toMatchObject({ id: 'fav-2' });
+  });
+
+  it('edit refuses what a view cannot store, and a key that names no part', async () => {
+    const views = createViewStore(songs, memory());
+    await views.hydrate();
+    expect(() => views.edit({ membership: { rule: { filter: { field: 'plays', operator: 'gte', value: Number.NaN } } } })).toThrow(/not a number/);
+    expect(() => views.edit({ presentation: { bogus: 1 } } as never)).toThrow(/'presentation.bogus' is not a part/);
+    expect(views.get().modified).toBe(false);
+  });
+
+  it('save as saves what was shown when it was asked, even behind another save as', async () => {
+    const views = createViewStore(songs, memory([team]));
+    await views.hydrate();
+    views.select('team');
+    views.edit({ membership: { rule: { search: 'a' } } });
+    const first = views.saveAs('First');
+    views.edit({ membership: { rule: { search: 'b' } } });
+    const second = views.saveAs('Second');
+    expect((await first).membership.rule?.search).toBe('a');
+    expect((await second).membership.rule?.search).toBe('b');
+  });
+});
+
+describe('fix review of round 3', () => {
+  it("a removed view's unreadable parts never reach a new view that takes its id", async () => {
+    const old = { id: 'jazz', name: 'Jazz', scope: 'shared', version: 1, overlay: { values: { 'presentation.widths': [1, 2] }, unset: [] } };
+    const storage = memory([old as unknown as StoredView]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    await views.remove('jazz');
+    await views.saveAs('Jazz', { scope: 'shared' });
+    views.edit({ presentation: { mode: 'grid' } });
+    await views.save();
+    const raw = (await storage.getOne('jazz')) as { overlay: { values: Record<string, unknown> } };
+    expect(raw.overlay.values['presentation.widths']).toBeUndefined();
+  });
+
+  it('a read that started before a save never puts the older version back', async () => {
+    const team: StoredView = { id: 'team', name: 'Team', scope: 'shared', version: 1, overlay: { values: {}, unset: [] } };
+    const storage = memory([team]);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const slow: ViewStoreProvider = { ...plain(storage), getList: async (params) => { const answer = await storage.getList(params); await gate; return answer; } };
+    // The store under test: its refresh read is held back while it saves.
+    const store = createViewStore(songs, { ...plain(storage), getList: (p) => (refreshing ? slow.getList(p) : storage.getList(p)) });
+    let refreshing = false;
+    await store.hydrate();
+    store.select('team');
+    store.edit({ presentation: { mode: 'grid' } });
+    refreshing = true;
+    const read = store.refresh();
+    refreshing = false;
+    await store.save();
+    release();
+    await read;
+    expect(store.get()).toMatchObject({ modified: false });
+    expect(store.get().draft.presentation?.mode).toBe('grid');
+    store.edit({ presentation: { mode: 'list' } });
+    await expect(store.save()).resolves.toBeTruthy();
+  });
+
+  it('reads an overlay part by part whatever its keys, and writes back what it read with something left out', async () => {
+    expect(() => splitViewOverlay({ values: { constructor: 1, __proto__: 2, toString: 3 }, unset: ['constructor'] })).not.toThrow();
+    const newer = { id: 'n', name: 'N', scope: 'personal', version: 1, overlay: { values: { ordering: { kind: 'sort', keys: [{ field: 'plays', desc: true, nulls: 'last' }], stable: true } }, unset: [] } };
+    const storage = memory([newer as unknown as StoredView]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    await views.rename('n', 'Renamed');
+    const raw = (await storage.getOne('n')) as { overlay: { values: Record<string, unknown> } };
+    expect(raw.overlay.values.ordering).toEqual(newer.overlay.values.ordering);
+  });
+
+  it('a record without an overlay is not a view; edit ignores a View’s own fields', async () => {
+    const seen: unknown[] = [];
+    const views = createViewStore(songs, memory([{ id: 'x', name: 'X', scope: 'personal', version: 1 } as unknown as StoredView]), { onInvalid: (raw) => seen.push(raw) });
+    await views.hydrate();
+    expect(seen).toHaveLength(1);
+    const all = views.get().views.find((v) => v.id === 'all')!;
+    expect(() => views.edit({ ...all, presentation: { mode: 'grid' } } as never)).not.toThrow();
+    expect(views.get().draft.presentation?.mode).toBe('grid');
+  });
+
+  it('refresh reads again when the first read failed', async () => {
+    const storage = memory();
+    let fail = true;
+    const flaky: ViewStoreProvider = { ...plain(storage), getList: (p) => (fail ? Promise.reject(new Error('offline')) : storage.getList(p)) };
+    const views = createViewStore(songs, flaky);
+    const first = views.hydrate().catch(() => undefined);
+    fail = false;
+    await expect(views.refresh()).resolves.toBeTruthy();
+    await first;
+  });
+});

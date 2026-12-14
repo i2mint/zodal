@@ -6,6 +6,9 @@
  * written through on every change so the next visit opens where they left off (last write
  * wins).
  *
+ * For saved views with a Modified / Save / Revert lifecycle (no autosave), overlays and the URL,
+ * use `createViewStore` (`./views.ts`); `migrateSavedViews` moves the saved views below there.
+ *
  * Saved views (`affordances.savedViews`) are named records of those same fields, kept in the
  * record's `savedViews` list: each one has its own view mode, filter, sort and group, as every
  * surveyed product stores a view (`{type, filter, sort, group, config}`). `applySavedView(id)`
@@ -117,20 +120,35 @@ export interface ViewStateStore {
   toggleGroup(groupId: string): void;
   /** Called after every change, hydration included. Returns the unsubscribe. */
   subscribe(listener: (state: ViewState) => void): () => void;
-  /** Save the current view fields under `name` and make it the active saved view. Needs the
+  /**
+   * @deprecated Saved views here write through on every change; use `createViewStore` (no
+   * autosave, overlays, URL) and `migrateSavedViews`.
+   * Save the current view fields under `name` and make it the active saved view. Needs the
    *  stored record read first (`hydrate()`), so a save never replaces saved views not yet read.
    *  A read that fails reads as a first visit, as for the rest of the view state; a stored saved
    *  view that does not parse is dropped on its own, not with the others.
    *  `id` defaults to one made from the name, unique in the list. */
   saveView(name: string, options?: { id?: string }): SavedView;
-  /** Restore a saved view's fields and make it active. Throws for an unknown id. */
+  /**
+   * @deprecated Saved views here write through on every change; use `createViewStore` (no
+   * autosave, overlays, URL) and `migrateSavedViews`.
+   * Restore a saved view's fields and make it active. Throws for an unknown id. */
   applySavedView(id: string): void;
-  /** Stop showing a saved view: the fields stay as they are, and later changes are not written
+  /**
+   * @deprecated Saved views here write through on every change; use `createViewStore` (no
+   * autosave, overlays, URL) and `migrateSavedViews`.
+   * Stop showing a saved view: the fields stay as they are, and later changes are not written
    *  into it. */
   leaveSavedView(): void;
-  /** Rename a saved view. Throws for an unknown id. */
+  /**
+   * @deprecated Saved views here write through on every change; use `createViewStore` (no
+   * autosave, overlays, URL) and `migrateSavedViews`.
+   * Rename a saved view. Throws for an unknown id. */
   renameSavedView(id: string, name: string): void;
-  /** Delete a saved view (and leave it, if it was active). Unknown ids are ignored. */
+  /**
+   * @deprecated Saved views here write through on every change; use `createViewStore` (no
+   * autosave, overlays, URL) and `migrateSavedViews`.
+   * Delete a saved view (and leave it, if it was active). Unknown ids are ignored. */
   deleteSavedView(id: string): void;
 }
 
