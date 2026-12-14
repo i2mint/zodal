@@ -186,7 +186,8 @@ export function defineCollection<TSchema extends z.ZodObject<any>>(
   // 1. Resolve collection-level affordances
   const affordances = resolveCollectionAffordances(config?.affordances);
 
-  // 2. Resolve per-field affordances
+  // 2. Resolve per-field affordances (a key naming no field is reported first: it would do nothing)
+  checkFieldKeys(schema, config?.fields, config?.unknownFields ?? 'warn');
   const fieldAffordances = resolveAllFieldAffordances(schema, config?.fields);
 
   // 2b. History stores what people typed: never on a secret, whatever layer set it.
@@ -310,6 +311,53 @@ function resolveCollectionAffordances(
   }
 
   return merged;
+}
+
+/**
+ * Report the keys of `config.fields` that name no field of the schema, each with the closest
+ * field name when one is near (a typo), as `mode` says: warn, throw, or say nothing.
+ */
+function checkFieldKeys(
+  schema: z.ZodObject<any>,
+  fields: Partial<Record<string, unknown>> | undefined,
+  mode: 'warn' | 'throw' | 'ignore',
+): void {
+  if (!fields || mode === 'ignore') return;
+  if (mode !== 'warn' && mode !== 'throw') throw new Error(`defineCollection: unknownFields is 'warn', 'throw' or 'ignore', not ${JSON.stringify(mode)}`);
+  const names = Object.keys(schema.shape as Record<string, unknown>);
+  const known = new Set(names);
+  const unknown = Object.keys(fields).filter((key) => !known.has(key));
+  if (!unknown.length) return;
+  const describe = (key: string) => {
+    const near = closestName(key, names);
+    return near ? `'${key}' (did you mean '${near}'?)` : `'${key}'`;
+  };
+  const message = `defineCollection: config.fields names ${unknown.length === 1 ? 'a field' : 'fields'} the schema does not have: ${unknown.map(describe).join(', ')}. Its settings do nothing. Fields: ${names.join(', ')}.`;
+  if (mode === 'throw') throw new Error(message);
+  console.warn(`${message} (unknownFields: 'throw' refuses it, 'ignore' silences this.)`);
+}
+
+/** The name in `names` nearest to `key` (case ignored), when it is a likely typo of it. */
+function closestName(key: string, names: readonly string[]): string | undefined {
+  // Edits, with two swapped letters counted as one (optimal string alignment).
+  const distance = (a: string, b: string): number => {
+    const d: number[][] = Array.from({ length: a.length + 1 }, (_, i) => Array.from({ length: b.length + 1 }, (_, j) => (i === 0 ? j : j === 0 ? i : 0)));
+    for (let i = 1; i <= a.length; i++) {
+      for (let j = 1; j <= b.length; j++) {
+        d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+      }
+    }
+    return d[a.length][b.length];
+  };
+  const lower = key.toLowerCase();
+  let best: { name: string; d: number } | undefined;
+  for (const name of names) {
+    const d = distance(lower, name.toLowerCase());
+    if (!best || d < best.d) best = { name, d };
+  }
+  // A typo: at most a third of the key's letters off (at least one), never a wholly other word.
+  return best && best.d <= Math.max(1, Math.floor(key.length / 3)) ? best.name : undefined;
 }
 
 function resolveAllFieldAffordances(
