@@ -355,8 +355,10 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
       try {
         await p.getOne(id);
       } catch (error) {
-        const status = statusOf(error);
-        if (!isNotFound(error) && status !== undefined && status !== 404) throw error; // not "missing": do not create
+        // Create only when the read said "missing": a failed read (offline, forbidden) must not
+        // create over an item that exists. An untyped "not found" message is still read as
+        // missing, for adapters that do not throw NotFound yet.
+        if (!isNotFound(error) && statusOf(error) !== 404 && !(statusOf(error) === undefined && /not found/i.test(String((error as Error)?.message)))) throw error;
         return p.create(data);
       }
       return p.update(id, data);

@@ -27,7 +27,7 @@ import type { FilterExpression, IdOf, ItemId, Selection, View } from '@zodal/cor
 import { defaultIdOf } from '@zodal/core';
 import type { DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { Version } from './versioning.js';
-import { NotFound } from './not-found.js';
+import { NotFound, isNotFound } from './not-found.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
 import { resolveSelectionIds } from './views.js';
@@ -146,7 +146,12 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     const out: ItemId[] = [];
     for (const id of ids) {
       let item: T;
-      try { item = await provider.getOne(id); } catch { continue; }
+      try {
+        item = await provider.getOne(id);
+      } catch (error) {
+        if (isNotFound(error)) continue; // absent: skipped, as the contract says
+        throw error; // offline, forbidden...: never read as "nothing to trash"
+      }
       if (markOf(item) == null) out.push(id);
     }
     return out;
@@ -156,6 +161,19 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     ...provider,
     getList: scoped(live),
     getOne: getLive,
+    // A trashed item reads as absent through every way in (the contract: after delete, these reject).
+    getVersioned: provider.getVersioned
+      ? async (id: string) => {
+          const found = await provider.getVersioned!(id);
+          if (markOf(found.item) != null) throw new NotFound(id, 'it is in the Trash');
+          return found;
+        }
+      : undefined,
+    async update(id, data) {
+      await getLive(id);
+      return provider.update(id, data);
+    },
+    // updateIfVersion passes through: moving to the Trash is a write, so a version read before it conflicts.
     async delete(id) {
       await getLive(id);
       await provider.update(id, mark(stamp()));

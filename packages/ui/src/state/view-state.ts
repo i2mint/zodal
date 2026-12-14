@@ -196,9 +196,18 @@ export function createViewStateStore(
       ? provider.upsert(record)
       : provider.getOne(key).then(
           () => provider.update(key, record),
-          () => provider.create(record),
+          (error) => {
+            if (!isMissing(error)) throw error; // a failed read: never create over a record that exists
+            return provider.create(record);
+          },
         );
     done.catch(onError);
+  };
+
+  /** Whether a read failed because there is no record (zodal#168's `NotFound`, a 404, or an untyped "not found"). */
+  const isMissing = (error: unknown): boolean => {
+    const e = error as { name?: unknown; status?: unknown; message?: unknown } | null;
+    return e?.name === 'NotFound' || e?.status === 404 || (e?.status === undefined && /not found/i.test(String(e?.message)));
   };
 
   /** A stored view the collection no longer offers opens on its default instead. */
@@ -241,8 +250,22 @@ export function createViewStateStore(
     hydrate({ groups = [] } = {}) {
       hydrating ??= provider
         .getOne(key)
-        .then((raw) => offered(parseStored(migrate(raw), key)))
-        .catch(() => defaultViewState(collection, { key, groups }))
+        .then(
+          (raw) => {
+            try {
+              return offered(parseStored(migrate(raw), key));
+            } catch {
+              return defaultViewState(collection, { key, groups }); // a record it cannot read
+            }
+          },
+          (error) => {
+            // No record yet: the defaults. A failed read (offline, forbidden) is not "no record":
+            // starting from the defaults would let the next write wipe the stored one.
+            if (isMissing(error)) return defaultViewState(collection, { key, groups });
+            hydrating = null; // can be retried
+            throw error;
+          },
+        )
         .then((stored) => {
           const kept = Object.fromEntries([...touched].map((f) => [f, state[f]]));
           state = { ...stored, ...kept, id: key };

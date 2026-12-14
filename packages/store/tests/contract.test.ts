@@ -36,6 +36,17 @@ describe('the contract kit itself', () => {
     await expect(search.run()).rejects.toBeInstanceOf(ContractViolation);
   });
 
+  it('catches a provider whose missing id rejects with an untyped error (zodal#168)', async () => {
+    const untyped = await providerContract({
+      make: (seed) => {
+        const p = createInMemoryProvider(seed);
+        return { ...p, getOne: (id: string) => p.getOne(id).catch(() => Promise.reject(new Error(`Item not found: ${id}`))) } as DataProvider<ContractRow>;
+      },
+    });
+    const missing = untyped.find((c) => c.name === 'getOne of a missing id rejects')!;
+    await expect(missing.run()).rejects.toBeInstanceOf(ContractViolation);
+  });
+
   it('catches a provider where a slash id escapes the listing (zodal#131)', async () => {
     const escaping = await providerContract({
       make: (seed) => {

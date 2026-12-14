@@ -348,7 +348,7 @@ export async function providerContract(options: ProviderContractOptions): Promis
     hasFields(item, { ...CONTRACT_SEED[2] }, 'getOne("3")');
   });
 
-  add('getOne of a missing id rejects with NotFound', async (p) => {
+  add('getOne of a missing id rejects', async (p) => {
     await rejectsNotFound(() => p.getOne('nope'), 'getOne("nope")');
   });
 
@@ -450,6 +450,15 @@ export async function providerContract(options: ProviderContractOptions): Promis
       equal((await p.getList({})).total, 4, 'total after delete');
     },
     can('canDelete', 'delete'),
+  );
+
+  add(
+    'update after delete rejects',
+    async (p) => {
+      await p.delete('4');
+      await rejectsNotFound(() => p.update('4', { name: 'back' }), 'update("4") after delete');
+    },
+    (caps) => can('canDelete', 'delete')(caps) ?? can('canUpdate', 'update')(caps),
   );
 
   add(
@@ -570,6 +579,11 @@ export async function providerContract(options: ProviderContractOptions): Promis
     await rejectsNotFound(() => p.getVersioned!('nope'), 'getVersioned("nope")');
   }, versioned);
 
+  add('versioned: getVersioned after delete rejects with NotFound', async (p) => {
+    await p.delete('4');
+    await rejectsNotFound(() => p.getVersioned!('4'), 'getVersioned("4") after delete');
+  }, versioned);
+
   add('versioned: a write at the read version succeeds and changes the version', async (p) => {
     const { item, version } = await p.getVersioned!('1');
     hasFields(item, { id: '1', name: 'Alpha Project' }, 'getVersioned("1").item');
@@ -591,7 +605,7 @@ export async function providerContract(options: ProviderContractOptions): Promis
   add('versioned: delete at the read version, then a write to the deleted item conflicts', async (p) => {
     const { version } = await p.getVersioned!('2');
     await p.deleteIfVersion!('2', version);
-    await rejects(() => p.getOne('2'), 'getOne("2") after deleteIfVersion');
+    await rejectsNotFound(() => p.getOne('2'), 'getOne("2") after deleteIfVersion');
     await conflicts(() => p.updateIfVersion!('2', { name: 'x' }, version), 'updateIfVersion on a deleted item');
   }, versioned);
 

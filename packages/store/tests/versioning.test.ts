@@ -6,7 +6,7 @@ describe('conditional writes (#118)', () => {
   it('the in-memory provider runs the versioned contract cases', async () => {
     const cases = await providerContract({ make: (seed) => createInMemoryProvider(seed) });
     const v = cases.filter((c) => c.name.startsWith('versioned'));
-    expect(v.length).toBe(4);
+    expect(v.length).toBe(5);
     for (const c of v) {
       expect(c.skip).toBeUndefined();
       await c.run();

@@ -498,6 +498,7 @@ function scrubProviderErrors<P extends object>(provider: P, needles: readonly st
     const keys = new Set([...Object.keys(target), ...(target instanceof Error ? ['message', 'stack', 'cause', 'errors'] : [])]);
     for (const k of keys) {
       if (!(k in target)) continue;
+      if (k === 'name' && target instanceof Error) continue; // the error's type (NotFound, WriteConflict): kept, so callers can test it
       try {
         const value = target[k];
         const scrubbed = scrub(value, depth + 1, seen);

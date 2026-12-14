@@ -233,6 +233,16 @@ export function createTieredProvider<T extends Record<string, any>>(
     await residency.deleteMany(ids);
   }
 
+  /** Run a write; when the cold tier says the item is gone, drop the cached copy too, then rethrow. */
+  async function goneForgotten<R>(id: string, write: () => Promise<R>): Promise<R> {
+    try {
+      return await write();
+    } catch (error) {
+      if (isNotFound(error) || statusOf(error) === 404) await cacheJob(() => forget([id]));
+      throw error;
+    }
+  }
+
   async function enforceBudget(): Promise<void> {
     const [{ data: items }, { data: log }] = await Promise.all([
       hot.getList({}),
@@ -242,7 +252,7 @@ export function createTieredProvider<T extends Record<string, any>>(
     const records = new Map(log.map((r) => [r.id, r]));
     const residents = items.map((item, index) => {
       const id = idOf(item);
-      return { id, index, record: records.get(id) };
+  return { id, index, record: records.get(id) };
     });
     await forget(selectEvictions(residents, maxItems));
   }
@@ -360,7 +370,7 @@ export function createTieredProvider<T extends Record<string, any>>(
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
-      const item = await cold.update(id, data);
+      const item = await goneForgotten(id, () => cold.update(id, data));
       await refresh([item]);
       return item;
     },
@@ -372,7 +382,7 @@ export function createTieredProvider<T extends Record<string, any>>(
     },
 
     async delete(id: string): Promise<void> {
-      await cold.delete(id);
+      await goneForgotten(id, () => cold.delete(id));
       await cacheJob(() => forget([id]));
     },
 

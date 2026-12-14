@@ -6,6 +6,7 @@
  * Consumers see a single unified DataProvider<T>.
  */
 
+import { isNotFound } from './not-found.js';
 import type { ContentRef } from '@zodal/core';
 import type { ContentWriteInit, DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
@@ -332,8 +333,9 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
         item = (await contentProvider.getOne(id)) as Record<string, any>;
       } catch (err) {
         // Only "no such item" means "no content": a network error or a 500 must not
-        // read as absent (ifAbsent would then overwrite). getOne's rejection carries
-        // no type, so confirm absence with a query and rethrow otherwise.
+        // read as absent (ifAbsent would then overwrite). A typed NotFound says so; an
+        // untyped rejection (an adapter not on #168 yet) is confirmed with a query.
+        if (isNotFound(err)) return null;
         let total: number;
         try {
           total = (await contentProvider.getList({ filter: { field: idField, operator: 'eq', value: id } })).total;
