@@ -174,6 +174,29 @@ describe('labels a person types', () => {
     expect(withLabelName(once, 'urgent', 'URGENT').names).toEqual({ urgent: 'URGENT' });
   });
 
+  it('a name is read only from the scheme\'s own names, never an inherited property', () => {
+    const named = withLabelName(S, 'urgent', 'Urgent!');
+    expect(resolveCustomLabel(named, 'Constructor')).toEqual({ ok: true, id: 'constructor', name: 'Constructor' });
+    expect(describeLabel(named, 'constructor')).toEqual({ id: 'constructor', name: 'Constructor' });
+    expect(describeLabel(named, 'to-string').name).toBe('To string');
+    expect(withLabelName(named, 'constructor', 'Constructor').names).toEqual({ urgent: 'Urgent!', constructor: 'Constructor' });
+    const fromJson = { ...S, names: JSON.parse('{"__proto__": "x", "urgent": "Urgent!"}') as Record<string, string> };
+    expect(describeLabel(fromJson, 'urgent').name).toBe('Urgent!');
+  });
+
+  it('withLabelName keeps no name for an id a person could not have typed', () => {
+    expect(withLabelName(S, 'main', 'Main')).toBe(S);
+    expect(withLabelName(S, 'all', 'All of it')).toBe(S);
+    expect(withLabelName({ ...S, reserved: ['later'] }, 'later', 'Later').names).toBeUndefined();
+    expect(withLabelName(S, 'Foo Bar', 'Foo Bar')).toBe(S);
+    expect(withLabelName(S, 'nofamily/x', 'X')).toBe(S);
+    expect(withLabelName(S, 'saved/a/b', 'AB')).toBe(S);
+    const closed = { ...S, families: S.families.map(f => (f.id === 'saved' ? { ...f, allowCustom: false } : f)) };
+    expect(withLabelName(closed, 'saved/mine', 'Mine')).toBe(closed);
+    expect(withLabelName({ ...S, allowCustom: false }, 'urgent', 'Urgent')).toEqual({ ...S, allowCustom: false });
+    expect(withLabelName(S, 'saved/mine', 'Mine').names).toEqual({ 'saved/mine': 'Mine' });
+  });
+
   it('a scheme\'s names must be non-empty strings', () => {
     expect(labelSchemeProblems({ ...S, names: { urgent: '' } })).toEqual(['the name of label "urgent" must be a non-empty string']);
     expect(labelSchemeProblems({ ...S, names: { urgent: 'Urgent' } })).toEqual([]);

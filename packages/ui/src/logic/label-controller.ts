@@ -109,7 +109,8 @@ export interface LabelController {
   readonly scheme: LabelScheme;
   /**
    * Keep the name a person typed for a label they made (`resolveCustomLabel`'s `name`), so it is
-   * shown as typed; calls `saveNames` when it changes the names. Returns whether it did.
+   * shown as typed; calls `saveNames` when it changes the names. Returns whether it did. Call it
+   * before `apply`, so the redraw `apply` triggers already shows the name.
    */
   nameLabel(id: string, name: string): boolean;
   messages: LabelControllerMessages;
@@ -194,6 +195,20 @@ export function createLabelController(options: LabelControllerOptions = {}): Lab
     void run.finally(() => { if (saving.get(id) === run) saving.delete(id); });
   }
 
+  /**
+   * Send the whole names map, one save after another, so an older slow save cannot land after a
+   * newer one. Only the newest save's failure is said; a name not saved stays shown until reload.
+   */
+  let namesTurn = 0;
+  let namesSaving: Promise<void> = Promise.resolve();
+  function storeNames(names: Readonly<Record<string, string>>): void {
+    if (!options.saveNames) return;
+    const mine = ++namesTurn;
+    const send = () => options.saveNames!(names);
+    const failed = () => { if (namesTurn === mine) say(messages.nameSaveFailed); };
+    namesSaving = namesSaving.then(send).then(undefined, failed);
+  }
+
   function commit(changes: LabelItemChange[], given?: LabelVia | LabelChangeOptions): LabelledChange | null {
     const real = changes.filter(({ change }) => change.added.length > 0 || change.removed.length > 0);
     if (real.length === 0) return null;
@@ -238,14 +253,7 @@ export function createLabelController(options: LabelControllerOptions = {}): Lab
       const next = withLabelName(scheme, id, name);
       if (next === scheme) return false;
       scheme = next;
-      // A name that is not saved stays shown until the page reloads; the label itself is saved apart.
-      const failed = () => say(messages.nameSaveFailed);
-      try {
-        const result = options.saveNames?.(next.names ?? {});
-        if (result && typeof result.then === 'function') result.then(undefined, failed);
-      } catch {
-        failed();
-      }
+      storeNames(next.names ?? {});
       return true;
     },
     messages,

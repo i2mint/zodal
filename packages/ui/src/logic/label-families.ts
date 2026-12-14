@@ -325,12 +325,32 @@ export function resolveCustomLabel(scheme: LabelScheme, text: string, familyId?:
     if (family.allowCustom === false) return { ok: false, reason: 'notAllowed' };
     const id = family.id + LABEL_SEPARATOR + slug;
     const known = (family.labels ?? []).find(l => l.id === id || slugifyLabel(l.name) === slug);
-    return { ok: true, id: known?.id ?? id, name: known?.name ?? scheme.names?.[id] ?? text.trim() };
+    return { ok: true, id: known?.id ?? id, name: known?.name ?? keptName(scheme, id) ?? text.trim() };
   }
   if (scheme.allowCustom === false) return { ok: false, reason: 'notAllowed' };
   const taken = scheme.families.some(f => f.id === slug) || (scheme.marks ?? []).some(m => m.id === slug);
   if (taken || slug === MAIN_VIEW || slug === ALL_VIEW || (scheme.reserved ?? []).includes(slug)) return { ok: false, reason: 'reserved' };
-  return { ok: true, id: slug, name: scheme.names?.[slug] ?? text.trim() };
+  return { ok: true, id: slug, name: keptName(scheme, slug) ?? text.trim() };
+}
+
+/** The name kept for `id` in `scheme.names`: an own string property only (never `constructor`). */
+function keptName(scheme: LabelScheme, id: string): string | undefined {
+  const names = scheme.names;
+  if (!names || !Object.hasOwn(names, id)) return undefined;
+  const name = names[id];
+  return typeof name === 'string' ? name : undefined;
+}
+
+/** Could `resolveCustomLabel` give this id for something a person typed? */
+function isTypedId(scheme: LabelScheme, id: string): boolean {
+  const [head, tail, ...rest] = id.split(LABEL_SEPARATOR);
+  if (rest.length > 0 || !head) return false;
+  if (tail !== undefined) {
+    const family = scheme.families.find(f => f.id === head);
+    return family !== undefined && family.allowCustom !== false && isSlug(tail);
+  }
+  return scheme.allowCustom !== false && isSlug(head) && head !== MAIN_VIEW && head !== ALL_VIEW
+    && !(scheme.reserved ?? []).includes(head);
 }
 
 /** Is `id` one of the scheme's own labels (a family, a specific label it lists, or a mark)? */
@@ -341,12 +361,14 @@ function isDefined(scheme: LabelScheme, id: string): boolean {
 
 /**
  * The scheme with `name` kept for the label `id` a person made, so `describeLabel` shows it as
- * typed. The same scheme back when there is nothing to keep: a label the scheme defines, an empty
- * name, or the name already kept. Store the result's `names` where the labels are stored.
+ * typed. The same scheme back when there is nothing to keep: a label the scheme defines, an id
+ * `resolveCustomLabel` could not have given (a view's, a reserved one, one under a family that
+ * takes no typed labels), an empty name, or the name already kept. Store the result's `names`
+ * where the labels are stored.
  */
 export function withLabelName(scheme: LabelScheme, id: string, name: string): LabelScheme {
-  const trimmed = name.trim();
-  if (!trimmed || isDefined(scheme, id) || scheme.names?.[id] === trimmed) return scheme;
+  const trimmed = typeof name === 'string' ? name.trim() : '';
+  if (!trimmed || isDefined(scheme, id) || !isTypedId(scheme, id) || keptName(scheme, id) === trimmed) return scheme;
   return { ...scheme, names: { ...scheme.names, [id]: trimmed } };
 }
 
@@ -362,7 +384,7 @@ export function describeLabel(scheme: LabelScheme, id: string): LabelDef {
   }
   const mark = (scheme.marks ?? []).find(m => m.id === id);
   if (mark) return mark;
-  const typed = scheme.names?.[id];
+  const typed = keptName(scheme, id);
   if (typed) return { id, name: typed };
   const tail = id.slice(id.lastIndexOf(LABEL_SEPARATOR) + 1).replace(/-/g, ' ');
   return { id, name: tail.charAt(0).toUpperCase() + tail.slice(1) };
