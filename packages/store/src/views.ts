@@ -12,7 +12,7 @@ import { defaultIdOf } from '@zodal/core';
 import type { FilterExpression, IdOf, ItemId } from '@zodal/core';
 import type { DataProvider } from './data-provider.js';
 import { isMissingItem } from './not-found.js';
-import { getManyByField, walkEnded } from './by-ids.js';
+import { getManyByField } from './by-ids.js';
 
 /**
  * A selection as these resolvers read it: zodal's `Selection`, or any read-only value of the same
@@ -93,27 +93,32 @@ async function walkQuery<T>(
   { idOf = defaultIdOf, pageSize = RESOLVE_PAGE_SIZE }: ResolveIdsOptions<T>,
 ): Promise<{ matches: T[]; countChanged: boolean }> {
   checkPositive('pageSize', pageSize);
-  const { filter, search } = selection.query;
+  const { search } = selection.query;
+  const filter = selection.query.filter ?? undefined; // null, as JSON says "no filter", is no filter
   if (filter !== undefined && !isFilterShaped(filter)) {
     throw new TypeError(`resolveSelection: the selection's query.filter is not a zodal FilterExpression ({ field, operator, value } or and / or / not): ${JSON.stringify(filter)}`);
   }
   const matches: T[] = [];
   const seen = new Set<ItemId>();
   let read = 0;
-  let previous: ItemId[] | undefined;
   for (let page = 1; ; page++) {
     const { data, total } = await provider.getList({ filter: filter as FilterExpression | undefined, search: search || undefined, pagination: { page, pageSize } });
-    const ids = data.map((item) => idOf(item));
-    data.forEach((item, i) => {
-      if (seen.has(ids[i]!)) return; // a page boundary that moved under the walk
-      seen.add(ids[i]!);
+    let fresh = 0;
+    for (const item of data) {
+      const id = idOf(item);
+      if (id == null || id === '' || (idOf === defaultIdOf && (item as { id?: unknown }).id == null)) {
+        throw new TypeError(`resolveSelection: an item has no id (${JSON.stringify(item)?.slice(0, 120)}); pass idOf`);
+      }
+      if (seen.has(id)) continue; // a page boundary that moved under the walk
+      seen.add(id);
       matches.push(item);
-    });
+      fresh++;
+    }
     read += data.length;
-    // Every match read (a provider that caps its page size returns short pages, so a short page is
-    // not the end), or a page that brings nothing new (a provider that ignores pagination).
-    if (read >= total || walkEnded(ids, previous, pageSize)) break;
-    previous = ids;
+    // Every match read (a provider that caps its page size, or uses its own, returns pages of
+    // another length, so a page's length says nothing), or a page with no item not seen before
+    // (a provider that ignores pagination, or pages that wrap around).
+    if (read >= total || !fresh) break;
   }
   // `expectedCount` is the count of matches the person saw, before their exceptions.
   return { matches, countChanged: selection.expectedCount !== undefined && matches.length !== selection.expectedCount };
@@ -125,8 +130,8 @@ export interface ResolveItemsOptions<T> extends ResolveIdsOptions<T> {
    * selection, `include`) are fetched with an `in` query per 100 ids instead of a `getOne` each.
    * Give it when the selection's keys are not the provider's ids (`getOne` would not find them),
    * and only when the provider filters `in` on it (an error from that query rejects). Default:
-   * none, so ids are fetched with `getOne` (the provider's own id contract). Also `getOne` when
-   * the provider's `filterOperators` say the field does not take `in`.
+   * none, so ids are fetched with `getOne` (the provider's own id contract). When the provider's
+   * `filterOperators` say the field does not take `in`, one `eq` query per id instead.
    */
   idField?: string;
   /** At most this many `getOne` calls at once, when ids are fetched one by one. Default: 8. */
@@ -202,6 +207,12 @@ async function fetchByIds<T>(
   if (!ids.length) return new Map();
   const ops = idField === undefined ? undefined : provider.getCapabilities?.()?.filterOperators?.[idField];
   if (idField !== undefined && (!ops || ops.includes('in'))) return getManyByField(provider, idField, ids);
+  // With idField, the keys may not be the provider's ids: ask by the field (eq), never getOne.
+  const one = async (id: ItemId): Promise<T | undefined> => {
+    if (idField === undefined) return provider.getOne(id);
+    const { data } = await provider.getList({ filter: { field: idField, operator: 'eq', value: id }, pagination: { page: 1, pageSize: 1 } });
+    return data[0];
+  };
   const found = new Map<ItemId, T>();
   let next = 0;
   let failed = false;
@@ -209,7 +220,7 @@ async function fetchByIds<T>(
     while (!failed && next < ids.length) {
       const id = ids[next++]!;
       try {
-        const item = await provider.getOne(id);
+        const item = await one(id);
         if (item != null) found.set(id, item);
       } catch (e) {
         if (isMissingItem(e)) continue; // NotFound, a 404, or an adapter's untyped not-found error

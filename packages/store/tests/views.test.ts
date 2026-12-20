@@ -124,17 +124,47 @@ describe('resolveSelectionItems: the items for acture\'s resolve seam (#189)', (
     expect(got.missing).toEqual(['3']);
   });
 
-  it('falls back to getOne when the provider will not take in on the id field', async () => {
-    const inner = songs();
-    const strict: DataProvider<(typeof items)[number]> = {
-      ...inner,
-      getCapabilities: () => ({ ...inner.getCapabilities!(), filterOperators: { id: ['eq'] } }),
+  it('asks by the field (eq per id) when the provider will not take in on it, never getOne', async () => {
+    const bySlug = createInMemoryProvider([{ id: '1', slug: 'a' }, { id: '2', slug: 'b' }]);
+    const strict: DataProvider<{ id: string; slug: string }> = {
+      ...bySlug,
+      getCapabilities: () => ({ ...bySlug.getCapabilities!(), filterOperators: { slug: ['eq'] } }),
     };
     const getOne = vi.spyOn(strict, 'getOne');
-    const got = await resolveSelectionItems(strict, selectIds(['a', 'zz']), { idField: 'id' });
-    expect(got.items.map((i) => i.id)).toEqual(['a']);
+    const got = await resolveSelectionItems(strict, selectIds(['a', 'zz']), { idField: 'slug', idOf: (i) => i.slug });
+    expect(got.items.map((i) => i.slug)).toEqual(['a']);
     expect(got.missing).toEqual(['zz']);
-    expect(getOne).toHaveBeenCalledTimes(2);
+    expect(getOne).not.toHaveBeenCalled();
+  });
+
+  it('walks a provider that uses its own page size, and stops on pages that wrap around', async () => {
+    const rows = Array.from({ length: 250 }, (_, i) => ({ id: `w${i}`, kind: 'x' }));
+    const inner = createInMemoryProvider(rows);
+    const ownSize: DataProvider<(typeof rows)[number]> = {
+      ...inner,
+      getList: (params) => inner.getList({ ...params, pagination: params.pagination && { ...params.pagination, pageSize: 100 } }),
+    };
+    expect((await resolveSelectionItems(ownSize, { kind: 'query', query: xs }, { pageSize: 50 })).matched).toBe(250);
+
+    let calls = 0;
+    const wrapping: DataProvider<(typeof rows)[number]> = {
+      ...inner,
+      getList: async (params) => {
+        calls++;
+        const page = ((params.pagination!.page - 1) % 2) + 1; // page 3 is page 1 again; no true total
+        const got = await inner.getList({ ...params, pagination: { page, pageSize: 10 } });
+        return { data: got.data, total: Number.MAX_SAFE_INTEGER };
+      },
+    };
+    expect((await resolveSelectionItems(wrapping, { kind: 'query', query: {} }, { pageSize: 10 })).matched).toBe(20);
+    expect(calls).toBe(3);
+  });
+
+  it('reads a null filter as no filter, and refuses items with no id', async () => {
+    const provider = songs();
+    expect((await resolveSelectionItems(provider, { kind: 'query', query: { filter: null } })).matched).toBe(3);
+    const noIds = createInMemoryProvider([{ name: 'x' }, { name: 'y' }] as unknown as { id: string }[], { idField: 'name' } as never);
+    await expect(resolveSelectionItems(noIds, { kind: 'query', query: {} })).rejects.toThrow(/has no id.*pass idOf/);
   });
 
   it('reads an adapter\'s untyped "not found" as missing', async () => {

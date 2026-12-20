@@ -10,17 +10,11 @@ export const BY_IDS_CHUNK = 100;
 /** Rows asked for per page: more than a chunk, so a provider that ignores the filter is read in few pages. */
 const BY_IDS_PAGE = 500;
 
-/** Whether a page brings nothing a walk has not had: empty, the same rows as the last, or more than asked (pagination ignored). */
-export function walkEnded(ids: readonly unknown[], previous: readonly unknown[] | undefined, pageSize: number): boolean {
-  if (!ids.length || ids.length > pageSize) return true;
-  return !!previous && previous.length === ids.length && ids.every((id, i) => id === previous[i]);
-}
-
 /**
  * The items whose `field` holds one of `ids`, by id (as a string). An id stored as a number is
  * found too (an id that reads as a safe integer is also asked for as a number). Each chunk is read
- * until every id in it is found, the provider's `total` is reached, or a page brings nothing new,
- * so a provider that caps its page size still returns every match. An id absent from the result
+ * until every id in it is found, the provider's `total` is reached, or a page brings no row not
+ * seen before, so a provider that caps its page size still returns every match. An id absent from the result
  * has no item, provided the provider reports `total` truly. The provider must take `in` on `field`.
  */
 export async function getManyByField<T>(
@@ -36,16 +30,21 @@ export async function getManyByField<T>(
     const asked: (string | number)[] = [...part];
     for (const id of part) if (/^-?\d+$/.test(id) && Number.isSafeInteger(Number(id))) asked.push(Number(id));
     let read = 0;
-    let previous: unknown[] | undefined;
+    const seen = new Set<string>();
     for (let page = 1; ; page++) {
       const { data, total } = await provider.getList({ filter: { field, operator: 'in', value: asked }, pagination: { page, pageSize: BY_IDS_PAGE } });
-      const keys = data.map((row) => String((row as Record<string, unknown>)[field]));
-      keys.forEach((key, i) => {
-        if (wanted.delete(key)) found.set(key, data[i]!);
-      });
+      let fresh = 0;
+      for (const row of data) {
+        const key = String((row as Record<string, unknown>)[field]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        fresh++;
+        if (wanted.delete(key)) found.set(key, row);
+      }
       read += data.length;
-      if (!wanted.size || read >= total || walkEnded(keys, previous, BY_IDS_PAGE)) break;
-      previous = keys;
+      // Every asked id found, every match read, or a page with no row not seen before (a provider
+      // that ignores pagination, or pages that wrap around).
+      if (!wanted.size || read >= total || !fresh) break;
     }
   }
   return found;
