@@ -20,8 +20,9 @@
  * Not walked, returned as they are: buffers and typed arrays, `Date`, `RegExp`, `Promise`, `Map`,
  * `Set` and the weak collections (i2mint/zodal#195). At most `maxObjects` objects are read; one
  * left unread (a huge graph, such as a live socket) or that cannot be inspected (a revoked Proxy)
- * is replaced by {@link TOO_DEEP} in the rebuilt parent. A value with nothing to scrub comes back
- * as it was, whatever its size.
+ * is replaced by {@link TOO_DEEP} in the rebuilt parent: what was never read is withheld, never
+ * passed on. So a value with nothing to scrub comes back as it was when it holds at most
+ * `maxObjects` objects; past that, its unread part is withheld.
  */
 
 /** What replaces an object left unread (past `maxObjects`, or that cannot be inspected). */
@@ -32,7 +33,7 @@ export interface ScrubThrownOptions {
   clean: (text: string) => string;
   /** An error's `name` this says to keep is left as it is (a type name such as `NotFound`). Default: none. */
   keepName?: (name: string) => boolean;
-  /** Read at most this many objects, nearest first. Default: 5000. */
+  /** Read at most this many objects, nearest first (a positive integer, or `Infinity`). Default: 5000. */
   maxObjects?: number;
 }
 
@@ -68,14 +69,17 @@ function shellOf(obj: object): object {
 }
 
 /** `value` with every string it holds passed through `clean` (see the module doc). */
-export function scrubThrown(value: unknown, { clean, keepName = () => false, maxObjects = 5000 }: ScrubThrownOptions): unknown {
+export function scrubThrown(value: unknown, { clean, keepName = () => false, maxObjects: asked }: ScrubThrownOptions): unknown {
+  const maxObjects = asked === Infinity || (Number.isInteger(asked) && asked! > 0) ? asked! : 5000;
   if (typeof value === 'string') return clean(value);
   if (!isWalkable(value)) return value;
 
   interface Read {
     fields: Map<PropertyKey, unknown>;
-    /** Fields past `maxDepth`. */
+    /** Fields withheld: left unread (past `maxObjects`) or that cannot be inspected. */
     cut: Set<PropertyKey>;
+    /** Its keys could not be listed (a Proxy whose trap throws): withheld where it is referenced. */
+    opaque?: boolean;
     dirty: boolean;
     parents: Set<object>;
   }
@@ -89,7 +93,15 @@ export function scrubThrown(value: unknown, { clean, keepName = () => false, max
   for (let at = 0; at < queue.length; at++) {
     const obj = queue[at]!;
     const r = reads.get(obj)!;
-    for (const k of fieldsOf(obj)) {
+    let keys: PropertyKey[];
+    try {
+      keys = fieldsOf(obj);
+    } catch {
+      if (obj === value) throw new TypeError('scrubThrown: the value cannot be inspected');
+      r.opaque = true;
+      continue;
+    }
+    for (const k of keys) {
       let v: unknown;
       try {
         v = (obj as any)[k];
@@ -123,6 +135,16 @@ export function scrubThrown(value: unknown, { clean, keepName = () => false, max
         queue.push(child);
       }
       reads.get(child)!.parents.add(obj);
+    }
+  }
+
+  // An object whose keys could not be listed is withheld in each parent that holds it.
+  for (const [obj, r] of reads) {
+    if (!r.opaque) continue;
+    for (const p of r.parents) {
+      const pr = reads.get(p)!;
+      for (const [k, v] of pr.fields) if (v === obj) pr.cut.add(k);
+      pr.dirty = true;
     }
   }
 
@@ -170,12 +192,18 @@ export function scrubThrown(value: unknown, { clean, keepName = () => false, max
     }
     return true;
   };
-  // Errors that cannot be written in place become copies, and every rebuilt object is filled again
-  // so references to them lead to the copies. A copy always fills, so each round has fewer to go.
-  for (;;) {
-    const stuck = [...rebuild].filter((o) => !fill(o));
-    if (!stuck.length) break;
-    for (const o of stuck) target.set(o, shellOf(o));
+  // Errors that cannot be written in place become copies; then only they and the rebuilt objects
+  // that hold them are filled again, so references lead to the copies. A copy always fills, and an
+  // object turns into a copy at most once, so each edge is filled a bounded number of times.
+  let pending = new Set(rebuild);
+  while (pending.size) {
+    const stuck = [...pending].filter((o) => !fill(o));
+    pending = new Set();
+    for (const o of stuck) {
+      target.set(o, shellOf(o));
+      pending.add(o);
+      for (const p of reads.get(o)!.parents) if (rebuild.has(p)) pending.add(p);
+    }
   }
   return target.get(value) ?? value;
 }

@@ -4,6 +4,9 @@ import { scrubThrown, TOO_DEEP } from '../src/scrub-thrown.js';
 const NEEDLE = 'made-up-needle-42';
 const clean = (text: string) => text.split(NEEDLE).join('[secret]');
 const scrub = (v: unknown, maxObjects?: number) => scrubThrown(v, { clean, maxObjects });
+class NotFoundLike extends Error {
+  override name = 'NotFoundLike';
+}
 
 describe('scrubThrown (#184)', () => {
   it('rewrites an error in place, keeping its identity, and leaves a value with no secret untouched', () => {
@@ -45,15 +48,55 @@ describe('scrubThrown (#184)', () => {
     for (let n = chain.length - 1; n >= 0; n--, c = (c as Error).cause) expect(c).toBe(chain[n]);
   });
 
-  it('copies many stuck errors in a bounded number of rounds', () => {
-    const stuck = (n: number) => {
+  it('copies stuck errors, side by side or chained, filling each a bounded number of times', () => {
+    const stuck = (n: number, cause?: Error) => {
       const e = new Error('x');
       Object.defineProperty(e, 'detail', { get: () => `d${n} ${NEEDLE}`, enumerable: true, configurable: false });
+      if (cause) Object.defineProperty(e, 'cause', { value: cause, writable: false, enumerable: false, configurable: false });
       return e;
     };
-    const agg = new AggregateError(Array.from({ length: 2000 }, (_, n) => stuck(n)), 'many');
-    const out = scrub(agg) as AggregateError; // one restart per stuck error would take tens of seconds
-    expect(out.errors[1999].detail).toBe('d1999 [secret]');
+    const N = 300;
+    let calls = 0;
+    const counted = (text: string) => (calls++, clean(text));
+    const agg = new AggregateError(Array.from({ length: N }, (_, n) => stuck(n)), 'many');
+    const out = scrubThrown(agg, { clean: counted }) as AggregateError;
+    expect(out.errors[N - 1].detail).toBe(`d${N - 1} [secret]`);
+    expect(calls).toBeLessThan(20 * N); // one refill per stuck error would be ~N² calls
+
+    // A chain where only the bottom holds the secret: each parent is stuck only once its cause
+    // (a read-only field) has become a copy, one link per round.
+    calls = 0;
+    let chain: Error = stuck(0);
+    for (let n = 1; n < N; n++) {
+      const parent = new Error(`level ${n}`);
+      Object.defineProperty(parent, 'cause', { value: chain, writable: false, enumerable: false, configurable: false });
+      chain = parent;
+    }
+    const top = scrubThrown(chain, { clean: counted }) as any;
+    let bottom = top;
+    let depth = 1;
+    for (; bottom.cause; bottom = bottom.cause) depth++;
+    expect(depth).toBe(N);
+    expect(bottom.detail).toBe('d0 [secret]');
+    expect(calls).toBeLessThan(20 * N);
+  });
+
+  it('withholds past the budget even in a clean error (what was never read is never passed on)', () => {
+    const items = Array.from({ length: 20 }, (_, n) => ({ n }));
+    const e = Object.assign(new Error('clean'), { items });
+    const out = scrub(e, 10) as any;
+    expect(out.items).not.toBe(items);
+    expect(out.items.filter((x: unknown) => x === TOO_DEEP).length).toBeGreaterThan(0);
+    expect(scrub(e)).toBe(e); // within the default budget: as it was
+  });
+
+  it('withholds an object whose keys cannot be listed, keeping the error', () => {
+    const opaque = new Proxy({}, { ownKeys: () => { throw new Error('no keys'); } });
+    const e = Object.assign(new NotFoundLike(`m ${NEEDLE}`), { opaque });
+    const out = scrub(e) as any;
+    expect(out).toBe(e);
+    expect(out.name).toBe('NotFoundLike');
+    expect(out.opaque).toBe(TOO_DEEP);
   });
 
   it('withholds a value that cannot be inspected (a revoked Proxy), keeping the rest', () => {

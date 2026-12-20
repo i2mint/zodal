@@ -396,7 +396,7 @@ describe('errors of a created provider (#27)', () => {
     expect(isNotFound(await caught(() => p.delete('x')))).toBe(true);
   });
 
-  it('scrubs fields that cannot be written in place: read-only, getter-only, a frozen class instance, too deep', async () => {
+  it('scrubs fields that cannot be written in place: read-only, getter-only, a frozen class instance, a deep nest', async () => {
     class HttpCall {
       constructor(readonly url: string) {}
     }
