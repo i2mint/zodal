@@ -7,7 +7,8 @@
  *
  * How, in three passes, so nothing is read twice and nothing live is damaged:
  *
- * 1. **Read** every reachable object once (each field read once: a getter runs once).
+ * 1. **Read** every reachable object once, nearest first (each field read once; a field written
+ *    back is read again to check the write held).
  * 2. **Mark** the objects that hold a string `clean` changes, and every object that leads to one
  *    (cycles included): only those are rebuilt; the rest come back as they were.
  * 3. **Rebuild.** An error is rewritten in place, so it keeps its identity; when a field of it
@@ -17,20 +18,22 @@
  *    each field's enumerable flag; an error's copy is a real `Error`.
  *
  * Not walked, returned as they are: buffers and typed arrays, `Date`, `RegExp`, `Promise`, `Map`,
- * `Set` and the weak collections (i2mint/zodal#195). An object nested deeper than `maxDepth` is
- * replaced by {@link TOO_DEEP} in the rebuilt parent.
+ * `Set` and the weak collections (i2mint/zodal#195). At most `maxObjects` objects are read; one
+ * left unread (a huge graph, such as a live socket) or that cannot be inspected (a revoked Proxy)
+ * is replaced by {@link TOO_DEEP} in the rebuilt parent. A value with nothing to scrub comes back
+ * as it was, whatever its size.
  */
 
-/** What replaces an object nested too deep to scrub. */
-export const TOO_DEEP = '[withheld: nested too deep to scrub]';
+/** What replaces an object left unread (past `maxObjects`, or that cannot be inspected). */
+export const TOO_DEEP = '[withheld: too large to scrub]';
 
 export interface ScrubThrownOptions {
   /** The text with its secrets replaced. */
   clean: (text: string) => string;
   /** An error's `name` this says to keep is left as it is (a type name such as `NotFound`). Default: none. */
   keepName?: (name: string) => boolean;
-  /** Objects deeper than this are withheld. Default: 8. */
-  maxDepth?: number;
+  /** Read at most this many objects, nearest first. Default: 5000. */
+  maxObjects?: number;
 }
 
 /** Fields an error may hold on its prototype or as non-enumerable own fields. */
@@ -65,7 +68,7 @@ function shellOf(obj: object): object {
 }
 
 /** `value` with every string it holds passed through `clean` (see the module doc). */
-export function scrubThrown(value: unknown, { clean, keepName = () => false, maxDepth = 8 }: ScrubThrownOptions): unknown {
+export function scrubThrown(value: unknown, { clean, keepName = () => false, maxObjects = 5000 }: ScrubThrownOptions): unknown {
   if (typeof value === 'string') return clean(value);
   if (!isWalkable(value)) return value;
 
@@ -79,10 +82,13 @@ export function scrubThrown(value: unknown, { clean, keepName = () => false, max
   const reads = new Map<object, Read>();
   const keptName = (obj: object, k: PropertyKey, v: string) => k === 'name' && obj instanceof Error && keepName(v);
 
-  // 1. Read.
-  const read = (obj: object, depth: number) => {
-    const r: Read = { fields: new Map(), cut: new Set(), dirty: false, parents: new Set() };
-    reads.set(obj, r);
+  // 1. Read, breadth first, so what is left unread is what is farthest away.
+  const fresh = (): Read => ({ fields: new Map(), cut: new Set(), dirty: false, parents: new Set() });
+  reads.set(value, fresh());
+  const queue: object[] = [value];
+  for (let at = 0; at < queue.length; at++) {
+    const obj = queue[at]!;
+    const r = reads.get(obj)!;
     for (const k of fieldsOf(obj)) {
       let v: unknown;
       try {
@@ -93,20 +99,32 @@ export function scrubThrown(value: unknown, { clean, keepName = () => false, max
       r.fields.set(k, v);
       if (typeof v === 'string') {
         if (!keptName(obj, k, v) && clean(v) !== v) r.dirty = true;
-      } else if (isWalkable(v)) {
-        if (!reads.has(v)) {
-          if (depth >= maxDepth) {
-            r.cut.add(k);
-            r.dirty = true;
-            continue;
-          }
-          read(v, depth + 1);
-        }
-        reads.get(v)!.parents.add(obj);
+        continue;
       }
+      let walkable: boolean;
+      try {
+        walkable = isWalkable(v);
+      } catch {
+        walkable = true; // cannot be inspected (a revoked Proxy): withheld below
+        r.cut.add(k);
+        r.dirty = true;
+        continue;
+      }
+      if (!walkable) continue;
+      const child = v as object;
+      if (!reads.has(child)) {
+        // Past the budget, only an object that may hold a secret matters, and that is unknown: withhold it.
+        if (reads.size >= maxObjects) {
+          r.cut.add(k);
+          r.dirty = true;
+          continue;
+        }
+        reads.set(child, fresh());
+        queue.push(child);
+      }
+      reads.get(child)!.parents.add(obj);
     }
-  };
-  read(value, 0);
+  }
 
   // 2. Mark: what holds a secret, and everything that leads to it.
   const rebuild = new Set<object>();
@@ -152,12 +170,12 @@ export function scrubThrown(value: unknown, { clean, keepName = () => false, max
     }
     return true;
   };
-  // An error that cannot be written in place becomes a copy, and every rebuilt object is filled
-  // again so references to it lead to the copy. At most one more round per such error.
+  // Errors that cannot be written in place become copies, and every rebuilt object is filled again
+  // so references to them lead to the copies. A copy always fills, so each round has fewer to go.
   for (;;) {
-    const stuck = [...rebuild].find((o) => !fill(o));
-    if (!stuck) break;
-    target.set(stuck, shellOf(stuck));
+    const stuck = [...rebuild].filter((o) => !fill(o));
+    if (!stuck.length) break;
+    for (const o of stuck) target.set(o, shellOf(o));
   }
   return target.get(value) ?? value;
 }

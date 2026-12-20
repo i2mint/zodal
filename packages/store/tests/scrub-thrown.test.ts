@@ -3,7 +3,7 @@ import { scrubThrown, TOO_DEEP } from '../src/scrub-thrown.js';
 
 const NEEDLE = 'made-up-needle-42';
 const clean = (text: string) => text.split(NEEDLE).join('[secret]');
-const scrub = (v: unknown, maxDepth?: number) => scrubThrown(v, { clean, maxDepth });
+const scrub = (v: unknown, maxObjects?: number) => scrubThrown(v, { clean, maxObjects });
 
 describe('scrubThrown (#184)', () => {
   it('rewrites an error in place, keeping its identity, and leaves a value with no secret untouched', () => {
@@ -25,12 +25,45 @@ describe('scrubThrown (#184)', () => {
     expect(config.headers.Authorization).toBe(`Bearer ${NEEDLE}`);
   });
 
-  it('withholds what is nested too deep in the copy, and leaves the live object alone', () => {
+  it('withholds what is past the read budget in the copy, and leaves the live object alone', () => {
     const live: any = { a: { b: { c: { d: NEEDLE } } } };
     const e = Object.assign(new Error('x'), { live });
-    const out = scrub(e, 2) as any;
+    const out = scrub(e, 3) as any; // e, live, live.a
     expect(out.live.a.b).toBe(TOO_DEEP);
     expect(live.a.b.c.d).toBe(NEEDLE);
+  });
+
+  it('returns a deep error with nothing to scrub as it was, every object of it', () => {
+    let e = new Error('level 0');
+    const chain = [e];
+    for (let n = 1; n < 20; n++) chain.push((e = new Error(`level ${n}`, { cause: e })));
+    const live = { socket: { parser: { buffer: { state: { deep: { deeper: { deepest: { end: true } } } } } } } };
+    const top = Object.assign(new Error('top', { cause: e }), { request: live });
+    expect(scrub(top)).toBe(top);
+    expect(top.request).toBe(live);
+    let c: unknown = top.cause;
+    for (let n = chain.length - 1; n >= 0; n--, c = (c as Error).cause) expect(c).toBe(chain[n]);
+  });
+
+  it('copies many stuck errors in a bounded number of rounds', () => {
+    const stuck = (n: number) => {
+      const e = new Error('x');
+      Object.defineProperty(e, 'detail', { get: () => `d${n} ${NEEDLE}`, enumerable: true, configurable: false });
+      return e;
+    };
+    const agg = new AggregateError(Array.from({ length: 2000 }, (_, n) => stuck(n)), 'many');
+    const out = scrub(agg) as AggregateError; // one restart per stuck error would take tens of seconds
+    expect(out.errors[1999].detail).toBe('d1999 [secret]');
+  });
+
+  it('withholds a value that cannot be inspected (a revoked Proxy), keeping the rest', () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    const e = Object.assign(new Error(`m ${NEEDLE}`), { gone: proxy });
+    const out = scrub(e) as any;
+    expect(out).toBe(e);
+    expect(out.message).toBe('m [secret]');
+    expect(out.gone).toBe(TOO_DEEP);
   });
 
   it('reads each field once: a getter that throws on a second read neither leaks nor runs twice', () => {
