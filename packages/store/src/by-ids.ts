@@ -11,10 +11,48 @@ export const BY_IDS_CHUNK = 100;
 const BY_IDS_PAGE = 500;
 
 /**
+ * Every row of a paged query, each once (by `keyOf`), in the provider's order. `read(page, pageSize)`
+ * asks for one page. The walk ends when the distinct rows reach `total`, on an empty page, when
+ * `done()` says so, or on pages with no row not seen before: at once with no total, at the second
+ * in a row with one (an unstable order can repeat a page; a provider that ignores pagination, or
+ * wraps around, repeats forever). A page shorter than asked before the end means the provider caps
+ * its page size, possibly after taking the offset from the size asked (PostgREST's max rows): the
+ * walk goes on at that size, from a page that starts at or before the rows it has, so none is skipped.
+ */
+export async function walkPages<R>(
+  read: (page: number, pageSize: number) => Promise<{ data: R[]; total: number }>,
+  keyOf: (row: R) => string,
+  { pageSize, done = () => false }: { pageSize: number; done?: () => boolean },
+): Promise<R[]> {
+  const rows: R[] = [];
+  const seen = new Set<string>();
+  let size = pageSize;
+  let stale = 0;
+  for (let page = 1; ; page++) {
+    const { data, total } = await read(page, size);
+    let fresh = 0;
+    for (const row of data) {
+      const key = keyOf(row);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push(row);
+      fresh++;
+    }
+    stale = fresh ? 0 : stale + 1;
+    if (done() || seen.size >= total || !data.length || stale >= (Number.isFinite(total) ? 2 : 1)) break;
+    if (data.length < size) {
+      size = data.length;
+      page = Math.floor(seen.size / size); // the next page starts at or before the rows seen
+    }
+  }
+  return rows;
+}
+
+/**
  * The items whose `field` holds one of `ids`, by id (as a string). An id stored as a number is
  * found too (an id that reads as a safe integer is also asked for as a number). Each chunk is read
- * until every id in it is found, the provider's `total` is reached, or a page brings no row not
- * seen before, so a provider that caps its page size still returns every match. An id absent from the result
+ * with {@link walkPages} until every id in it is found, so a provider that caps its page size still
+ * returns every match. An id absent from the result
  * has no item, provided the provider reports `total` truly. The provider must take `in` on `field`.
  */
 export async function getManyByField<T>(
@@ -29,24 +67,19 @@ export async function getManyByField<T>(
     const wanted = new Set(part);
     const asked: (string | number)[] = [...part];
     for (const id of part) if (/^-?\d+$/.test(id) && Number.isSafeInteger(Number(id))) asked.push(Number(id));
-    const seen = new Set<string>();
-    let stale = 0;
-    for (let page = 1; ; page++) {
-      const { data, total } = await provider.getList({ filter: { field, operator: 'in', value: asked }, pagination: { page, pageSize: BY_IDS_PAGE } });
-      let fresh = 0;
-      for (const row of data) {
-        const key = String((row as Record<string, unknown>)[field]);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        fresh++;
-        if (wanted.delete(key)) found.set(key, row);
-      }
-      // Every asked id found, every match read, or pages with no row not seen before: at once
-      // with no total, at the second in a row with one (an unstable order can repeat a page; a
-      // provider that ignores pagination, or pages that wrap around, repeat forever).
-      stale = fresh ? 0 : stale + 1;
-      if (!wanted.size || seen.size >= total || !data.length || stale >= (Number.isFinite(total) ? 2 : 1)) break;
-    }
+    const keyOf = (row: T) => String((row as Record<string, unknown>)[field]);
+    await walkPages(
+      (page, pageSize) => provider.getList({ filter: { field, operator: 'in', value: asked }, pagination: { page, pageSize } }),
+      (row) => {
+        const key = keyOf(row);
+        if (wanted.has(key)) {
+          wanted.delete(key);
+          found.set(key, row);
+        }
+        return key;
+      },
+      { pageSize: BY_IDS_PAGE, done: () => !wanted.size },
+    );
   }
   return found;
 }

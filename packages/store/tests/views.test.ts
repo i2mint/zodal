@@ -162,6 +162,38 @@ describe('resolveSelectionItems: the items for acture\'s resolve seam (#189)', (
     await expect(resolveSelectionItems(broken, selectIds(['1']), { idField: 'n' })).rejects.toThrow(/no such route/);
   });
 
+  it('reads every row from a provider that takes the offset from the size asked, then caps it (PostgREST max rows)', async () => {
+    const rows = Array.from({ length: 1200 }, (_, i) => ({ id: `r${String(i).padStart(4, '0')}`, slug: `s${i}`, kind: 'x' }));
+    const inner = createInMemoryProvider(rows);
+    const capped: DataProvider<(typeof rows)[number]> = {
+      ...inner,
+      getList: async (params) => {
+        const { page, pageSize } = params.pagination!;
+        const all = await inner.getList({ filter: params.filter, search: params.search, sort: [{ id: 'id', desc: false }] });
+        const from = (page - 1) * pageSize;
+        return { data: all.data.slice(from, from + Math.min(pageSize, 100)), total: all.total };
+      },
+    };
+    const got = await resolveSelectionItems(capped, { kind: 'query', query: {} }, { pageSize: 500 });
+    expect(got.matched).toBe(1200);
+    expect(new Set(got.items.map((r) => r.id)).size).toBe(1200);
+    // the id lookup by `in` walks the same way
+    const slugs = rows.slice(0, 250).map((r) => r.slug);
+    const byIn = await resolveSelectionItems(capped, selectIds(slugs), { idField: 'slug', idOf: (r) => r.slug });
+    expect(byIn.items).toHaveLength(250);
+    expect(byIn.missing).toEqual([]);
+  });
+
+  it("reads filterOperators' '*' entry for a field without its own", async () => {
+    const rows = [{ id: 'x1', slug: 'a' }];
+    const inner = createInMemoryProvider(rows);
+    const eqOnly: DataProvider<(typeof rows)[number]> = { ...inner, getCapabilities: () => ({ ...inner.getCapabilities!(), filterOperators: { '*': ['eq'] } }) };
+    const got = await resolveSelectionItems(eqOnly, selectIds(['a']), { idField: 'slug', idOf: (r) => r.slug });
+    expect(got.items.map((r) => r.id)).toEqual(['x1']);
+    const none: DataProvider<(typeof rows)[number]> = { ...inner, getCapabilities: () => ({ ...inner.getCapabilities!(), filterOperators: { '*': [] } }) };
+    await expect(resolveSelectionItems(none, selectIds(['a']), { idField: 'slug' })).rejects.toThrow(/neither 'in' nor 'eq'/);
+  });
+
   it('walks a provider that uses its own page size, and stops on pages that wrap around', async () => {
     const rows = Array.from({ length: 250 }, (_, i) => ({ id: `w${i}`, kind: 'x' }));
     const inner = createInMemoryProvider(rows);

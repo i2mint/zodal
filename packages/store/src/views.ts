@@ -12,7 +12,7 @@ import { defaultIdOf } from '@zodal/core';
 import type { FilterExpression, IdOf, ItemId } from '@zodal/core';
 import type { DataProvider } from './data-provider.js';
 import { isMissingItem } from './not-found.js';
-import { getManyByField } from './by-ids.js';
+import { getManyByField, walkPages } from './by-ids.js';
 
 /**
  * A selection as these resolvers read it: zodal's `Selection`, or any read-only value of the same
@@ -98,29 +98,19 @@ async function walkQuery<T>(
   if (filter !== undefined && !isFilterShaped(filter)) {
     throw new TypeError(`resolveSelection: the selection's query.filter is not a zodal FilterExpression ({ field, operator, value } or and / or / not): ${JSON.stringify(filter)}`);
   }
-  const matches: T[] = [];
-  const seen = new Set<ItemId>();
-  let stale = 0;
-  for (let page = 1; ; page++) {
-    const { data, total } = await provider.getList({ filter: filter as FilterExpression | undefined, search: search || undefined, pagination: { page, pageSize } });
-    let fresh = 0;
-    for (const item of data) {
-      const id = idOf(item);
-      if (id == null || id === '' || (idOf === defaultIdOf && (item as { id?: unknown }).id == null)) {
-        throw new TypeError(`resolveSelection: an item has no id (${JSON.stringify(item)?.slice(0, 120)}); pass idOf`);
-      }
-      if (seen.has(id)) continue; // a page boundary that moved under the walk
-      seen.add(id);
-      matches.push(item);
-      fresh++;
+  const keyOf = (item: T): string => {
+    const id = idOf(item);
+    if (id == null || id === '' || (idOf === defaultIdOf && (item as { id?: unknown }).id == null)) {
+      throw new TypeError(`resolveSelection: an item has no id (${JSON.stringify(item)?.slice(0, 120)}); pass idOf`);
     }
-    // The walk ends when every match has been seen (counted once; a page's length says nothing: a
-    // provider may cap its page size or use its own), on an empty page, or on pages with no item
-    // not seen before: at once with no total, at the second in a row with one (an unstable order
-    // can repeat one page; a provider that ignores pagination, or wraps around, repeats forever).
-    stale = fresh ? 0 : stale + 1;
-    if (seen.size >= total || !data.length || stale >= (Number.isFinite(total) ? 2 : 1)) break;
-  }
+    return id;
+  };
+  // Each match once, however the provider pages (walkPages: a capped page size, a repeated page).
+  const matches = await walkPages(
+    (page, size) => provider.getList({ filter: filter as FilterExpression | undefined, search: search || undefined, pagination: { page, pageSize: size } }),
+    keyOf,
+    { pageSize },
+  );
   // `expectedCount` is the count of matches the person saw, before their exceptions.
   return { matches, countChanged: selection.expectedCount !== undefined && matches.length !== selection.expectedCount };
 }
@@ -206,7 +196,8 @@ async function fetchByIds<T>(
   { idField, concurrency = 8 }: ResolveItemsOptions<T>,
 ): Promise<Map<ItemId, T>> {
   if (!ids.length) return new Map();
-  const ops = idField === undefined ? undefined : provider.getCapabilities?.()?.filterOperators?.[idField];
+  const declared = idField === undefined ? undefined : provider.getCapabilities?.()?.filterOperators;
+  const ops = declared && (declared[idField!] ?? declared['*']); // '*': the list for every field without its own
   if (idField !== undefined && (!ops || ops.includes('in'))) return getManyByField(provider, idField, ids);
   if (idField !== undefined && !ops!.includes('eq')) {
     throw new TypeError(`resolveSelectionItems: the provider takes neither 'in' nor 'eq' on '${idField}'; it cannot be asked for items by it`);
