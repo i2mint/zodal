@@ -815,6 +815,64 @@ describe('a view whose filter this version cannot read (#190)', () => {
     expect(views.get().draft).toMatchObject({ membership: {}, ordering: byPlays });
   });
 
+  it('removing a view over an unreadable base leaves its children inheriting it, not cleared', async () => {
+    const G = { id: 'G', name: 'G', scope: 'shared', version: 1, overlay: { values: { 'membership.rule.filter': badFilter }, unset: [] } } as unknown as StoredView;
+    const P = { id: 'P', name: 'P', scope: 'shared', version: 1, base: 'G', overlay: { values: { ordering: byPlays }, unset: [] } } as StoredView;
+    const C = { id: 'C', name: 'C', scope: 'personal', version: 1, base: 'P', overlay: { values: { 'presentation.density': 'compact' }, unset: [] } } as unknown as StoredView;
+    const storage = memory([G, P, C]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    await views.remove('P');
+    const raw = (await storage.getOne('C')) as { base: string; overlay: { unset: string[] } };
+    expect(raw.base).toBe('G');
+    expect(raw.overlay.unset).not.toContain('membership.rule.filter');
+    const again = createViewStore(songs, storage, { onInvalid: () => {} });
+    await again.hydrate();
+    expect(again.get().unreadable.C).toMatchObject({ showable: false });
+  });
+
+  it('a link that replaces a view\'s own unreadable filter, even with the value its base gives, is saved as chosen', async () => {
+    const C = { id: 'C', name: 'C', scope: 'personal', version: 1, base: 'preset:jazz', overlay: { values: { 'membership.rule.filter': badFilter, ordering: byPlays }, unset: [] } } as unknown as StoredView;
+    const storage = memory([C]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    expect(views.fromUrlState({ view: 'C', changes: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } })).toBe(true);
+    expect(views.get()).toMatchObject({ activeId: 'C', modified: true });
+    views.edit({ ordering: { kind: 'sort', keys: [{ field: 'title', desc: false }] } });
+    expect(views.get().changes.values).toHaveProperty(['membership.rule.filter']); // an edit keeps the cover
+    await views.save();
+    const raw = (await storage.getOne('C')) as { overlay: { values: Record<string, unknown> } };
+    expect(raw.overlay.values['membership.rule.filter']).toEqual(jazzRule.rule.filter);
+    expect(views.get()).toMatchObject({ activeId: 'C', modified: false });
+    expect(views.get().unreadable.C).toBeUndefined();
+
+    // Cleared by the link over a base with no filter: saved as cleared.
+    const D = { id: 'D', name: 'D', scope: 'shared', version: 1, overlay: { values: { 'membership.rule.filter': badFilter }, unset: [] } } as unknown as StoredView;
+    const storage2 = memory([D]);
+    const v2 = createViewStore(songs, storage2, { onInvalid: () => {} });
+    await v2.hydrate();
+    expect(v2.fromUrlState({ view: 'D', changes: { values: {}, unset: ['membership.rule.filter'] } })).toBe(true);
+    v2.edit({ ordering: byPlays });
+    await v2.save();
+    const raw2 = (await storage2.getOne('D')) as { overlay: { values: Record<string, unknown>; unset: string[] } };
+    expect(raw2.overlay.values['membership.rule.filter']).toBeUndefined();
+    expect(raw2.overlay.unset).toContain('membership.rule.filter');
+  });
+
+  it('an unreadable ordering nobody changed stays inherited: in a link and in a tweak saved over it', async () => {
+    const S = { id: 'S', name: 'S', scope: 'shared', version: 1, overlay: { values: { 'membership.rule.filter': jazzRule.rule.filter, ordering: { kind: 'shuffle', seed: 3 } }, unset: [] } } as unknown as StoredView;
+    const storage = memory([S]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    views.select('S');
+    expect(views.toUrlState()).toEqual({ view: 'S' });
+    views.edit({ presentation: { ...views.get().draft.presentation, density: 'compact' } } as never);
+    const mine = await views.saveAs('mine');
+    const raw = (await storage.getOne(mine.id)) as { overlay: { values: Record<string, unknown>; unset: string[] } };
+    expect(raw.overlay.values.ordering).toBeUndefined();
+    expect(raw.overlay.unset).not.toContain('ordering');
+  });
+
   it('is reported once, however often it is renamed and read again', async () => {
     const seen: unknown[] = [];
     const storage = memory([unreadableJazz]);
