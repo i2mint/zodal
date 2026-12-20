@@ -46,6 +46,7 @@ export type { ApplyQueryOptions } from './query.js';
 // Resolving a selection against a provider (zodal#154; the types and in-memory resolvers are in @zodal/core)
 export { resolveSelectionIds, resolveSelectionItems, RESOLVE_PAGE_SIZE } from './views.js';
 export type { SelectionLike, ResolveItemsOptions, ResolvedSelectionItems } from './views.js';
+export { getManyByField, BY_IDS_CHUNK } from './by-ids.js';
 export type { ResolveIdsOptions, ResolvedSelectionIds } from './views.js';
 
 // In-memory adapter

@@ -77,11 +77,11 @@ describe('resolveSelectionItems: the items for acture\'s resolve seam (#189)', (
     expect(withInclude.matched).toBe(2);
   });
 
-  it('fetches explicit ids with one in-query by default, and with getOne (capped) for a custom idOf', async () => {
+  it('fetches explicit ids with getOne (capped) by default, and with one in-query per chunk given idField', async () => {
     const provider = songs();
     const getOne = vi.spyOn(provider, 'getOne');
     const getList = vi.spyOn(provider, 'getList');
-    await resolveSelectionItems(provider, selectIds(['a', 'b', 'c']));
+    await resolveSelectionItems(provider, selectIds(['a', 'b', 'c']), { idField: 'id' });
     expect(getOne).not.toHaveBeenCalled();
     expect(getList.mock.calls[0]![0]).toMatchObject({ filter: { field: 'id', operator: 'in', value: ['a', 'b', 'c'] } });
 
@@ -99,18 +99,58 @@ describe('resolveSelectionItems: the items for acture\'s resolve seam (#189)', (
         return found;
       },
     };
-    const got = await resolveSelectionItems(slow, selectIds(['a', 'b', 'c', 'nope']), { idOf: (i) => i.id, concurrency: 2 });
+    const got = await resolveSelectionItems(slow, selectIds(['a', 'b', 'c', 'nope']), { concurrency: 2 });
     expect(got.items.map((i) => i.id)).toEqual(['a', 'b', 'c']);
     expect(got.missing).toEqual(['nope']);
     expect(peak).toBe(2);
   });
 
-  it('rejects on a read failure that is not NotFound', async () => {
-    const broken: DataProvider<(typeof items)[number]> = { ...songs(), getOne: async () => { throw new Error('offline'); } };
-    await expect(resolveSelectionItems(broken, selectIds(['a']), { idOf: (i) => i.id })).rejects.toThrow('offline');
+  it('never reports an item that exists as missing: a provider that caps its page size, numeric ids', async () => {
+    const many = Array.from({ length: 7 }, (_, i) => ({ id: `i${i}`, kind: 'x' }));
+    const inner = createInMemoryProvider(many);
+    const capped: DataProvider<(typeof many)[number]> = {
+      ...inner,
+      getList: (params) => inner.getList({ ...params, pagination: params.pagination && { ...params.pagination, pageSize: Math.min(2, params.pagination.pageSize) } }),
+    };
+    const byIn = await resolveSelectionItems(capped, selectIds(many.map((m) => m.id)), { idField: 'id' });
+    expect(byIn.missing).toEqual([]);
+    expect(byIn.items).toHaveLength(7);
+    const query = await resolveSelectionItems(capped, { kind: 'query', query: xs, expectedCount: 7 });
+    expect(query).toMatchObject({ matched: 7, countChanged: false });
+
+    const numeric = createInMemoryProvider([{ id: 1, kind: 'x' }, { id: 2, kind: 'y' }] as unknown as { id: string; kind: string }[]);
+    const got = await resolveSelectionItems(numeric, selectIds(['1', '2', '3']), { idField: 'id', idOf: (i) => String(i.id) });
+    expect(got.items).toHaveLength(2);
+    expect(got.missing).toEqual(['3']);
   });
 
-  it('takes acture\'s read-only Selection under strict TypeScript, with no cast', async () => {
+  it('falls back to getOne when the provider will not take in on the id field', async () => {
+    const inner = songs();
+    const strict: DataProvider<(typeof items)[number]> = {
+      ...inner,
+      getCapabilities: () => ({ ...inner.getCapabilities!(), filterOperators: { id: ['eq'] } }),
+    };
+    const getOne = vi.spyOn(strict, 'getOne');
+    const got = await resolveSelectionItems(strict, selectIds(['a', 'zz']), { idField: 'id' });
+    expect(got.items.map((i) => i.id)).toEqual(['a']);
+    expect(got.missing).toEqual(['zz']);
+    expect(getOne).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects on a read failure that is not NotFound, and stops asking', async () => {
+    let calls = 0;
+    const broken: DataProvider<(typeof items)[number]> = { ...songs(), getOne: async () => { calls++; throw new Error('offline'); } };
+    const ids = Array.from({ length: 40 }, (_, i) => `x${i}`);
+    await expect(resolveSelectionItems(broken, selectIds(ids), { concurrency: 4 })).rejects.toThrow('offline');
+    expect(calls).toBeLessThanOrEqual(4);
+  });
+
+  it('takes acture\'s read-only Selection under strict TypeScript, with no cast, and fits its resolve seam', async () => {
+    // acture's seam: resolve: (selection: Selection<Q>) => Resolved<T> | Promise<Resolved<T>>
+    type Resolved<T> = readonly T[] | { readonly items: readonly T[]; readonly matched?: number };
+    const provider = songs();
+    const resolve: (s: ActureSelection) => Promise<Resolved<(typeof items)[number]>> = (s) => resolveSelectionItems(provider, s);
+    expect((await resolve(selectIds(['a'])) as { items: unknown[] }).items).toHaveLength(1);
     const fromActure: ActureSelection = { kind: 'query', query: { filter: xs.filter }, include: ['b'] };
     const got = await resolveSelectionItems(songs(), fromActure);
     expect(got.items.map((i) => i.id)).toEqual(['a', 'c', 'b']);

@@ -12,6 +12,7 @@ import { defaultIdOf } from '@zodal/core';
 import type { FilterExpression, IdOf, ItemId } from '@zodal/core';
 import type { DataProvider } from './data-provider.js';
 import { isNotFound } from './not-found.js';
+import { getManyByField } from './by-ids.js';
 
 /**
  * A selection as these resolvers read it: zodal's `Selection`, or any read-only value of the same
@@ -83,18 +84,25 @@ async function walkQuery<T>(
   selection: Extract<SelectionLike, { kind: 'query' }>,
   { idOf = defaultIdOf, pageSize = RESOLVE_PAGE_SIZE }: ResolveIdsOptions<T>,
 ): Promise<{ matches: T[]; countChanged: boolean }> {
+  if (!(Number.isInteger(pageSize) && pageSize > 0)) throw new RangeError(`resolveSelection: pageSize must be a positive integer, not ${pageSize}`);
   const { filter, search } = selection.query;
   const matches: T[] = [];
   const seen = new Set<ItemId>();
+  let read = 0;
   for (let page = 1; ; page++) {
     const { data, total } = await provider.getList({ filter: filter as FilterExpression | undefined, search: search || undefined, pagination: { page, pageSize } });
+    let added = 0;
     for (const item of data) {
       const id = idOf(item);
       if (seen.has(id)) continue; // a page boundary that moved under the walk
       seen.add(id);
       matches.push(item);
+      added++;
     }
-    if (data.length < pageSize || page * pageSize >= total) break;
+    read += data.length;
+    // Every match read (a provider that caps its page size returns short pages, so a short page is
+    // not the end), or a page with nothing new (a provider that ignores pagination).
+    if (!data.length || !added || read >= total) break;
   }
   // `expectedCount` is the count of matches the person saw, before their exceptions.
   return { matches, countChanged: selection.expectedCount !== undefined && matches.length !== selection.expectedCount };
@@ -102,10 +110,11 @@ async function walkQuery<T>(
 
 export interface ResolveItemsOptions<T> extends ResolveIdsOptions<T> {
   /**
-   * The field holding the provider's ids, so explicit ids (an `ids` selection, `include`) are
-   * fetched with one `in` query per page instead of a `getOne` each. Default: `'id'` when `idOf`
-   * is not given (the default `idOf` reads `id`); with a custom `idOf`, give it, or ids are
-   * fetched with `getOne`.
+   * The field holding the selection's ids (what `idOf` reads), so explicit ids (an `ids`
+   * selection, `include`) are fetched with an `in` query per 100 ids instead of a `getOne` each.
+   * Give it when the selection's keys are not the provider's ids (`getOne` would not find them).
+   * Default: none, so ids are fetched with `getOne` (the provider's own id contract). Falls back
+   * to `getOne` when the provider says the field does not take `in`, or the query is refused.
    */
   idField?: string;
   /** At most this many `getOne` calls at once, when ids are fetched one by one. Default: 8. */
@@ -133,10 +142,11 @@ export interface ResolvedSelectionItems<T> {
  * ```
  *
  * A query's items are the ones its walk returned (no second read per item); explicit ids and
- * `include` ids not already matched are fetched with an `in` query on `idField`, or with `getOne`
- * (at most `concurrency` at once) when there is no `idField`. An id with no item goes to
- * `missing` rather than failing the whole action; any other read failure rejects. `idOf` must name
- * items as the selection does (the collection store's key), and acture's `key` must be the same.
+ * `include` ids not already matched are fetched with `getOne` (at most `concurrency` at once), or
+ * with an `in` query per 100 ids when `idField` is given. An id with no item goes to `missing`
+ * rather than failing the whole action; any other read failure rejects. `idOf` must name items as
+ * the selection does (the collection store's key), and acture's `key` must be the same. acture's
+ * `planSelection` does not read `missing`: to tell the person, wrap `resolve` and report it.
  */
 export async function resolveSelectionItems<T>(
   provider: DataProvider<T>,
@@ -161,7 +171,7 @@ export async function resolveSelectionItems<T>(
   const missing: ItemId[] = [];
   for (const id of wanted) {
     const item = found.get(id);
-    if (item === undefined) missing.push(id);
+    if (item == null) missing.push(id);
     else items.push(item);
   }
   return walked
@@ -169,31 +179,35 @@ export async function resolveSelectionItems<T>(
     : { items, missing, countChanged: false };
 }
 
-/** The items of `ids` that exist, by id: one `in` query per page on `idField`, or `getOne` with a cap. */
+/** The items of `ids` that exist, by id: `in` queries on `idField` when given, else `getOne` with a cap. */
 async function fetchByIds<T>(
   provider: DataProvider<T>,
   ids: readonly ItemId[],
-  { idOf = defaultIdOf, idField = idOf === defaultIdOf ? 'id' : undefined, pageSize = RESOLVE_PAGE_SIZE, concurrency = 8 }: ResolveItemsOptions<T>,
+  { idField, concurrency = 8 }: ResolveItemsOptions<T>,
 ): Promise<Map<ItemId, T>> {
-  const found = new Map<ItemId, T>();
-  if (!ids.length) return found;
-  if (idField !== undefined) {
-    for (let at = 0; at < ids.length; at += pageSize) {
-      const chunk = ids.slice(at, at + pageSize);
-      const { data } = await provider.getList({ filter: { field: idField, operator: 'in', value: chunk }, pagination: { page: 1, pageSize: chunk.length } });
-      for (const item of data) found.set(idOf(item), item);
+  if (!ids.length) return new Map();
+  const ops = idField === undefined ? undefined : provider.getCapabilities?.()?.filterOperators?.[idField];
+  if (idField !== undefined && (!ops || ops.includes('in'))) {
+    try {
+      return await getManyByField(provider, idField, ids);
+    } catch {
+      // the provider refused the query (an operator it does not take): one by one instead
     }
-    return found;
   }
   if (!(Number.isInteger(concurrency) && concurrency > 0)) throw new RangeError(`resolveSelectionItems: concurrency must be a positive integer, not ${concurrency}`);
+  const found = new Map<ItemId, T>();
   let next = 0;
+  let failed = false;
   const worker = async () => {
-    while (next < ids.length) {
+    while (!failed && next < ids.length) {
       const id = ids[next++]!;
       try {
-        found.set(id, await provider.getOne(id));
+        const item = await provider.getOne(id);
+        if (item != null) found.set(id, item);
       } catch (e) {
-        if (!isNotFound(e)) throw e;
+        if (isNotFound(e)) continue;
+        failed = true; // the others stop asking
+        throw e;
       }
     }
   };
