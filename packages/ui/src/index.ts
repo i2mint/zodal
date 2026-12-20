@@ -135,6 +135,7 @@ export type {
   ViewStoreState,
   ViewStore,
   ViewStoreOptions,
+  UnreadableView,
   SaveAsOptions,
   ViewUrlState,
   ColumnFilterToCondition,

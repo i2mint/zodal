@@ -280,7 +280,7 @@ export interface ViewStoreState {
    * "This view's filter could not be read". A view with only an ordering or presentation part set
    * aside can be shown (in its base's order, its base's presentation).
    */
-  unreadable: Record<string, { parts: string[]; showable: boolean }>;
+  unreadable: Record<string, UnreadableView>;
 }
 
 export interface SaveAsOptions {
@@ -349,6 +349,14 @@ export interface ViewStore {
    * the membership this version cannot read), opens "All" and returns false.
    */
   fromUrlState(state: ViewUrlState | null): boolean;
+}
+
+/** A saved view with parts this version cannot read (`ViewStoreState.unreadable`). */
+export interface UnreadableView {
+  /** The parts set aside: kept in the record, left out of what is shown. */
+  parts: string[];
+  /** False when the membership is among them: the view would show other items than it holds. */
+  showable: boolean;
 }
 
 export interface ViewStoreOptions {
@@ -442,14 +450,24 @@ export function createViewStore(
     }
   };
   /**
-   * `look` as an overlay over the view `base` (or the default view): the parts set aside below it
-   * that `look` does not hold are cleared, so the record means what was shown, not "the base's part
-   * this version cannot read" (a filter cleared over an unreadable one must stay cleared).
+   * `look` as an overlay over the view `base` (or the default view), with every part set aside below
+   * it written explicitly: the value `look` holds, or cleared when it holds none. So the record means
+   * what was shown, never "the base's part this version cannot read": a filter equal to what the
+   * base resolves to without that part, or a filter cleared over it, must not fall back to it.
    */
   const overlayOver = (base: string | null | undefined, look: ViewShape): ViewOverlay => {
     const over = viewOverlay(base != null ? resolve(base).view : defaults, look);
+    const held = viewParts(look) as Record<string, unknown>;
     for (const part of base != null ? unreadableIn(base) : []) {
-      if ((VIEW_PARTS as readonly string[]).includes(part) && !(part in over.values) && !over.unset.includes(part as ViewPart)) over.unset.push(part as ViewPart);
+      if (!(VIEW_PARTS as readonly string[]).includes(part)) continue; // a part this version does not know: nothing to write
+      const key = part as ViewPart;
+      if (held[part] !== undefined) {
+        (over.values as Record<string, unknown>)[part] = held[part];
+        over.unset = over.unset.filter((p) => p !== key);
+      } else if (!over.unset.includes(key)) {
+        delete (over.values as Record<string, unknown>)[part];
+        over.unset.push(key);
+      }
     }
     return over;
   };
@@ -637,7 +655,8 @@ export function createViewStore(
       id = stored.get(id)!.base;
     }
     const anchor = id != null && byId.has(id) && stored.get(id)?.scope !== 'personal' ? id : ALL_VIEW_ID;
-    const over = viewOverlay(viewOrThrow(anchor), state.draft);
+    // Over a view with parts set aside, the link says what was shown for each of them (overlayOver).
+    const over = anchor === ALL_VIEW_ID || systemById.has(anchor) ? viewOverlay(viewOrThrow(anchor), state.draft) : overlayOver(anchor, state.draft);
     return isEmptyViewOverlay(over) ? { view: anchor } : { view: anchor, changes: over };
   };
 
