@@ -189,7 +189,27 @@ export function systemViews(collection: CollectionDefinition<any>, { allName = '
 // -- the URL ----------------------------------------------------------------------------------
 
 /** What the URL carries: a view, and changes over it (an overlay). */
-export const ViewUrlStateSchema = z.object({ view: z.string().min(1), changes: ViewOverlaySchema.optional() }).strict();
+const isMembershipPart = (part: string) => part === 'membership' || part.startsWith('membership.');
+
+/**
+ * Changes as a link carries them: refused when they change the membership in a way this version
+ * cannot read (opening the view without them would show more than the link meant). Other
+ * unreadable changes (a newer presentation option) are left out, as `ViewOverlaySchema` does.
+ */
+const LinkChangesSchema = z
+  .unknown()
+  .superRefine((raw, ctx) => {
+    let unread: string[] = [];
+    try {
+      unread = Object.keys(splitViewOverlay(raw).foreign.values).filter(isMembershipPart);
+    } catch {
+      return; // not an overlay at all: ViewOverlaySchema says so
+    }
+    if (unread.length) ctx.addIssue({ code: 'custom', message: `this version cannot read the link's ${unread.join(', ')}` });
+  })
+  .pipe(ViewOverlaySchema);
+
+export const ViewUrlStateSchema = z.object({ view: z.string().min(1), changes: LinkChangesSchema.optional() }).strict();
 export type ViewUrlState = z.infer<typeof ViewUrlStateSchema>;
 
 /** The URL value format's version (the `j1.` prefix): a later format gets a new one. */
@@ -229,12 +249,7 @@ export function decodeViewUrlState(text: string | null | undefined): ViewUrlStat
   if (!text) return null;
   try {
     if (text.startsWith('v.')) return ViewUrlStateSchema.parse({ view: decodeURIComponent(text.slice(2)) });
-    if (text.startsWith(URL_FORMAT)) {
-      const raw = JSON.parse(fromBase64Url(text.slice(URL_FORMAT.length))) as { changes?: unknown } | null;
-      // Changes to the membership this version cannot read would open the view wider than the link meant.
-      if (raw?.changes !== undefined && Object.keys(splitViewOverlay(raw.changes).foreign.values).some((p) => p === 'membership' || p.startsWith('membership.'))) return null;
-      return ViewUrlStateSchema.parse(raw);
-    }
+    if (text.startsWith(URL_FORMAT)) return ViewUrlStateSchema.parse(JSON.parse(fromBase64Url(text.slice(URL_FORMAT.length))));
   } catch {
     return null;
   }
@@ -319,7 +334,8 @@ export interface ViewStore {
   setPinned(id: string, pinned: boolean): Promise<View>;
   /**
    * Delete a stored view; views made over it keep how they look (re-based onto its base). Refused when
-   * a view resting on it has parts this version cannot read (`unreadable`): it could not keep how it looks.
+   * a view resting on it holds parts this version cannot read, in its own record or the removed one: it
+   * could not keep how it looks.
    */
   remove(id: string): Promise<void>;
   /** Which layer set each part of the draft (`'default'`, a view id, `'changes'`). */
@@ -327,8 +343,10 @@ export interface ViewStore {
   /** The active view and its changes, for the URL; a personal view is inlined over a view others can read. */
   toUrlState(): ViewUrlState;
   /**
-   * Show what a URL carries. Before `hydrate` has settled it is kept and applied then. An unknown
-   * view (another person's), or one whose membership cannot be read, opens "All" and returns false.
+   * Show what a URL carries. Before `hydrate` has settled it is kept and applied then (and returns
+   * true: check `activeId` after `hydrate`). An unknown view (another person's), one whose membership
+   * cannot be read and the link's changes do not replace, or a link that does not parse (changes to
+   * the membership this version cannot read), opens "All" and returns false.
    */
   fromUrlState(state: ViewUrlState | null): boolean;
 }
@@ -401,7 +419,6 @@ export function createViewStore(
   let views: View[] = [];
   let byId = new Map<string, View>();
   let unreadable: ViewStoreState['unreadable'] = {};
-  const isMembershipPart = (part: string) => part === 'membership' || part.startsWith('membership.');
   /** The parts set aside in a view's own record and in the views it rests on, unless a layer above sets or clears them. */
   const unreadableIn = (id: string): string[] => {
     const parts = new Set<string>();
@@ -423,6 +440,18 @@ export function createViewStore(
       const parts = unreadableIn(rec.id);
       if (parts.length) unreadable[rec.id] = { parts, showable: !parts.some(isMembershipPart) };
     }
+  };
+  /**
+   * `look` as an overlay over the view `base` (or the default view): the parts set aside below it
+   * that `look` does not hold are cleared, so the record means what was shown, not "the base's part
+   * this version cannot read" (a filter cleared over an unreadable one must stay cleared).
+   */
+  const overlayOver = (base: string | null | undefined, look: ViewShape): ViewOverlay => {
+    const over = viewOverlay(base != null ? resolve(base).view : defaults, look);
+    for (const part of base != null ? unreadableIn(base) : []) {
+      if ((VIEW_PARTS as readonly string[]).includes(part) && !(part in over.values) && !over.unset.includes(part as ViewPart)) over.unset.push(part as ViewPart);
+    }
+    return over;
   };
   /** Whether a view would show other items than it holds: a part of its membership was set aside. */
   const membershipUnreadable = (id: string) => unreadable[id]?.showable === false;
@@ -590,7 +619,8 @@ export function createViewStore(
         throw new StaleViewError(id, rec.version, after.version);
       }
       stored.set(id, next);
-      const keptForeign = Object.keys(foreign?.values ?? {});
+      // Only the parts written back as they were: one the new overlay sets or clears is no longer set aside.
+      const keptForeign = Object.keys(foreign?.values ?? {}).filter((part) => !(part in next.overlay.values) && !(next.overlay.unset as string[]).includes(part));
       if (keptForeign.length) setAside.set(id, keptForeign);
       else setAside.delete(id);
       touch(id);
@@ -613,7 +643,9 @@ export function createViewStore(
 
   const applyUrl = (url: ViewUrlState | null): boolean => {
     const found = url ? byId.get(url.view) : undefined;
-    const view = found && !membershipUnreadable(found.id) ? found : undefined;
+    // The link's changes are its top layer: they may set or clear the membership the view cannot read.
+    const blocked = (found && unreadable[found.id]?.parts.filter(isMembershipPart).filter((part) => !(url?.changes && (part in url.changes.values || (url.changes.unset as string[]).includes(part))))) ?? [];
+    const view = found && !blocked.length ? found : undefined;
     activeId = view ? view.id : ALL_VIEW_ID;
     changes = view && url?.changes ? viewOverlay(view, applyViewOverlay(view, url.changes)) : emptyViewOverlay();
     emit();
@@ -694,7 +726,7 @@ export function createViewStore(
     const target: ViewShape = kind === 'filter' ? { ...under, membership: shown.draft.membership } : shown.draft;
     const viewId = id ?? uniqueId(name);
     if (byId.has(viewId)) throw new Error(`saveAs: a view '${viewId}' already exists`);
-    const rec = StoredViewSchema.parse({ id: viewId, name, scope, version: 1, ...(onto !== undefined ? { base: onto } : {}), overlay: viewOverlay(under, target) });
+    const rec = StoredViewSchema.parse({ id: viewId, name, scope, version: 1, ...(onto !== undefined ? { base: onto } : {}), overlay: overlayOver(onto, target) });
     await provider.create(rec);
     stored.set(viewId, rec);
     setAside.delete(viewId);
@@ -754,8 +786,12 @@ export function createViewStore(
       const id = activeId;
       storedOrThrow(id, 'save');
       const draft = state.draft;
-      const next = await write(id, (rec) => ({ overlay: viewOverlay(rec.base != null ? resolve(rec.base).view : defaults, draft) }));
-      if (activeId === id) changes = viewOverlay(viewOrThrow(id), state.draft); // edits made while saving stay unsaved
+      const next = await write(id, (rec) => ({ overlay: overlayOver(rec.base, draft) }));
+      if (activeId === id) {
+        const shown = state.draft;
+        changes = viewOverlay(viewOrThrow(id), shown); // edits made while saving stay unsaved
+        keepShownIfUnreadable(shown);
+      }
       emit();
       return viewOrThrow(next.id);
     },
@@ -790,7 +826,7 @@ export function createViewStore(
       const rec = storedOrThrow(id, 'remove');
       const children = [...stored.values()].filter((s) => s.base === id);
       // A child's look includes what this version cannot read (in its record or this one): re-basing it would lose that.
-      const blind = children.filter((c) => unreadable[c.id]);
+      const blind = children.filter((c) => (unreadable[c.id]?.parts ?? []).some((part) => setAside.get(id)?.includes(part) || setAside.get(c.id)?.includes(part)));
       if (blind.length) {
         throw new Error(`remove: the views ${blind.map((c) => `'${c.id}'`).join(', ')} rest on '${id}' and have parts this version cannot read (${blind.map((c) => unreadable[c.id]!.parts.join(', ')).join('; ')}), so they could not keep how they look`);
       }
@@ -798,7 +834,7 @@ export function createViewStore(
       const under = rec.base != null ? resolve(rec.base).view : defaults;
       for (const child of children) {
         const look = resolve(child.id).view;
-        await write(child.id, () => ({ base: rec.base ?? null, overlay: viewOverlay(under, look) }));
+        await write(child.id, () => ({ base: rec.base ?? null, overlay: overlayOver(rec.base, look) }));
       }
       await serial(id, () => Promise.resolve(provider.delete(id)));
       stored.delete(id);
@@ -818,7 +854,16 @@ export function createViewStore(
       return provenance;
     },
     toUrlState: sharable,
-    fromUrlState(url) {
+    fromUrlState(given) {
+      // A link given as an object is checked as a decoded one is: one that does not parse opens "All".
+      const parsed = given === null ? null : ViewUrlStateSchema.safeParse(given);
+      if (parsed && !parsed.success) report(given, new Error(`a link that does not parse: ${parsed.error.message}`));
+      const url = parsed === null ? null : parsed.success ? parsed.data : { view: ALL_VIEW_ID };
+      if (parsed && !parsed.success) {
+        if (!hydrated) pendingUrl = url;
+        else applyUrl(url);
+        return false;
+      }
       if (!hydrated) {
         pendingUrl = url;
         return true;
