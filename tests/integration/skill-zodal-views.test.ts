@@ -38,7 +38,9 @@ const PROPERTIES: Record<string, string[]> = {
   CollectionState: ['rowSelection', 'itemsAnswer'],
   SelectionState: ['selection'],
   BoundCollectionActions: ['fetchData'],
-  ViewStoreState: ['modified'],
+  ViewStoreState: ['modified', 'unreadable'],
+  ViewStoreOptions: ['onInvalid'],
+  UnreadableView: ['showable'],
   SelectionSchema: ['expectedCount'],
   ViewStateSchema: ['savedViews'],
 };

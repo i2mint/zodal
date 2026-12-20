@@ -11,6 +11,7 @@ import { createInMemoryProvider } from '@zodal/store';
 import {
   ALL_VIEW_ID,
   StaleViewError,
+  ViewUrlStateSchema,
   createViewStore,
   decodeViewUrlState,
   encodeViewUrlState,
@@ -622,5 +623,290 @@ describe('fix review of round 3', () => {
     fail = false;
     await expect(views.refresh()).resolves.toBeTruthy();
     await first;
+  });
+});
+
+describe('a view whose filter this version cannot read (#190)', () => {
+  const badFilter = { field: 'stars', operator: 'fuzzyNear', value: 4 };
+  const unreadableJazz = {
+    id: 'j4',
+    name: 'Jazz, 4 stars and up',
+    scope: 'shared',
+    version: 1,
+    overlay: { values: { 'membership.rule.filter': badFilter }, unset: [] },
+  } as unknown as StoredView;
+  const tweak = { id: 'mine', name: 'Mine', scope: 'personal', version: 1, base: 'j4', overlay: { values: { ordering: byPlays }, unset: [] } } as StoredView;
+  const readable = (id: string) => ({ id, name: id, scope: 'shared', version: 1, overlay: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } }) as StoredView;
+
+  it('is reported, listed as not showable, and never shown as unfiltered', async () => {
+    const seen: string[] = [];
+    const views = createViewStore(songs, memory([unreadableJazz, tweak, readable('ok')]), { onInvalid: (_raw, e) => seen.push((e as Error).message) });
+    await views.hydrate();
+    expect(seen).toEqual([expect.stringMatching(/'j4'.*membership\.rule\.filter.*cannot be shown/)]);
+    const gone = { parts: ['membership.rule.filter'], showable: false };
+    expect(views.get().unreadable).toEqual({ j4: gone, mine: gone });
+    // a refused select leaves what is shown as it was
+    views.select('ok');
+    const before = views.get();
+    expect(() => views.select('j4')).toThrow(/cannot read the membership\.rule\.filter of view 'j4'/);
+    expect(() => views.select('mine')).toThrow(/view 'mine'/);
+    expect(views.get()).toBe(before);
+    // a link to it opens "All" and says so
+    expect(views.fromUrlState({ view: 'j4' })).toBe(false);
+    expect(views.get()).toMatchObject({ activeId: ALL_VIEW_ID, modified: false });
+    // nothing can be built over it, and removing it would lose what the tweak over it holds
+    await expect(views.saveAs('Over', { base: 'j4' })).rejects.toThrow(/membership of 'j4' cannot be read/);
+    await expect(views.remove('j4')).rejects.toThrow(/'mine' rest on 'j4'/);
+  });
+
+  it('a view over it that sets or clears the filter itself can be shown', async () => {
+    const own = { id: 'own', name: 'Own', scope: 'personal', version: 1, base: 'j4', overlay: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } } as StoredView;
+    const cleared = { id: 'cleared', name: 'Cleared', scope: 'personal', version: 1, base: 'j4', overlay: { values: {}, unset: ['membership.rule.filter'] } } as StoredView;
+    const views = createViewStore(songs, memory([unreadableJazz, own, cleared]), { onInvalid: () => {} });
+    await views.hydrate();
+    expect(Object.keys(views.get().unreadable)).toEqual(['j4']);
+    views.select('own');
+    expect(views.get().draft.membership).toEqual(jazzRule);
+    views.select('cleared');
+    expect(views.get().draft.membership).toEqual({});
+  });
+
+  it('a newer ordering is reported but shown; the view is listed as showable', async () => {
+    const seen: string[] = [];
+    const newer = { id: 'r', name: 'R', scope: 'personal', version: 1, overlay: { values: { ordering: { kind: 'random' }, 'presentation.zoom': 2 }, unset: [] } } as unknown as StoredView;
+    const views = createViewStore(songs, memory([newer, readable('ok')]), { onInvalid: (_raw, e) => seen.push((e as Error).message) });
+    await views.hydrate();
+    expect(views.get().unreadable).toEqual({ r: { parts: ['ordering', 'presentation.zoom'], showable: true } });
+    expect(seen).toEqual([expect.stringMatching(/'r'.*ordering; it shows in its base's order/)]);
+    views.select('r');
+    expect(views.get().activeId).toBe('r');
+  });
+
+  it('a refresh that brings an unreadable filter to the active view keeps what was shown, in every state it emits', async () => {
+    const storage = memory([readable('j')]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    views.select('j');
+    const emitted: unknown[] = [];
+    views.subscribe((st) => emitted.push(st.draft.membership));
+    // a newer version rewrites the view with an operator this one does not know
+    await storage.update('j', { version: 2, overlay: { values: { 'membership.rule.filter': badFilter }, unset: [] } } as never);
+    await views.refresh();
+    expect(emitted.length).toBeGreaterThan(0);
+    for (const membership of emitted) expect(membership).toEqual(jazzRule); // never one state showing every song
+    const st = views.get();
+    expect(st).toMatchObject({ activeId: ALL_VIEW_ID, modified: true });
+    expect(st.unreadable.j).toEqual({ parts: ['membership.rule.filter'], showable: false });
+  });
+
+  it('a save that meets an unreadable newer version keeps what was shown, over "All"', async () => {
+    const storage = memory([readable('j')]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    views.select('j');
+    views.edit({ membership: { rule: { search: 'blue' } } });
+    await storage.update('j', { version: 2, overlay: { values: { 'membership.rule.filter': badFilter }, unset: [] } } as never);
+    await expect(views.save()).rejects.toBeInstanceOf(StaleViewError);
+    const st = views.get();
+    expect(st.activeId).toBe(ALL_VIEW_ID);
+    expect(st.draft.membership).toEqual({ rule: { ...jazzRule.rule, search: 'blue' } });
+  });
+
+  it('a link whose changes hold a filter this version cannot read reads as null', () => {
+    const link = `j1.${btoa(JSON.stringify({ view: 'all', changes: { values: { 'membership.rule.filter': badFilter }, unset: [] } })).replace(/=+$/, '')}`;
+    expect(decodeViewUrlState(link)).toBeNull();
+    const zoom = `j1.${btoa(JSON.stringify({ view: 'all', changes: { values: { 'presentation.zoom': 2 }, unset: [] } })).replace(/=+$/, '')}`;
+    expect(decodeViewUrlState(zoom)).toEqual({ view: 'all', changes: { values: {}, unset: [] } });
+  });
+
+  it('clearing a filter over an unreadable one and saving keeps it cleared (the record means what was shown)', async () => {
+    const own = { id: 'own', name: 'Own', scope: 'personal', version: 1, base: 'j4', overlay: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } } as StoredView;
+    const storage = memory([unreadableJazz, own]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    views.select('own');
+    views.edit((d) => ({ ...d, membership: {} }));
+    await views.save();
+    const raw = (await storage.getOne('own')) as { overlay: { unset: string[] } };
+    expect(raw.overlay.unset).toContain('membership.rule.filter');
+    expect(views.get().unreadable.own).toBeUndefined();
+    expect(views.get()).toMatchObject({ activeId: 'own', modified: false });
+  });
+
+  it('a link object whose changes hold an unreadable filter opens "All" and says so', async () => {
+    const seen: unknown[] = [];
+    const views = createViewStore(songs, memory(), { onInvalid: (raw) => seen.push(raw) });
+    await views.hydrate();
+    const link = { view: 'all', changes: { values: { 'membership.rule.filter': badFilter }, unset: [] } };
+    expect(views.fromUrlState(link as never)).toBe(false);
+    expect(views.get()).toMatchObject({ activeId: ALL_VIEW_ID, modified: false });
+    expect(seen).toHaveLength(1);
+    expect(ViewUrlStateSchema.safeParse(link).success).toBe(false);
+  });
+
+  it('the link to a view over an unreadable base that replaces its filter opens again', async () => {
+    const own = { id: 'own', name: 'Own', scope: 'personal', version: 1, base: 'j4', overlay: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } } as StoredView;
+    const views = createViewStore(songs, memory([unreadableJazz, own]), { onInvalid: () => {} });
+    await views.hydrate();
+    views.select('own');
+    const url = views.toUrlState();
+    expect(url.view).toBe('j4'); // a personal view is shared over its nearest shared ancestor
+    views.select(ALL_VIEW_ID);
+    expect(views.fromUrlState(decodeViewUrlState(encodeViewUrlState(url))!)).toBe(true);
+    expect(views.get().draft.membership).toEqual(jazzRule);
+  });
+
+  it('a save that sets the part a view had set aside clears it from unreadable at once', async () => {
+    const newer = { id: 'r', name: 'R', scope: 'personal', version: 1, overlay: { values: { ordering: { kind: 'random' } }, unset: [] } } as unknown as StoredView;
+    const views = createViewStore(songs, memory([newer]), { onInvalid: () => {} });
+    await views.hydrate();
+    views.select('r');
+    views.edit({ ordering: byPlays });
+    await views.save();
+    expect(views.get().unreadable.r).toBeUndefined();
+  });
+
+  it('a filter equal to what the base shows without its unreadable one is saved, and a new store reads it back', async () => {
+    // S rests on the jazz preset and adds a filter this version cannot read; P over S filters on
+    // jazz, which is also what S resolves to with its filter set aside.
+    const S = { id: 'S', name: 'S', scope: 'shared', version: 1, base: 'preset:jazz', overlay: { values: { 'membership.rule.filter': badFilter }, unset: [] } } as unknown as StoredView;
+    const P = { id: 'P', name: 'P', scope: 'personal', version: 1, base: 'S', overlay: { values: { 'membership.rule.filter': jazzRule.rule.filter, ordering: byPlays }, unset: [] } } as StoredView;
+    const storage = memory([S, P]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    views.select('P');
+    views.edit({ ordering: { kind: 'sort', keys: [{ field: 'title', desc: false }] } });
+    await views.save();
+    expect(views.get()).toMatchObject({ activeId: 'P', modified: false });
+    const again = createViewStore(songs, storage, { onInvalid: () => {} });
+    await again.hydrate();
+    again.select('P');
+    expect(again.get().draft.membership).toEqual(jazzRule);
+
+    // A link from P says so too: it opens P's look over S.
+    const url = views.toUrlState();
+    again.select(ALL_VIEW_ID);
+    expect(again.fromUrlState(decodeViewUrlState(encodeViewUrlState(url))!)).toBe(true);
+    expect(again.get().draft.membership).toEqual(jazzRule);
+  });
+
+  it('removing a view between a view and an unreadable base keeps the view filtered', async () => {
+    const S1 = { id: 'S1', name: 'S1', scope: 'shared', version: 1, base: 'preset:jazz', overlay: { values: { 'membership.rule.filter': badFilter }, unset: [] } } as unknown as StoredView;
+    const S2 = { id: 'S2', name: 'S2', scope: 'shared', version: 1, base: 'S1', overlay: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } } as StoredView;
+    const P = { id: 'P', name: 'P', scope: 'personal', version: 1, base: 'S2', overlay: { values: { ordering: byPlays }, unset: [] } } as StoredView;
+    const storage = memory([S1, S2, P]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    await views.remove('S2');
+    const again = createViewStore(songs, storage, { onInvalid: () => {} });
+    await again.hydrate();
+    again.select('P');
+    expect(again.get().draft.membership).toEqual(jazzRule);
+  });
+
+  it('a link from a view that clears the unreadable filter opens it', async () => {
+    const own = { id: 'own', name: 'Own', scope: 'personal', version: 1, base: 'j4', overlay: { values: { ordering: byPlays }, unset: ['membership.rule.filter'] } } as StoredView;
+    const views = createViewStore(songs, memory([unreadableJazz, own]), { onInvalid: () => {} });
+    await views.hydrate();
+    views.select('own');
+    const url = views.toUrlState();
+    views.select(ALL_VIEW_ID);
+    expect(views.fromUrlState(decodeViewUrlState(encodeViewUrlState(url))!)).toBe(true);
+    expect(views.get().draft).toMatchObject({ membership: {}, ordering: byPlays });
+  });
+
+  it('removing a view over an unreadable base leaves its children inheriting it, not cleared', async () => {
+    const G = { id: 'G', name: 'G', scope: 'shared', version: 1, overlay: { values: { 'membership.rule.filter': badFilter }, unset: [] } } as unknown as StoredView;
+    const P = { id: 'P', name: 'P', scope: 'shared', version: 1, base: 'G', overlay: { values: { ordering: byPlays }, unset: [] } } as StoredView;
+    const C = { id: 'C', name: 'C', scope: 'personal', version: 1, base: 'P', overlay: { values: { 'presentation.density': 'compact' }, unset: [] } } as unknown as StoredView;
+    const storage = memory([G, P, C]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    await views.remove('P');
+    const raw = (await storage.getOne('C')) as { base: string; overlay: { unset: string[] } };
+    expect(raw.base).toBe('G');
+    expect(raw.overlay.unset).not.toContain('membership.rule.filter');
+    const again = createViewStore(songs, storage, { onInvalid: () => {} });
+    await again.hydrate();
+    expect(again.get().unreadable.C).toMatchObject({ showable: false });
+  });
+
+  it('a link that replaces a view\'s own unreadable filter, even with the value its base gives, is saved as chosen', async () => {
+    const C = { id: 'C', name: 'C', scope: 'personal', version: 1, base: 'preset:jazz', overlay: { values: { 'membership.rule.filter': badFilter, ordering: byPlays }, unset: [] } } as unknown as StoredView;
+    const storage = memory([C]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    expect(views.fromUrlState({ view: 'C', changes: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } })).toBe(true);
+    expect(views.get()).toMatchObject({ activeId: 'C', modified: true });
+    views.edit({ ordering: { kind: 'sort', keys: [{ field: 'title', desc: false }] } });
+    expect(views.get().changes.values).toHaveProperty(['membership.rule.filter']); // an edit keeps the cover
+    await views.save();
+    const raw = (await storage.getOne('C')) as { overlay: { values: Record<string, unknown> } };
+    expect(raw.overlay.values['membership.rule.filter']).toEqual(jazzRule.rule.filter);
+    expect(views.get()).toMatchObject({ activeId: 'C', modified: false });
+    expect(views.get().unreadable.C).toBeUndefined();
+
+    // Cleared by the link over a base with no filter: saved as cleared.
+    const D = { id: 'D', name: 'D', scope: 'shared', version: 1, overlay: { values: { 'membership.rule.filter': badFilter }, unset: [] } } as unknown as StoredView;
+    const storage2 = memory([D]);
+    const v2 = createViewStore(songs, storage2, { onInvalid: () => {} });
+    await v2.hydrate();
+    expect(v2.fromUrlState({ view: 'D', changes: { values: {}, unset: ['membership.rule.filter'] } })).toBe(true);
+    v2.edit({ ordering: byPlays });
+    await v2.save();
+    const raw2 = (await storage2.getOne('D')) as { overlay: { values: Record<string, unknown>; unset: string[] } };
+    expect(raw2.overlay.values['membership.rule.filter']).toBeUndefined();
+    expect(raw2.overlay.unset).toContain('membership.rule.filter');
+  });
+
+  it('an unreadable ordering nobody changed stays inherited: in a link and in a tweak saved over it', async () => {
+    const S = { id: 'S', name: 'S', scope: 'shared', version: 1, overlay: { values: { 'membership.rule.filter': jazzRule.rule.filter, ordering: { kind: 'shuffle', seed: 3 } }, unset: [] } } as unknown as StoredView;
+    const storage = memory([S]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    views.select('S');
+    expect(views.toUrlState()).toEqual({ view: 'S' });
+    views.edit({ presentation: { ...views.get().draft.presentation, density: 'compact' } } as never);
+    const mine = await views.saveAs('mine');
+    const raw = (await storage.getOne(mine.id)) as { overlay: { values: Record<string, unknown>; unset: string[] } };
+    expect(raw.overlay.values.ordering).toBeUndefined();
+    expect(raw.overlay.unset).not.toContain('ordering');
+  });
+
+  it('revert after a link that replaces an unreadable filter keeps the replacement', async () => {
+    const D = { id: 'D', name: 'D', scope: 'shared', version: 1, overlay: { values: { 'membership.rule.filter': badFilter, ordering: byPlays }, unset: [] } } as unknown as StoredView;
+    const views = createViewStore(songs, memory([D]), { onInvalid: () => {} });
+    await views.hydrate();
+    expect(views.fromUrlState({ view: 'D', changes: { values: { 'membership.rule.filter': jazzRule.rule.filter, 'presentation.density': 'compact' }, unset: [] } } as never)).toBe(true);
+    views.revert();
+    expect(views.get().activeId).toBe('D');
+    expect(views.get().draft.membership).toEqual(jazzRule);
+    expect(views.get().changes.values).not.toHaveProperty(['presentation.density']);
+    // an edited or cleared filter reverts to the link's, never to nothing
+    views.edit({ membership: {} });
+    views.revert();
+    expect(views.get().draft.membership).toEqual(jazzRule);
+    expect(views.get().modified).toBe(true);
+
+    // a link that clears the unreadable filter and narrows another way reverts to all of it
+    expect(views.fromUrlState({ view: 'D', changes: { values: { 'membership.rule.search': 'blue' }, unset: ['membership.rule.filter'] } } as never)).toBe(true);
+    views.edit({ membership: {} });
+    views.revert();
+    expect(views.get().draft.membership).toEqual({ rule: { search: 'blue' } });
+  });
+
+  it('is reported once, however often it is renamed and read again', async () => {
+    const seen: unknown[] = [];
+    const storage = memory([unreadableJazz]);
+    const views = createViewStore(songs, storage, { onInvalid: (raw) => seen.push(raw) });
+    await views.hydrate();
+    await views.rename('j4', 'Renamed');
+    await views.refresh();
+    await views.setPinned('j4', true);
+    await views.refresh();
+    expect(seen).toHaveLength(1);
+    const raw = (await storage.getOne('j4')) as { overlay: { values: Record<string, unknown> } };
+    expect(raw.overlay.values['membership.rule.filter']).toEqual(badFilter); // kept as stored
+    expect(views.get().unreadable.j4).toEqual({ parts: ['membership.rule.filter'], showable: false });
   });
 });
