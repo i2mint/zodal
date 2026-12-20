@@ -939,3 +939,32 @@ describe('saved-view store follow-ups (#187)', () => {
     expect(views.get().modified).toBe(true);
   });
 });
+
+describe('saved-view store follow-ups, review round 1 (#187)', () => {
+  it('a provider that updates its records in place is read afresh each time', async () => {
+    // It hands out its own objects and mutates them on update; a migrate that copies must not be memoised by identity.
+    const m = new Map<string, any>([['a', { id: 'a', name: 'A', scope: 'personal', version: 1, overlay: { values: {}, unset: [] } }]]);
+    const provider = {
+      getList: async () => ({ data: [...m.values()], total: m.size }),
+      getOne: async (id: string) => m.get(id),
+      create: async (item: any) => (m.set(item.id, item), item),
+      update: async (id: string, patch: object) => Object.assign(m.get(id), patch),
+      delete: async (id: string) => void m.delete(id),
+    } as unknown as ViewStoreProvider;
+    const views = createViewStore(songs, provider, { migrate: (raw) => ({ ...(raw as object) }), onInvalid: () => {} });
+    await views.hydrate();
+    views.select('a');
+    views.edit({ ordering: { kind: 'sort', keys: [{ field: 'plays', desc: true }] } } as never);
+    await views.save();
+    views.edit({ presentation: { mode: 'grid' } } as never);
+    await views.save(); // threw StaleViewError (version 2, now 1) with a store-wide memo
+    expect(m.get('a').version).toBe(3);
+  });
+
+  it('a view whose id is __proto__ and that holds an unreadable part is listed as unreadable', async () => {
+    const rec = JSON.parse('{"id":"__proto__","name":"P","scope":"personal","version":1,"overlay":{"values":{"membership.rule.vector":[1]},"unset":[]}}');
+    const views = createViewStore(songs, memory([rec]), { onInvalid: () => {} });
+    await views.hydrate();
+    expect(Object.keys(views.get().unreadable)).toContain('__proto__');
+  });
+});

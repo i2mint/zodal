@@ -506,7 +506,7 @@ const setOwn = (o: Record<string, unknown>, key: string, value: unknown): void =
  * with the record (`withForeignParts`), so an older client never erases what a newer one wrote.
  * A part both set and cleared keeps its value. Throws only when `raw` is not an overlay at all.
  */
-export function splitViewOverlay(raw: unknown): { overlay: ViewOverlay; foreign: ForeignViewParts } {
+export function splitViewOverlay(raw: unknown): { overlay: ViewOverlay; foreign: Required<ForeignViewParts> } {
   if (raw === undefined) raw = {};
   if (!isPlainObject(raw)) throw new Error('a view overlay is an object { values, unset }');
   const rawValues = raw.values === undefined ? {} : raw.values;

@@ -371,7 +371,8 @@ export interface ViewStoreOptions {
   migrate?: (raw: unknown) => unknown;
   /**
    * A stored record that does not parse, a view whose base is missing or loops, or a view whose
-   * membership or ordering this version cannot read (see `ViewStoreState.unreadable`). Default: `console.warn`.
+   * membership or ordering this version cannot read (see `ViewStoreState.unreadable`), and a link
+   * (`fromUrlState`, with the link as `raw`) that does not parse or does not apply. Default: `console.warn`.
    */
   onInvalid?: (raw: unknown, error: unknown) => void;
   /** The name of the "All" view. */
@@ -450,13 +451,13 @@ export function createViewStore(
       return { ...meta, ...resolve(rec.id).view };
     })];
     byId = new Map(views.map((v) => [v.id, v]));
-    unreadable = {};
+    unreadable = Object.create(null) as typeof unreadable; // keyed by stored ids: `__proto__` must be an own key
     for (const rec of stored.values()) {
       const parts = unreadableIn(rec.id);
       if (parts.length) unreadable[rec.id] = { parts, showable: !parts.some(isMembershipPart) };
     }
   };
-  const touches = (overlay: ViewOverlay | undefined, part: string) => !!overlay && (part in overlay.values || (overlay.unset as string[]).includes(part));
+  const touches = (overlay: ViewOverlay | undefined, part: string) => !!overlay && (Object.prototype.hasOwnProperty.call(overlay.values, part) || (overlay.unset as string[]).includes(part));
   /** `part` written explicitly into `over`: the value `look` holds, or cleared when it holds none. */
   const writeExplicitly = (over: ViewOverlay, look: ViewShape, part: string) => {
     if (!(VIEW_PARTS as readonly string[]).includes(part)) return; // a part this version does not know: nothing to write
@@ -547,18 +548,18 @@ export function createViewStore(
     for (let n = 2; byId.has(id) || unreadableIds.has(id); n++) id = `${base}-${n}`;
     return id;
   };
-  // Each stored record is migrated once, however often it is read (a migrate that mutates its
-  // input, or is not idempotent, must not run twice on one record).
-  const migratedOnce = new WeakMap<object, unknown>();
-  const migrated = (raw: unknown): unknown => {
-    if (raw === null || typeof raw !== 'object') return migrate(raw);
-    if (!migratedOnce.has(raw)) migratedOnce.set(raw, migrate(raw));
-    return migratedOnce.get(raw);
-  };
-  const parse = (raw: unknown) => StoredViewSchema.safeParse(migrated(raw));
+  /**
+   * A stored record as read: as the provider gave it (`raw`, what reports carry) and through
+   * `migrate`, once per read, so a `migrate` that mutates its input or is not idempotent never
+   * runs twice on one read (the parse and the foreign parts both use `migrated`).
+   */
+  type ReadRecord = { raw: unknown; migrated: unknown };
+  const readOf = (raw: unknown): ReadRecord => ({ raw, migrated: migrate(raw) });
+  const parse = (read: ReadRecord) => StoredViewSchema.safeParse(read.migrated);
   /** Note which parts of a stored record were set aside, reporting those that change what it shows. */
-  const noteSetAside = (rec: StoredView, raw: unknown) => {
-    const values = foreignIn(raw)?.values ?? {};
+  const noteSetAside = (rec: StoredView, read: ReadRecord) => {
+    const raw = read.raw;
+    const values = foreignIn(read)?.values ?? {};
     const parts = Object.keys(values);
     if (parts.length) setAside.set(rec.id, parts);
     else setAside.delete(rec.id);
@@ -575,9 +576,9 @@ export function createViewStore(
     }
   };
   /** The overlay parts of a stored record this version cannot read, to write back with it. */
-  const foreignIn = (raw: unknown): ForeignViewParts | undefined => {
+  const foreignIn = (read: ReadRecord): ForeignViewParts | undefined => {
     try {
-      return splitViewOverlay((migrated(raw) as { overlay?: unknown } | null)?.overlay).foreign;
+      return splitViewOverlay((read.migrated as { overlay?: unknown } | null)?.overlay).foreign;
     } catch {
       return undefined;
     }
@@ -618,16 +619,17 @@ export function createViewStore(
   };
 
   /** The stored version of a view now (`undefined`: deleted). Other read failures are thrown as they are. */
-  const storedVersion = async (id: string): Promise<{ version: number | undefined; raw?: unknown; opaque?: string | number }> => {
+  const storedVersion = async (id: string): Promise<{ version: number | undefined; raw?: ReadRecord; opaque?: string | number }> => {
     try {
       if (provider.getVersioned && provider.updateIfVersion) {
         const { item, version } = await provider.getVersioned(id);
-        const p = parse(item);
-        return { version: p.success ? p.data.version : undefined, raw: item, opaque: version };
+        const read = readOf(item);
+        const p = parse(read);
+        return { version: p.success ? p.data.version : undefined, raw: read, opaque: version };
       }
-      const raw = await provider.getOne(id);
-      const p = parse(raw);
-      return { version: p.success ? p.data.version : undefined, raw };
+      const read = readOf(await provider.getOne(id));
+      const p = parse(read);
+      return { version: p.success ? p.data.version : undefined, raw: read };
     } catch (e) {
       if (isNotFound(e)) return { version: undefined };
       throw e; // offline, forbidden...: not a conflict
@@ -644,12 +646,12 @@ export function createViewStore(
     changes = viewOverlay(viewOrThrow(ALL_VIEW_ID), shown);
   };
   /** Read one stored view back after a conflict; the active view's changes stay on top of it. */
-  const reload = (id: string, raw: unknown | undefined) => {
+  const reload = (id: string, read: ReadRecord | undefined) => {
     const shown = state.draft;
-    const p = raw === undefined ? undefined : parse(raw);
-    if (p?.success) {
+    const p = read === undefined ? undefined : parse(read);
+    if (read && p?.success) {
       stored.set(id, p.data);
-      noteSetAside(p.data, raw);
+      noteSetAside(p.data, read);
     } else {
       stored.delete(id);
       setAside.delete(id);
@@ -673,7 +675,7 @@ export function createViewStore(
         throw new StaleViewError(id, rec.version, now.version);
       }
       // What a newer version wrote in the record just read, and this one cannot read, goes back as it was.
-      const foreign = foreignIn(now.raw);
+      const foreign = now.raw ? foreignIn(now.raw) : undefined;
       const body = (foreign ? { ...parsed, overlay: withForeignParts(next.overlay, foreign) } : parsed) as Partial<StoredView>;
       try {
         if (now.opaque !== undefined) await provider.updateIfVersion!(id, body, now.opaque);
@@ -686,7 +688,7 @@ export function createViewStore(
       }
       stored.set(id, next);
       // Only the parts written back as they were: one the new overlay sets or clears is no longer set aside.
-      const keptForeign = Object.keys(foreign?.values ?? {}).filter((part) => !(part in next.overlay.values) && !(next.overlay.unset as string[]).includes(part));
+      const keptForeign = Object.keys(foreign?.values ?? {}).filter((part) => !Object.prototype.hasOwnProperty.call(next.overlay.values, part) && !(next.overlay.unset as string[]).includes(part));
       if (keptForeign.length) setAside.set(id, keptForeign);
       else setAside.delete(id);
       touch(id);
@@ -740,7 +742,8 @@ export function createViewStore(
         setAside = new Map();
         unreadableIds = new Set();
         for (const raw of data) {
-          const p = parse(raw);
+          const read = readOf(raw);
+          const p = parse(read);
           if (!p.success) {
             const id = (raw as { id?: unknown } | null)?.id;
             if (typeof id === 'string') unreadableIds.add(id);
@@ -748,7 +751,7 @@ export function createViewStore(
           } else if (systemById.has(p.data.id)) report(raw, new Error(`'${p.data.id}' is a system view id`));
           else {
             stored.set(p.data.id, p.data);
-            noteSetAside(p.data, raw);
+            noteSetAside(p.data, read);
           }
         }
         // A write made here since the read started stands: the read may predate it.
