@@ -11,8 +11,8 @@
 import { defaultIdOf } from '@zodal/core';
 import type { FilterExpression, IdOf, ItemId } from '@zodal/core';
 import type { DataProvider } from './data-provider.js';
-import { isNotFound } from './not-found.js';
-import { getManyByField } from './by-ids.js';
+import { isMissingItem } from './not-found.js';
+import { getManyByField, walkEnded } from './by-ids.js';
 
 /**
  * A selection as these resolvers read it: zodal's `Selection`, or any read-only value of the same
@@ -78,31 +78,42 @@ export async function resolveSelectionIds<T>(
   return { ids: [...out], countChanged, matched: matches.length };
 }
 
+const checkPositive = (name: string, value: number) => {
+  if (!(Number.isInteger(value) && value > 0)) throw new RangeError(`resolveSelection: ${name} must be a positive integer, not ${value}`);
+};
+
+/** A light check that a filter has zodal's shape (acture types it as `unknown`): a condition, or and / or / not. */
+const isFilterShaped = (f: unknown): boolean =>
+  f !== null && typeof f === 'object' && !Array.isArray(f) && (('field' in f && 'operator' in f) || 'and' in f || 'or' in f || 'not' in f);
+
 /** Every page of a query selection's matches, in the provider's order, and whether their count moved. */
 async function walkQuery<T>(
   provider: DataProvider<T>,
   selection: Extract<SelectionLike, { kind: 'query' }>,
   { idOf = defaultIdOf, pageSize = RESOLVE_PAGE_SIZE }: ResolveIdsOptions<T>,
 ): Promise<{ matches: T[]; countChanged: boolean }> {
-  if (!(Number.isInteger(pageSize) && pageSize > 0)) throw new RangeError(`resolveSelection: pageSize must be a positive integer, not ${pageSize}`);
+  checkPositive('pageSize', pageSize);
   const { filter, search } = selection.query;
+  if (filter !== undefined && !isFilterShaped(filter)) {
+    throw new TypeError(`resolveSelection: the selection's query.filter is not a zodal FilterExpression ({ field, operator, value } or and / or / not): ${JSON.stringify(filter)}`);
+  }
   const matches: T[] = [];
   const seen = new Set<ItemId>();
   let read = 0;
+  let previous: ItemId[] | undefined;
   for (let page = 1; ; page++) {
     const { data, total } = await provider.getList({ filter: filter as FilterExpression | undefined, search: search || undefined, pagination: { page, pageSize } });
-    let added = 0;
-    for (const item of data) {
-      const id = idOf(item);
-      if (seen.has(id)) continue; // a page boundary that moved under the walk
-      seen.add(id);
+    const ids = data.map((item) => idOf(item));
+    data.forEach((item, i) => {
+      if (seen.has(ids[i]!)) return; // a page boundary that moved under the walk
+      seen.add(ids[i]!);
       matches.push(item);
-      added++;
-    }
+    });
     read += data.length;
     // Every match read (a provider that caps its page size returns short pages, so a short page is
-    // not the end), or a page with nothing new (a provider that ignores pagination).
-    if (!data.length || !added || read >= total) break;
+    // not the end), or a page that brings nothing new (a provider that ignores pagination).
+    if (read >= total || walkEnded(ids, previous, pageSize)) break;
+    previous = ids;
   }
   // `expectedCount` is the count of matches the person saw, before their exceptions.
   return { matches, countChanged: selection.expectedCount !== undefined && matches.length !== selection.expectedCount };
@@ -112,9 +123,10 @@ export interface ResolveItemsOptions<T> extends ResolveIdsOptions<T> {
   /**
    * The field holding the selection's ids (what `idOf` reads), so explicit ids (an `ids`
    * selection, `include`) are fetched with an `in` query per 100 ids instead of a `getOne` each.
-   * Give it when the selection's keys are not the provider's ids (`getOne` would not find them).
-   * Default: none, so ids are fetched with `getOne` (the provider's own id contract). Falls back
-   * to `getOne` when the provider says the field does not take `in`, or the query is refused.
+   * Give it when the selection's keys are not the provider's ids (`getOne` would not find them),
+   * and only when the provider filters `in` on it (an error from that query rejects). Default:
+   * none, so ids are fetched with `getOne` (the provider's own id contract). Also `getOne` when
+   * the provider's `filterOperators` say the field does not take `in`.
    */
   idField?: string;
   /** At most this many `getOne` calls at once, when ids are fetched one by one. Default: 8. */
@@ -153,7 +165,9 @@ export async function resolveSelectionItems<T>(
   selection: SelectionLike,
   options: ResolveItemsOptions<T> = {},
 ): Promise<ResolvedSelectionItems<T>> {
-  const { idOf = defaultIdOf } = options;
+  const { idOf = defaultIdOf, pageSize = RESOLVE_PAGE_SIZE, concurrency = 8 } = options;
+  checkPositive('pageSize', pageSize);
+  checkPositive('concurrency', concurrency);
   const exclude = new Set(selection.kind === 'query' ? (selection.exclude ?? []) : []);
   const items: T[] = [];
   const have = new Set<ItemId>();
@@ -187,14 +201,7 @@ async function fetchByIds<T>(
 ): Promise<Map<ItemId, T>> {
   if (!ids.length) return new Map();
   const ops = idField === undefined ? undefined : provider.getCapabilities?.()?.filterOperators?.[idField];
-  if (idField !== undefined && (!ops || ops.includes('in'))) {
-    try {
-      return await getManyByField(provider, idField, ids);
-    } catch {
-      // the provider refused the query (an operator it does not take): one by one instead
-    }
-  }
-  if (!(Number.isInteger(concurrency) && concurrency > 0)) throw new RangeError(`resolveSelectionItems: concurrency must be a positive integer, not ${concurrency}`);
+  if (idField !== undefined && (!ops || ops.includes('in'))) return getManyByField(provider, idField, ids);
   const found = new Map<ItemId, T>();
   let next = 0;
   let failed = false;
@@ -205,7 +212,7 @@ async function fetchByIds<T>(
         const item = await provider.getOne(id);
         if (item != null) found.set(id, item);
       } catch (e) {
-        if (isNotFound(e)) continue;
+        if (isMissingItem(e)) continue; // NotFound, a 404, or an adapter's untyped not-found error
         failed = true; // the others stop asking
         throw e;
       }

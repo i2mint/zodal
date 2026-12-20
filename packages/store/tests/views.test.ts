@@ -137,6 +137,39 @@ describe('resolveSelectionItems: the items for acture\'s resolve seam (#189)', (
     expect(getOne).toHaveBeenCalledTimes(2);
   });
 
+  it('reads an adapter\'s untyped "not found" as missing', async () => {
+    const plainNotFound: DataProvider<(typeof items)[number]> = {
+      ...songs(),
+      getOne: async (id: string) => {
+        const found = items.find((i) => i.id === id);
+        if (!found) throw new Error(`Item not found: ${id}`);
+        return found;
+      },
+    };
+    const got = await resolveSelectionItems(plainNotFound, selectIds(['a', 'gone']));
+    expect(got).toMatchObject({ missing: ['gone'] });
+    expect(got.items.map((i) => i.id)).toEqual(['a']);
+  });
+
+  it('reads few pages from a provider that ignores the in filter, stopping once every id is found', async () => {
+    const big = Array.from({ length: 1000 }, (_, i) => ({ id: `r${i}`, kind: 'x' }));
+    const inner = createInMemoryProvider(big);
+    const careless: DataProvider<(typeof big)[number]> = { ...inner, getList: (params) => inner.getList({ ...params, filter: undefined }) };
+    const getList = vi.spyOn(careless, 'getList');
+    const got = await resolveSelectionItems(careless, selectIds(['r3', 'r7']), { idField: 'id' });
+    expect(got.items.map((i) => i.id)).toEqual(['r3', 'r7']);
+    expect(getList).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a filter that is not zodal\'s shape, and bad options, before asking the provider', async () => {
+    const provider = songs();
+    const getList = vi.spyOn(provider, 'getList');
+    await expect(resolveSelectionItems(provider, { kind: 'query', query: { filter: 'kind = x' } })).rejects.toThrow(/not a zodal FilterExpression/);
+    await expect(resolveSelectionItems(provider, selectIds([]), { concurrency: 0 })).rejects.toThrow(/concurrency/);
+    await expect(resolveSelectionItems(provider, selectIds(['a']), { idField: 'id', pageSize: 0 })).rejects.toThrow(/pageSize/);
+    expect(getList).not.toHaveBeenCalled();
+  });
+
   it('rejects on a read failure that is not NotFound, and stops asking', async () => {
     let calls = 0;
     const broken: DataProvider<(typeof items)[number]> = { ...songs(), getOne: async () => { calls++; throw new Error('offline'); } };
