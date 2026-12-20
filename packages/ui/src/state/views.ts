@@ -507,6 +507,8 @@ export function createViewStore(
   reindex();
 
   let activeId = ALL_VIEW_ID;
+  /** What a link put over its view's unreadable membership: what `revert` goes back to. */
+  let linkCover: { id: string; overlay: ViewOverlay } | undefined;
   let changes = emptyViewOverlay();
   let state: ViewStoreState;
   const snapshot = (): ViewStoreState => {
@@ -698,6 +700,12 @@ export function createViewStore(
     const view = found && !blocked.length ? found : undefined;
     activeId = view ? view.id : ALL_VIEW_ID;
     changes = view && url?.changes ? changesFor(view.id, applyViewOverlay(view, url.changes), url.changes) : emptyViewOverlay();
+    linkCover = undefined;
+    if (view && unreadable[view.id]?.parts.some(isMembershipPart)) {
+      const cover = emptyViewOverlay();
+      for (const part of unreadable[view.id]!.parts) if (isMembershipPart(part)) writeExplicitly(cover, applyViewOverlay(view, changes), part);
+      linkCover = { id: view.id, overlay: cover };
+    }
     emit();
     return !url || !!view;
   };
@@ -776,9 +784,8 @@ export function createViewStore(
     const target: ViewShape = kind === 'filter' ? { ...under, membership: shown.draft.membership } : shown.draft;
     const viewId = id ?? uniqueId(name);
     if (byId.has(viewId)) throw new Error(`saveAs: a view '${viewId}' already exists`);
-    // What the shown view chose holds over a base on its own chain; a filter carries only its membership.
-    const onChain = onto === undefined || layersOf(shown.activeId).layers.some((l) => l.source === onto);
-    const chosen = new Set([...(onChain ? shown.chosen : [])].filter((part) => kind !== 'filter' || isMembershipPart(part)));
+    // What the shown view chose holds over any base; a filter carries only its membership.
+    const chosen = new Set([...shown.chosen].filter((part) => kind !== 'filter' || isMembershipPart(part)));
     const rec = StoredViewSchema.parse({ id: viewId, name, scope, version: 1, ...(onto !== undefined ? { base: onto } : {}), overlay: overlayOver(onto, target, chosen) });
     await provider.create(rec);
     stored.set(viewId, rec);
@@ -831,12 +838,14 @@ export function createViewStore(
       setDraft(checked.data as ViewShape);
       emit();
     },
+    /**
+     * Drop the unsaved changes. A view entered through a link that replaces the membership it
+     * cannot read goes back to the link's replacement, not to nothing (the view would then show
+     * other items than it holds): its changes stay that replacement, so `modified` stays true.
+     */
     revert() {
-      // A view entered through a link that replaces the membership it cannot read keeps that
-      // replacement: without it the view would show other items than it holds.
-      const cover = emptyViewOverlay();
-      for (const part of unreadable[activeId]?.parts ?? []) if (isMembershipPart(part)) writeExplicitly(cover, state.draft, part);
-      changes = cover;
+      const cover = linkCover?.id === activeId && membershipUnreadable(activeId) ? linkCover.overlay : undefined;
+      changes = cover ? { values: { ...cover.values }, unset: [...cover.unset] } : emptyViewOverlay();
       emit();
     },
     async save() {

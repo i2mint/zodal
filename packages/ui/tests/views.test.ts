@@ -882,6 +882,11 @@ describe('a view whose filter this version cannot read (#190)', () => {
     expect(views.get().activeId).toBe('D');
     expect(views.get().draft.membership).toEqual(jazzRule);
     expect(views.get().changes.values).not.toHaveProperty(['presentation.density']);
+    // an edited or cleared filter reverts to the link's, never to nothing
+    views.edit({ membership: {} });
+    views.revert();
+    expect(views.get().draft.membership).toEqual(jazzRule);
+    expect(views.get().modified).toBe(true);
   });
 
   it('is reported once, however often it is renamed and read again', async () => {
