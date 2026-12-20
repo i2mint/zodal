@@ -79,3 +79,19 @@ describe('view layers', () => {
     expect(provenance.ordering).toBeUndefined();
   });
 });
+
+describe('foreign parts named like Object.prototype fields (#187)', () => {
+  it('keeps a stored part named __proto__ as an own field and writes it back', () => {
+    const raw = JSON.parse('{"values":{"__proto__":{"x":1},"presentation.mode":"grid"},"unset":[]}');
+    const { foreign } = splitViewOverlay(raw);
+    expect(Object.keys(foreign.values)).toEqual(['__proto__']);
+    expect(Object.getPrototypeOf(foreign.values)).toBe(Object.prototype);
+    const written = withForeignParts({ values: {}, unset: [] }, foreign);
+    expect(Object.keys(written.values)).toEqual(['__proto__']);
+    expect(JSON.parse(JSON.stringify(written)).values).toEqual(JSON.parse('{"__proto__":{"x":1}}'));
+  });
+
+  it('withForeignParts takes foreign parts built without kept', () => {
+    expect(withForeignParts({ values: {}, unset: [] }, { values: { 'membership.rule.vector': [1] }, unset: [] }).values).toEqual({ 'membership.rule.vector': [1] });
+  });
+});

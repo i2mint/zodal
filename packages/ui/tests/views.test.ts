@@ -910,3 +910,32 @@ describe('a view whose filter this version cannot read (#190)', () => {
     expect(views.get().unreadable.j4).toEqual({ parts: ['membership.rule.filter'], showable: false });
   });
 });
+
+describe('saved-view store follow-ups (#187)', () => {
+  it('migrates each stored record once', async () => {
+    let calls = 0;
+    const rec = { id: 'm', name: 'M', scope: 'personal', version: 1, overlay: { values: { 'membership.rule.vector': [1] }, unset: [] } } as unknown as StoredView;
+    const views = createViewStore(songs, memory([rec]), { migrate: (raw) => (calls++, raw), onInvalid: () => {} });
+    await views.hydrate();
+    expect(calls).toBe(1);
+  });
+
+  it('a link given before hydrate that turns out not to apply is reported', async () => {
+    const seen: string[] = [];
+    const views = createViewStore(songs, memory(), { onInvalid: (_raw, e) => seen.push((e as Error).message) });
+    expect(views.fromUrlState({ view: 'someone-elses' })).toBe(true);
+    await views.hydrate();
+    expect(views.get().activeId).toBe(ALL_VIEW_ID);
+    expect(seen).toEqual([expect.stringMatching(/'someone-elses' opens "All"/)]);
+  });
+
+  it('edit refuses a change that holds only the view\'s own fields', async () => {
+    const views = createViewStore(songs, memory());
+    await views.hydrate();
+    expect(() => views.edit({ name: 'x' } as never)).toThrow(/'name' is the view's own/);
+    expect(() => views.edit({ pinned: true, scope: 'shared' } as never)).toThrow(/are the view's own/);
+    // a whole View passed in still edits its parts
+    views.edit({ ...views.get().views[0]!, ordering: { kind: 'sort', keys: [{ field: 'plays', desc: true }] } } as never);
+    expect(views.get().modified).toBe(true);
+  });
+});

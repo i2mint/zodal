@@ -490,10 +490,14 @@ export interface ForeignViewParts {
    * Parts read with something left out (a key a newer version added inside a known part, such
    * as a sort key's option): what was read, and what was stored, written back while unchanged.
    */
-  kept: Record<string, { read: unknown; raw: unknown }>;
+  kept?: Record<string, { read: unknown; raw: unknown }>;
 }
 
 const hasOwn = (o: object, key: string): boolean => Object.prototype.hasOwnProperty.call(o, key);
+/** Set an own field, even one named `__proto__` (an own key after `JSON.parse`), which `=` would not. */
+const setOwn = (o: Record<string, unknown>, key: string, value: unknown): void => {
+  Object.defineProperty(o, key, { value, writable: true, enumerable: true, configurable: true });
+};
 
 /**
  * Read a stored overlay part by part: what this version can read (`overlay`), and what it cannot
@@ -509,17 +513,17 @@ export function splitViewOverlay(raw: unknown): { overlay: ViewOverlay; foreign:
   const rawUnset = raw.unset === undefined ? [] : raw.unset;
   if (!isPlainObject(rawValues) || !Array.isArray(rawUnset)) throw new Error('a view overlay is an object { values, unset }');
   const overlay = emptyViewOverlay();
-  const foreign: ForeignViewParts = { values: {}, unset: [], kept: {} };
+  const foreign: Required<ForeignViewParts> = { values: {}, unset: [], kept: {} };
   for (const [part, value] of Object.entries(rawValues)) {
     if (value === undefined) continue;
     const schema = hasOwn(VIEW_PART_SCHEMAS, part) ? (VIEW_PART_SCHEMAS as Record<string, z.ZodType>)[part] : undefined;
     const parsed = schema?.safeParse(value);
     if (!parsed?.success) {
-      foreign.values[part] = value;
+      setOwn(foreign.values, part, value);
       continue;
     }
     (overlay.values as Record<string, unknown>)[part] = parsed.data;
-    if (!jsonEqual(parsed.data, value)) foreign.kept[part] = { read: parsed.data, raw: value };
+    if (!jsonEqual(parsed.data, value)) setOwn(foreign.kept, part, { read: parsed.data, raw: value });
   }
   for (const part of rawUnset) {
     if (typeof part !== 'string' || hasOwn(rawValues, part)) continue;
@@ -533,7 +537,7 @@ export function splitViewOverlay(raw: unknown): { overlay: ViewOverlay; foreign:
 export function withForeignParts(overlay: ViewOverlay, foreign: ForeignViewParts): { values: Record<string, unknown>; unset: string[] } {
   const values: Record<string, unknown> = { ...overlay.values };
   const unset: string[] = [...overlay.unset];
-  for (const [part, value] of Object.entries(foreign.values)) if (!hasOwn(values, part) && !unset.includes(part)) values[part] = value;
+  for (const [part, value] of Object.entries(foreign.values)) if (!hasOwn(values, part) && !unset.includes(part)) setOwn(values, part, value);
   for (const part of foreign.unset) if (!hasOwn(values, part) && !unset.includes(part)) unset.push(part);
   // A part read with something left out and not changed since goes back as it was stored.
   for (const [part, { read, raw }] of Object.entries(foreign.kept ?? {})) if (hasOwn(values, part) && jsonEqual(values[part], read)) values[part] = raw;

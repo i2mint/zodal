@@ -131,6 +131,13 @@ const isWriteConflict = (e: unknown) => (e as { name?: unknown } | null)?.name =
  */
 const VIEW_OWN_FIELDS = new Set(['id', 'name', 'scope', 'version', 'pinned', 'base']);
 function checkPartNames(change: unknown): void {
+  // Only the view's own fields (a rename, a pin): not an edit of how it looks, and not silently ignored.
+  if (change && typeof change === 'object' && !Array.isArray(change)) {
+    const keys = Object.keys(change);
+    if (keys.length && keys.every((k) => VIEW_OWN_FIELDS.has(k))) {
+      throw new Error(`edit: ${keys.map((k) => `'${k}'`).join(', ')} ${keys.length > 1 ? 'are' : 'is'} the view's own, not a part of how it looks: use rename, pin or saveAs`);
+    }
+  }
   const walk = (node: unknown, path: string) => {
     if (node === null || typeof node !== 'object' || Array.isArray(node)) return;
     for (const key of Object.keys(node)) {
@@ -344,7 +351,7 @@ export interface ViewStore {
   toUrlState(): ViewUrlState;
   /**
    * Show what a URL carries. Before `hydrate` has settled it is kept and applied then (and returns
-   * true: check `activeId` after `hydrate`). An unknown view (another person's), one whose membership
+   * true; if it then does not apply, `onInvalid` says so). An unknown view (another person's), one whose membership
    * cannot be read and the link's changes do not replace, or a link that does not parse (changes to
    * the membership this version cannot read), opens "All" and returns false.
    */
@@ -540,7 +547,15 @@ export function createViewStore(
     for (let n = 2; byId.has(id) || unreadableIds.has(id); n++) id = `${base}-${n}`;
     return id;
   };
-  const parse = (raw: unknown) => StoredViewSchema.safeParse(migrate(raw));
+  // Each stored record is migrated once, however often it is read (a migrate that mutates its
+  // input, or is not idempotent, must not run twice on one record).
+  const migratedOnce = new WeakMap<object, unknown>();
+  const migrated = (raw: unknown): unknown => {
+    if (raw === null || typeof raw !== 'object') return migrate(raw);
+    if (!migratedOnce.has(raw)) migratedOnce.set(raw, migrate(raw));
+    return migratedOnce.get(raw);
+  };
+  const parse = (raw: unknown) => StoredViewSchema.safeParse(migrated(raw));
   /** Note which parts of a stored record were set aside, reporting those that change what it shows. */
   const noteSetAside = (rec: StoredView, raw: unknown) => {
     const values = foreignIn(raw)?.values ?? {};
@@ -562,7 +577,7 @@ export function createViewStore(
   /** The overlay parts of a stored record this version cannot read, to write back with it. */
   const foreignIn = (raw: unknown): ForeignViewParts | undefined => {
     try {
-      return splitViewOverlay((migrate(raw) as { overlay?: unknown } | null)?.overlay).foreign;
+      return splitViewOverlay((migrated(raw) as { overlay?: unknown } | null)?.overlay).foreign;
     } catch {
       return undefined;
     }
@@ -754,8 +769,10 @@ export function createViewStore(
         reindex();
         keepShownIfUnreadable(shown); // before anything is emitted: never one state with the view unfiltered
         if (pendingUrl !== undefined) {
-          applyUrl(pendingUrl);
+          const url = pendingUrl;
           pendingUrl = undefined;
+          // fromUrlState returned true before the views were read: say so if the link did not apply.
+          if (!applyUrl(url) && url) report(url, new Error(`a link to the view '${url.view}' opens "All": the view is unknown here, or this version cannot read its membership`));
         } else emit();
         return state;
       },
