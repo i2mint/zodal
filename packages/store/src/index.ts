@@ -44,7 +44,8 @@ export { applyQuery, compareValues, compareBinary, matchesSearch } from './query
 export type { ApplyQueryOptions } from './query.js';
 
 // Resolving a selection against a provider (zodal#154; the types and in-memory resolvers are in @zodal/core)
-export { resolveSelectionIds, RESOLVE_PAGE_SIZE } from './views.js';
+export { resolveSelectionIds, resolveSelectionItems, RESOLVE_PAGE_SIZE } from './views.js';
+export type { SelectionLike, ResolveItemsOptions, ResolvedSelectionItems } from './views.js';
 export type { ResolveIdsOptions, ResolvedSelectionIds } from './views.js';
 
 // In-memory adapter
