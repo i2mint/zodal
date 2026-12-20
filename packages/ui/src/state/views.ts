@@ -220,12 +220,21 @@ export function encodeViewUrlState(state: ViewUrlState, { maxLength = 2000 }: { 
   return encodeURIComponent(text).length > maxLength ? null : text;
 }
 
-/** The view state a URL value carries, or `null` for a damaged, foreign or newer-format value. */
+/**
+ * The view state a URL value carries, or `null` for a damaged, foreign or newer-format value, and
+ * for changes to the membership this version cannot read (opening the view without them would show
+ * more than the link meant). Other unreadable changes (a newer presentation option) are left out.
+ */
 export function decodeViewUrlState(text: string | null | undefined): ViewUrlState | null {
   if (!text) return null;
   try {
     if (text.startsWith('v.')) return ViewUrlStateSchema.parse({ view: decodeURIComponent(text.slice(2)) });
-    if (text.startsWith(URL_FORMAT)) return ViewUrlStateSchema.parse(JSON.parse(fromBase64Url(text.slice(URL_FORMAT.length))));
+    if (text.startsWith(URL_FORMAT)) {
+      const raw = JSON.parse(fromBase64Url(text.slice(URL_FORMAT.length))) as { changes?: unknown } | null;
+      // Changes to the membership this version cannot read would open the view wider than the link meant.
+      if (raw?.changes !== undefined && Object.keys(splitViewOverlay(raw.changes).foreign.values).some((p) => p === 'membership' || p.startsWith('membership.'))) return null;
+      return ViewUrlStateSchema.parse(raw);
+    }
   } catch {
     return null;
   }
@@ -250,11 +259,13 @@ export interface ViewStoreState {
   /**
    * Views with parts this version could not read (a filter operator or an ordering added by a newer
    * version, a malformed value), by view id: the parts set aside, from the view's own record or a
-   * view it rests on. They are kept and written back, never dropped. A view whose membership is
-   * among them would show other items than it holds, so it cannot be shown: `select` refuses it, a
-   * link to it opens "All", and the switcher should show it as "This view's filter could not be read".
+   * view it rests on that no layer above sets or clears. They are kept and written back, never
+   * dropped. `showable: false` when the membership is among them: the view would show other items
+   * than it holds, so `select` refuses it, a link to it opens "All", and a switcher should show it as
+   * "This view's filter could not be read". A view with only an ordering or presentation part set
+   * aside can be shown (in its base's order, its base's presentation).
    */
-  unreadable: Record<string, string[]>;
+  unreadable: Record<string, { parts: string[]; showable: boolean }>;
 }
 
 export interface SaveAsOptions {
@@ -308,7 +319,7 @@ export interface ViewStore {
   setPinned(id: string, pinned: boolean): Promise<View>;
   /**
    * Delete a stored view; views made over it keep how they look (re-based onto its base). Refused when
-   * a view resting on it has a membership this version cannot read: it could not keep how it looks.
+   * a view resting on it has parts this version cannot read (`unreadable`): it could not keep how it looks.
    */
   remove(id: string): Promise<void>;
   /** Which layer set each part of the draft (`'default'`, a view id, `'changes'`). */
@@ -389,11 +400,16 @@ export function createViewStore(
 
   let views: View[] = [];
   let byId = new Map<string, View>();
-  let unreadable: Record<string, string[]> = {};
-  /** The parts set aside in a view's own record and in every view it rests on. */
+  let unreadable: ViewStoreState['unreadable'] = {};
+  const isMembershipPart = (part: string) => part === 'membership' || part.startsWith('membership.');
+  /** The parts set aside in a view's own record and in the views it rests on, unless a layer above sets or clears them. */
   const unreadableIn = (id: string): string[] => {
     const parts = new Set<string>();
-    for (const layer of layersOf(id).layers) for (const part of setAside.get(layer.source) ?? []) parts.add(part);
+    const covered = new Set<string>();
+    for (const layer of [...layersOf(id).layers].reverse()) {
+      for (const part of setAside.get(layer.source) ?? []) if (!covered.has(part)) parts.add(part);
+      for (const part of [...Object.keys(layer.overlay.values), ...layer.overlay.unset]) covered.add(part);
+    }
     return [...parts];
   };
   const reindex = () => {
@@ -405,11 +421,11 @@ export function createViewStore(
     unreadable = {};
     for (const rec of stored.values()) {
       const parts = unreadableIn(rec.id);
-      if (parts.length) unreadable[rec.id] = parts;
+      if (parts.length) unreadable[rec.id] = { parts, showable: !parts.some(isMembershipPart) };
     }
   };
   /** Whether a view would show other items than it holds: a part of its membership was set aside. */
-  const membershipUnreadable = (id: string) => (unreadable[id] ?? []).some((part) => part === 'membership' || part.startsWith('membership.'));
+  const membershipUnreadable = (id: string) => unreadable[id]?.showable === false;
   reindex();
 
   let activeId = ALL_VIEW_ID;
@@ -447,13 +463,20 @@ export function createViewStore(
   const parse = (raw: unknown) => StoredViewSchema.safeParse(migrate(raw));
   /** Note which parts of a stored record were set aside, reporting those that change what it shows. */
   const noteSetAside = (rec: StoredView, raw: unknown) => {
-    const parts = Object.keys(foreignIn(raw)?.values ?? {});
+    const values = foreignIn(raw)?.values ?? {};
+    const parts = Object.keys(values);
     if (parts.length) setAside.set(rec.id, parts);
     else setAside.delete(rec.id);
-    const shown = parts.filter((part) => part === 'ordering' || part === 'membership' || part.startsWith('membership.'));
+    const shown = parts.filter((part) => part === 'ordering' || isMembershipPart(part));
     if (shown.length) {
-      const what = shown.some((part) => part.startsWith('membership')) ? 'it cannot be shown (it would show other items than it holds)' : 'it shows in its base\'s order';
-      report(raw, new Error(`view '${rec.id}': this version cannot read its ${shown.join(', ')}; ${what}. The parts are kept as stored`));
+      const what = shown.some(isMembershipPart) ? 'it cannot be shown (it would show other items than it holds)' : 'it shows in its base\'s order';
+      let key: string | undefined;
+      try {
+        key = `set aside\u0000${rec.id}\u0000${JSON.stringify(shown.map((part) => [part, values[part]]))}`; // once per view and value, however often it is renamed
+      } catch {
+        key = undefined;
+      }
+      report(raw, new Error(`view '${rec.id}': this version cannot read its ${shown.join(', ')}; ${what}. The parts are kept as stored`), key);
     }
   };
   /** The overlay parts of a stored record this version cannot read, to write back with it. */
@@ -473,10 +496,10 @@ export function createViewStore(
   const touch = (id: string) => touched.set(id, ++seq);
   /** Report a record once, however often the views are read again. */
   const reported = new Set<string>();
-  const report = (raw: unknown, error: unknown) => {
+  const report = (raw: unknown, error: unknown, key?: string) => {
     let name: string;
     try {
-      name = `${JSON.stringify(raw)}\u0000${(error as Error)?.message ?? String(error)}`;
+      name = key ?? `${JSON.stringify(raw)}\u0000${(error as Error)?.message ?? String(error)}`;
     } catch {
       name = String(error);
     }
@@ -602,6 +625,7 @@ export function createViewStore(
     const since = seq;
     hydrating = provider.getList({}).then(
       ({ data }) => {
+        const shown = state.draft;
         const prior = stored;
         const priorSetAside = setAside;
         stored = new Map();
@@ -635,6 +659,7 @@ export function createViewStore(
         }
         hydrated = true;
         reindex();
+        keepShownIfUnreadable(shown); // before anything is emitted: never one state with the view unfiltered
         if (pendingUrl !== undefined) {
           applyUrl(pendingUrl);
           pendingUrl = undefined;
@@ -693,7 +718,7 @@ export function createViewStore(
     select(id) {
       viewOrThrow(id);
       if (membershipUnreadable(id)) {
-        throw new Error(`select: this version cannot read the ${unreadable[id]!.join(', ')} of view '${id}'; showing it would show other items than it holds`);
+        throw new Error(`select: this version cannot read the ${unreadable[id]!.parts.join(', ')} of view '${id}'; showing it would show other items than it holds`);
       }
       activeId = id;
       changes = emptyViewOverlay();
@@ -743,9 +768,7 @@ export function createViewStore(
     async refresh() {
       if (hydrating && !hydrated) await hydrating.catch(() => undefined); // a first read in flight: let it apply a pending link
       hydrating = null;
-      const shown = state.draft;
       await hydrate();
-      keepShownIfUnreadable(shown);
       // The unsaved changes stay changes over the active view's new version: never what it looked
       // like before (a later Save would undo someone else's change without a conflict).
       if (!byId.has(activeId)) activeId = ALL_VIEW_ID; // deleted elsewhere: the changes apply over "All"
@@ -767,9 +790,9 @@ export function createViewStore(
       const rec = storedOrThrow(id, 'remove');
       const children = [...stored.values()].filter((s) => s.base === id);
       // A child's look includes what this version cannot read (in its record or this one): re-basing it would lose that.
-      const blind = children.filter((c) => membershipUnreadable(c.id));
+      const blind = children.filter((c) => unreadable[c.id]);
       if (blind.length) {
-        throw new Error(`remove: the views ${blind.map((c) => `'${c.id}'`).join(', ')} rest on '${id}' and this version cannot read their membership, so they could not keep how they look`);
+        throw new Error(`remove: the views ${blind.map((c) => `'${c.id}'`).join(', ')} rest on '${id}' and have parts this version cannot read (${blind.map((c) => unreadable[c.id]!.parts.join(', ')).join('; ')}), so they could not keep how they look`);
       }
       // Views made over this one keep how they look: re-based onto its base, overlay recomputed.
       const under = rec.base != null ? resolve(rec.base).view : defaults;
