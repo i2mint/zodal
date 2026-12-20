@@ -194,7 +194,8 @@ export function scrubThrown(value: unknown, { clean, keepName = () => false, max
   };
   // Errors that cannot be written in place become copies; then only they and the rebuilt objects
   // that hold them are filled again, so references lead to the copies. A copy always fills, and an
-  // object turns into a copy at most once, so each edge is filled a bounded number of times.
+  // object turns into a copy at most once, so the loop ends; a parent is filled again once per round
+  // in which one of its children became a copy.
   let pending = new Set(rebuild);
   while (pending.size) {
     const stuck = [...pending].filter((o) => !fill(o));
