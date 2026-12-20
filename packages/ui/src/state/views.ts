@@ -285,7 +285,8 @@ export interface ViewStoreState {
    * dropped. `showable: false` when the membership is among them: the view would show other items
    * than it holds, so `select` refuses it, a link to it opens "All", and a switcher should show it as
    * "This view's filter could not be read". A view with only an ordering or presentation part set
-   * aside can be shown (in its base's order, its base's presentation).
+   * aside can be shown (in its base's order, its base's presentation). Keyed by view id, with no
+   * prototype (an id may be `__proto__`): test a key with `Object.hasOwn` or `in`.
    */
   unreadable: Record<string, UnreadableView>;
 }
@@ -367,7 +368,11 @@ export interface UnreadableView {
 }
 
 export interface ViewStoreOptions {
-  /** Turn a stored record of an older shape into this one, before it is parsed. */
+  /**
+   * Turn a stored record of an older shape into this one, before it is parsed. It runs once on
+   * every read of a record, and must return a new value rather than change `raw` (which may be
+   * the provider's own object).
+   */
   migrate?: (raw: unknown) => unknown;
   /**
    * A stored record that does not parse, a view whose base is missing or loops, or a view whose
