@@ -47,6 +47,7 @@ import {
   type SecretPath,
 } from '@zodal/core';
 import type { DataProvider } from './data-provider.js';
+import { scrubThrown } from './scrub-thrown.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { createInMemoryProvider } from './in-memory.js';
 import { createBifurcatedProvider } from './bifurcated-provider.js';
@@ -469,8 +470,9 @@ const WITHHELD = 'message withheld: the provider options contain secrets';
  * A copy of `provider` whose methods never throw or reject with a secret value: every
  * string in the error (message, stack, `cause`, an `AggregateError`'s `errors`, any own
  * field such as a request URL or headers) has each of `needles` (raw, URL-encoded or
- * JSON-escaped) replaced. With no `needles` (they could not be determined), the text
- * is withheld instead. A wrapper object, not a Proxy, so frozen providers work and
+ * JSON-escaped) replaced, by {@link scrubThrown}: an error is rewritten in place, any other
+ * object holding a secret is copied, so live state the provider keeps is never written. With
+ * no `needles` (they could not be determined), the text is withheld instead. A wrapper object, not a Proxy, so frozen providers work and
  * method identity is stable. A method returning the provider returns the wrapper, and
  * a returned function (an unsubscribe) is wrapped too.
  */
@@ -483,92 +485,14 @@ function scrubProviderErrors<P extends object>(provider: P, needles: readonly st
       return WITHHELD; // e.g. a value encodeURIComponent cannot encode
     }
   };
-  /** Fields an Error may hold on its prototype or as non-enumerable own fields: always looked at. */
-  const ERROR_FIELDS = ['name', 'message', 'stack', 'cause', 'errors'];
-  /** Whether assigning `key` on `node` would fail: a read-only field, a getter with no setter, or a new field on a non-extensible object. */
-  const unwritable = (node: object, key: PropertyKey): boolean => {
-    for (let o: object | null = node; o; o = Object.getPrototypeOf(o)) {
-      const d = Object.getOwnPropertyDescriptor(o, key);
-      if (!d) continue;
-      if ('value' in d) return !d.writable || (o !== node && !Object.isExtensible(node));
-      return !d.set;
-    }
-    return !Object.isExtensible(node);
-  };
-  /** A real Error (so `Error.isError` holds) with the given prototype, without running a subclass constructor. */
-  const errorShell = (proto: object | null): object => {
+  // Withholding every text (no needles), a type-like name is kept so callers can test it (NotFound).
+  const keepName = needles ? undefined : (name: string) => /^[A-Za-z_$][\w$]{0,63}$/.test(name);
+  const scrub = (thrown: unknown): unknown => {
     try {
-      return Object.setPrototypeOf(Reflect.construct(Error, []), proto);
+      return scrubThrown(thrown, { clean, keepName });
     } catch {
-      return Object.create(proto);
+      return new Error(WITHHELD); // a value that defeats the scrub is not passed on
     }
-  };
-  /**
-   * A writable copy of a node that cannot be scrubbed in place (frozen, or with a field that cannot
-   * be assigned): same prototype, every own field (string or symbol key) with its enumerable flag,
-   * and an Error's inherited fields as own ones. A class instance's private state is not copied:
-   * losing it is better than passing a secret on.
-   */
-  const writableCopy = (node: object): object => {
-    const isError = node instanceof Error;
-    const proto = Object.getPrototypeOf(node);
-    const copy: any = Array.isArray(node) ? [] : isError ? errorShell(proto) : Object.create(proto);
-    for (const k of new Set<PropertyKey>([...Reflect.ownKeys(node), ...(isError ? ERROR_FIELDS : [])])) {
-      if (!(k in node) || (Array.isArray(node) && k === 'length')) continue;
-      const enumerable = Object.getOwnPropertyDescriptor(node, k)?.enumerable ?? false;
-      let value: unknown;
-      try {
-        value = (node as any)[k];
-      } catch {
-        continue; // a getter that throws: nothing to copy
-      }
-      Object.defineProperty(copy, k, { value, enumerable, writable: true, configurable: true });
-    }
-    return copy;
-  };
-  /**
-   * Scrub a thrown value. Each object is visited once (`done` maps it to its scrubbed form, so one
-   * reached twice, or a cycle, gets the same result); an object nested deeper than `MAX_DEPTH` is
-   * withheld rather than passed on unread.
-   */
-  const MAX_DEPTH = 8;
-  const TOO_DEEP = '[withheld: nested too deep to scrub]';
-  const scrub = (node: unknown, depth = 0, done = new WeakMap<object, unknown>()): unknown => {
-    if (typeof node === 'string') return clean(node);
-    if (node === null || typeof node !== 'object') return node;
-    if (done.has(node)) return done.get(node);
-    if (depth > MAX_DEPTH) return TOO_DEEP;
-    const fields = (o: object) => new Set<PropertyKey>([...Reflect.ownKeys(o), ...(o instanceof Error ? ERROR_FIELDS : [])]);
-    const inPlace = !Object.isFrozen(node) && [...fields(node)].every((k) => !unwritable(node, k));
-    const target: any = inPlace ? node : writableCopy(node);
-    done.set(node, target);
-    for (const k of fields(target)) {
-      if (!(k in target) || (Array.isArray(target) && k === 'length')) continue;
-      // With the secrets known, a name is scrubbed like the rest (a type name such as NotFound comes
-      // through intact). Withholding everything, a type-like name is kept so callers can test it.
-      if (k === 'name' && !needles && target instanceof Error && /^[A-Za-z_$][\w$]{0,63}$/.test(String(target.name))) continue;
-      let value: unknown;
-      try {
-        value = target[k];
-      } catch {
-        continue; // a getter that throws
-      }
-      const scrubbed = scrub(value, depth + 1, done);
-      if (scrubbed === value) continue;
-      try {
-        target[k] = scrubbed;
-      } catch {
-        // checked above; a setter may still refuse
-      }
-      if (target[k] !== scrubbed) {
-        try {
-          Object.defineProperty(target, k, { value: scrubbed, writable: true, configurable: true, enumerable: Object.getOwnPropertyDescriptor(target, k)?.enumerable ?? false });
-        } catch {
-          // a non-configurable field that ignored the write: nothing more can be done in place
-        }
-      }
-    }
-    return target;
   };
 
   const wrapped: any = {};

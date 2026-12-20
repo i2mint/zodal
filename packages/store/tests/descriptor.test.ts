@@ -397,7 +397,7 @@ describe('errors of a created provider (#27)', () => {
   });
 
   it('scrubs fields that cannot be written in place: read-only, getter-only, a frozen class instance, too deep', async () => {
-    class Request {
+    class HttpCall {
       constructor(readonly url: string) {}
     }
     const p = await createFromDescriptor(leakyWith((o) => {
@@ -410,7 +410,7 @@ describe('errors of a created provider (#27)', () => {
           throw e;
         },
         getOne: async () => {
-          throw new Error('req', { cause: Object.freeze(new Request(`https://h/?k=${key}`)) });
+          throw new Error('req', { cause: Object.freeze(new HttpCall(`https://h/?k=${key}`)) });
         },
         update: async () => {
           let deep: any = { k: key };
@@ -424,7 +424,7 @@ describe('errors of a created provider (#27)', () => {
     expect(ro.url).toBe('u [secret]');
     expect(ro.token).toBe('t [secret]');
     const req: any = await caught(() => p.getOne('x'));
-    expect(req.cause).toBeInstanceOf(Request);
+    expect(req.cause).toBeInstanceOf(HttpCall);
     expect(req.cause.url).toBe('https://h/?k=[secret]');
     expect(leaks(await caught(() => p.update('x', {})))).toBe(false);
   });

@@ -1,0 +1,104 @@
+import { describe, it, expect } from 'vitest';
+import { scrubThrown, TOO_DEEP } from '../src/scrub-thrown.js';
+
+const NEEDLE = 'made-up-needle-42';
+const clean = (text: string) => text.split(NEEDLE).join('[secret]');
+const scrub = (v: unknown, maxDepth?: number) => scrubThrown(v, { clean, maxDepth });
+
+describe('scrubThrown (#184)', () => {
+  it('rewrites an error in place, keeping its identity, and leaves a value with no secret untouched', () => {
+    const e = new Error(`bad key ${NEEDLE}`);
+    expect(scrub(e)).toBe(e);
+    expect(e.message).toBe('bad key [secret]');
+    const quiet = Object.freeze({ a: Object.freeze(new Date(0)) });
+    expect(scrub(quiet)).toBe(quiet);
+  });
+
+  it('never writes live state: an object other than an error is copied, the original kept', () => {
+    const config = { apiKey: NEEDLE, headers: { Authorization: `Bearer ${NEEDLE}` } };
+    const e = Object.assign(new Error('x'), { config });
+    const out = scrub(e) as typeof e;
+    expect(out).toBe(e);
+    expect(out.config).not.toBe(config);
+    expect(out.config.headers.Authorization).toBe('Bearer [secret]');
+    expect(config.apiKey).toBe(NEEDLE); // the provider's own config still works
+    expect(config.headers.Authorization).toBe(`Bearer ${NEEDLE}`);
+  });
+
+  it('withholds what is nested too deep in the copy, and leaves the live object alone', () => {
+    const live: any = { a: { b: { c: { d: NEEDLE } } } };
+    const e = Object.assign(new Error('x'), { live });
+    const out = scrub(e, 2) as any;
+    expect(out.live.a.b).toBe(TOO_DEEP);
+    expect(live.a.b.c.d).toBe(NEEDLE);
+  });
+
+  it('reads each field once: a getter that throws on a second read neither leaks nor runs twice', () => {
+    let reads = 0;
+    const e = new Error('x');
+    Object.defineProperty(e, 'token', {
+      get() {
+        if (++reads > 1) throw new Error(`second read ${NEEDLE}`);
+        return `t ${NEEDLE}`;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    const out = scrub(e) as any;
+    expect(out.token).toBe('t [secret]');
+    expect(reads).toBe(1);
+  });
+
+  it('copies an error whose field ignores the write (a no-op setter, a Proxy)', () => {
+    const e = new Error('x');
+    Object.defineProperty(e, 'url', { get: () => `u ${NEEDLE}`, set: () => {}, enumerable: true, configurable: false });
+    const out = scrub(e) as any;
+    expect(out).not.toBe(e);
+    expect(out).toBeInstanceOf(Error);
+    expect(out.url).toBe('u [secret]');
+
+    const proxied = new Proxy(new Error(`p ${NEEDLE}`), { set: () => true, defineProperty: () => true });
+    const p = scrub(proxied) as Error;
+    expect(p.message).toBe('p [secret]');
+  });
+
+  it('keeps one result per object: an error reached twice, and a cycle through a copied object', () => {
+    const inner = Object.freeze(new Error(`inner ${NEEDLE}`));
+    const agg = new AggregateError([inner, inner], 'many', { cause: inner });
+    const out = scrub(agg) as AggregateError;
+    expect(out.errors[0]).toBe(out.errors[1]);
+    expect(out.cause).toBe(out.errors[0]);
+    expect((out.cause as Error).message).toBe('inner [secret]');
+
+    const loop: any = { k: NEEDLE };
+    loop.self = loop;
+    const e = Object.assign(new Error('x'), { loop });
+    const got = (scrub(e) as any).loop;
+    expect(got.k).toBe('[secret]');
+    expect(got.self).toBe(got); // never back to the original, which still holds the secret
+  });
+
+  it('keeps a frozen array\'s length and holes, and a frozen class instance\'s class', () => {
+    // eslint-disable-next-line no-sparse-arrays
+    const arr = Object.freeze([NEEDLE, , 3, , ,]);
+    const out = scrub(arr) as unknown[];
+    expect(out.length).toBe(5);
+    expect(out[0]).toBe('[secret]');
+    expect(1 in out).toBe(false);
+    class HttpCall {
+      constructor(readonly url: string) {}
+    }
+    const call = scrub(Object.freeze(new HttpCall(`https://h/?k=${NEEDLE}`))) as HttpCall;
+    expect(call).toBeInstanceOf(HttpCall);
+    expect(call.url).toBe('https://h/?k=[secret]');
+  });
+
+  it('keeps a name keepName says to keep, and non-enumerable fields stay hidden in a copy', () => {
+    const e = Object.freeze(Object.defineProperty(new Error(`m ${NEEDLE}`), 'hidden', { value: NEEDLE, enumerable: false }));
+    const out = scrubThrown(e, { clean: () => 'withheld', keepName: (n) => n === 'Error' }) as any;
+    expect(out.name).toBe('Error');
+    expect(out.message).toBe('withheld');
+    expect(out.hidden).toBe('withheld');
+    expect(Object.keys(out)).not.toContain('hidden');
+  });
+});
