@@ -18,9 +18,9 @@ const BY_IDS_PAGE = 500;
  * wraps around, repeats forever). A page shorter than asked before the end may mean the provider
  * caps its page size, possibly after taking the offset from the size asked (PostgREST's max rows):
  * the walk goes on at that size, from a page that starts at or before the position read, so none is
- * skipped; when that page is short too, the short page had another cause and the walk goes back.
- * A provider that pages raw rows and filters each page itself must report the raw count as
- * `total` (an empty page then does not end the walk early): see zodal-store-http.
+ * skipped; when that page is short too and brings nothing new, the short page had another cause
+ * and the walk goes back. A provider that pages raw rows and filters each page itself can still
+ * end the walk early on a window with no match (i2mint/zodal-store-http#17).
  */
 export async function walkPages<R>(
   read: (page: number, pageSize: number) => Promise<{ data: R[]; total: number }>,
@@ -32,8 +32,9 @@ export async function walkPages<R>(
   let size = pageSize;
   let stale = 0;
   // After a short page, the walk goes on at the short length (a capped page size). If the next
-  // page is short too, the pages were short for another reason (a provider that filters each
-  // server page itself): back to the size asked, at the page after the short one, and no more shrinking.
+  // page is short too and brings nothing new, the pages were short for another reason (a provider
+  // that filters each server page itself): back to the size asked, at the page after the short
+  // one, and no more shrinking.
   let undo: { size: number; page: number } | undefined;
   let capped = true;
   for (let page = 1; ; page++) {
@@ -50,8 +51,9 @@ export async function walkPages<R>(
     if (undo) {
       const back = undo;
       undo = undefined;
-      // A capped re-read comes back full; one short again was short for another reason.
-      if (data.length < size) {
+      // A capped re-read comes back full, or brings new rows (a cap that varies by page); one short
+      // again with nothing new was short for another reason.
+      if (data.length < size && !fresh) {
         ({ size, page } = back);
         capped = false;
         continue;

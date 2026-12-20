@@ -184,6 +184,20 @@ describe('resolveSelectionItems: the items for acture\'s resolve seam (#189)', (
       getList: async (params) => (++calls === 2 ? capped.getList({ ...params, pagination: { page: 1, pageSize: params.pagination!.pageSize } }) : capped.getList(params)),
     };
     expect((await resolveSelectionItems(unstable, { kind: 'query', query: {} }, { pageSize: 500 })).matched).toBe(1100);
+
+    // a cap that varies by page (a response-size limit) is read in full too
+    const caps = [180, 170, 175];
+    let n = 0;
+    const varying: DataProvider<(typeof rows)[number]> = {
+      ...inner,
+      getList: async (params) => {
+        const { page, pageSize } = params.pagination!;
+        const all = await inner.getList({ sort: [{ id: 'id', desc: false }] });
+        const from = (page - 1) * pageSize;
+        return { data: all.data.slice(from, from + Math.min(pageSize, caps[n++ % caps.length]!)), total: all.total };
+      },
+    };
+    expect((await resolveSelectionItems(varying, { kind: 'query', query: {} }, { pageSize: 500 })).matched).toBe(1200);
     expect(new Set(got.items.map((r) => r.id)).size).toBe(1200);
     // the id lookup by `in` walks the same way
     const slugs = rows.slice(0, 250).map((r) => r.slug);
