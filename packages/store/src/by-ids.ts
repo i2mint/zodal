@@ -15,9 +15,10 @@ const BY_IDS_PAGE = 500;
  * asks for one page. The walk ends when the distinct rows reach `total`, on an empty page, when
  * `done()` says so, or on pages with no row not seen before: at once with no total, at the second
  * in a row with one (an unstable order can repeat a page; a provider that ignores pagination, or
- * wraps around, repeats forever). A page shorter than asked before the end means the provider caps
- * its page size, possibly after taking the offset from the size asked (PostgREST's max rows): the
- * walk goes on at that size, from a page that starts at or before the rows it has, so none is skipped.
+ * wraps around, repeats forever). A page shorter than asked before the end may mean the provider
+ * caps its page size, possibly after taking the offset from the size asked (PostgREST's max rows):
+ * the walk goes on at that size, from a page that starts at or before the position read, so none is
+ * skipped; when that brings nothing new, the short page had another cause and the walk goes back.
  */
 export async function walkPages<R>(
   read: (page: number, pageSize: number) => Promise<{ data: R[]; total: number }>,
@@ -28,6 +29,11 @@ export async function walkPages<R>(
   const seen = new Set<string>();
   let size = pageSize;
   let stale = 0;
+  // After a short page, the walk goes on at the short length (a capped page size). If the next
+  // page brings nothing new, the pages were short for another reason (a provider that filters each
+  // server page itself): back to the size asked, at the page after the short one, and no more shrinking.
+  let undo: { size: number; page: number } | undefined;
+  let capped = true;
   for (let page = 1; ; page++) {
     const { data, total } = await read(page, size);
     let fresh = 0;
@@ -38,11 +44,23 @@ export async function walkPages<R>(
       rows.push(row);
       fresh++;
     }
+    if (done() || seen.size >= total) break;
+    if (undo) {
+      const back = undo;
+      undo = undefined;
+      if (!fresh) {
+        ({ size, page } = back);
+        capped = false;
+        continue;
+      }
+    }
     stale = fresh ? 0 : stale + 1;
-    if (done() || seen.size >= total || !data.length || stale >= (Number.isFinite(total) ? 2 : 1)) break;
-    if (data.length < size) {
+    if (!data.length || stale >= (Number.isFinite(total) ? 2 : 1)) break;
+    if (capped && data.length < size) {
+      undo = { size, page };
+      const at = (page - 1) * size + data.length; // the position read: exact for either offset style
       size = data.length;
-      page = Math.floor(seen.size / size); // the next page starts at or before the rows seen
+      page = Math.floor(at / size); // the next page starts at or before it
     }
   }
   return rows;

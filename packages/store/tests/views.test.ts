@@ -184,6 +184,22 @@ describe('resolveSelectionItems: the items for acture\'s resolve seam (#189)', (
     expect(byIn.missing).toEqual([]);
   });
 
+  it('reads every match from a provider that pages the raw rows and filters each page itself', async () => {
+    const rows = Array.from({ length: 3000 }, (_, i) => ({ id: `q${String(i).padStart(4, '0')}`, kind: i % 7 === 0 ? 'x' : 'y' }));
+    const inner = createInMemoryProvider(rows);
+    const localFilter: DataProvider<(typeof rows)[number]> = {
+      ...inner,
+      getList: async (params) => {
+        const { page, pageSize } = params.pagination!;
+        const raw = rows.slice((page - 1) * pageSize, page * pageSize);
+        const data = raw.filter((r) => r.kind === 'x');
+        return { data, total: Number.NaN };
+      },
+    };
+    const got = await resolveSelectionItems(localFilter, { kind: 'query', query: { filter: { field: 'kind', operator: 'eq', value: 'x' } } }, { pageSize: 500 });
+    expect(got.matched).toBe(rows.filter((r) => r.kind === 'x').length);
+  });
+
   it("reads filterOperators' '*' entry for a field without its own", async () => {
     const rows = [{ id: 'x1', slug: 'a' }];
     const inner = createInMemoryProvider(rows);
