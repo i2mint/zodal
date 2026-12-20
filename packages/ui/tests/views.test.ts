@@ -624,3 +624,72 @@ describe('fix review of round 3', () => {
     await first;
   });
 });
+
+describe('a view whose filter this version cannot read (#190)', () => {
+  const badFilter = { field: 'stars', operator: 'fuzzyNear', value: 4 };
+  const jazzFourStars = {
+    id: 'j4',
+    name: 'Jazz, 4 stars and up',
+    scope: 'shared',
+    version: 1,
+    overlay: { values: { 'membership.rule.filter': badFilter }, unset: [] },
+  } as unknown as StoredView;
+  const tweak = { id: 'mine', name: 'Mine', scope: 'personal', version: 1, base: 'j4', overlay: { values: { ordering: byPlays }, unset: [] } } as StoredView;
+
+  it('is reported, listed as unreadable, and never shown as unfiltered', async () => {
+    const seen: unknown[] = [];
+    const views = createViewStore(songs, memory([jazzFourStars, tweak]), { onInvalid: (_raw, e) => seen.push((e as Error).message) });
+    await views.hydrate();
+    expect(seen).toHaveLength(1);
+    expect(String(seen[0])).toMatch(/'j4'.*membership\.rule\.filter.*cannot be shown/);
+    // the view and the views over it are marked, with the parts set aside
+    expect(views.get().unreadable).toEqual({ j4: ['membership.rule.filter'], mine: ['membership.rule.filter'] });
+    expect(() => views.select('j4')).toThrow(/cannot read the membership\.rule\.filter of view 'j4'/);
+    expect(() => views.select('mine')).toThrow(/view 'mine'/);
+    expect(views.get().activeId).toBe(ALL_VIEW_ID);
+    // a link to it opens "All" and says so
+    expect(views.fromUrlState({ view: 'j4' })).toBe(false);
+    expect(views.get()).toMatchObject({ activeId: ALL_VIEW_ID, modified: false });
+    // nothing can be built over it, and removing it would lose what the tweak over it holds
+    await expect(views.saveAs('Over', { base: 'j4' })).rejects.toThrow(/membership of 'j4' cannot be read/);
+    await expect(views.remove('j4')).rejects.toThrow(/'mine' rest on 'j4'/);
+  });
+
+  it('a readable view is not marked, and a newer ordering is reported but still shown', async () => {
+    const seen: string[] = [];
+    const newer = { id: 'r', name: 'R', scope: 'personal', version: 1, overlay: { values: { ordering: { kind: 'random' }, 'presentation.zoom': 2 }, unset: [] } } as unknown as StoredView;
+    const ok = { id: 'ok', name: 'OK', scope: 'personal', version: 1, overlay: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } } as StoredView;
+    const views = createViewStore(songs, memory([newer, ok]), { onInvalid: (_raw, e) => seen.push((e as Error).message) });
+    await views.hydrate();
+    expect(views.get().unreadable).toEqual({ r: ['ordering', 'presentation.zoom'] });
+    expect(seen).toEqual([expect.stringMatching(/'r'.*ordering; it shows in its base's order/)]);
+    views.select('r');
+    views.select('ok');
+    expect(views.get().draft.membership).toEqual(jazzRule);
+  });
+
+  it('a refresh that brings an unreadable filter to the active view keeps what was shown, over "All"', async () => {
+    const storage = memory([{ id: 'j', name: 'J', scope: 'shared', version: 1, overlay: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } } as StoredView]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    views.select('j');
+    // a newer version rewrites the view with an operator this one does not know
+    await storage.update('j', { version: 2, overlay: { values: { 'membership.rule.filter': badFilter }, unset: [] } } as never);
+    await views.refresh();
+    const s = views.get();
+    expect(s.activeId).toBe(ALL_VIEW_ID);
+    expect(s.modified).toBe(true);
+    expect(s.draft.membership).toEqual(jazzRule); // still the jazz songs, not every song
+    expect(s.unreadable.j).toEqual(['membership.rule.filter']);
+  });
+
+  it('a write to it (rename) keeps the unreadable filter, and it stays marked', async () => {
+    const storage = memory([jazzFourStars]);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    await views.rename('j4', 'Renamed');
+    const raw = (await storage.getOne('j4')) as { overlay: { values: Record<string, unknown> } };
+    expect(raw.overlay.values['membership.rule.filter']).toEqual(badFilter);
+    expect(views.get().unreadable.j4).toEqual(['membership.rule.filter']);
+  });
+});
