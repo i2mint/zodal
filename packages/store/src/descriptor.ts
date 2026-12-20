@@ -47,6 +47,7 @@ import {
   type SecretPath,
 } from '@zodal/core';
 import type { DataProvider } from './data-provider.js';
+import { scrubThrown } from './scrub-thrown.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { createInMemoryProvider } from './in-memory.js';
 import { createBifurcatedProvider } from './bifurcated-provider.js';
@@ -469,8 +470,9 @@ const WITHHELD = 'message withheld: the provider options contain secrets';
  * A copy of `provider` whose methods never throw or reject with a secret value: every
  * string in the error (message, stack, `cause`, an `AggregateError`'s `errors`, any own
  * field such as a request URL or headers) has each of `needles` (raw, URL-encoded or
- * JSON-escaped) replaced. With no `needles` (they could not be determined), the text
- * is withheld instead. A wrapper object, not a Proxy, so frozen providers work and
+ * JSON-escaped) replaced, by {@link scrubThrown}: an error is rewritten in place, any other
+ * object holding a secret is copied, so live state the provider keeps is never written. With
+ * no `needles` (they could not be determined), the text is withheld instead. A wrapper object, not a Proxy, so frozen providers work and
  * method identity is stable. A method returning the provider returns the wrapper, and
  * a returned function (an unsubscribe) is wrapped too.
  */
@@ -483,33 +485,14 @@ function scrubProviderErrors<P extends object>(provider: P, needles: readonly st
       return WITHHELD; // e.g. a value encodeURIComponent cannot encode
     }
   };
-  const scrub = (node: unknown, depth = 0, seen = new WeakSet<object>()): unknown => {
-    if (typeof node === 'string') return clean(node);
-    if (node === null || typeof node !== 'object' || depth > 8 || seen.has(node)) return node;
-    seen.add(node);
-    let target: any = node;
-    if (Object.isFrozen(node) && node instanceof Error) {
-      // Cannot rewrite in place: a copy of the same class.
-      target = Object.create(Object.getPrototypeOf(node));
-      for (const k of ['name', 'message', 'stack', 'cause', ...Object.keys(node)]) {
-        if (k in node) Object.defineProperty(target, k, { value: (node as any)[k], writable: true, configurable: true });
-      }
+  // Withholding every text (no needles), a type-like name is kept so callers can test it (NotFound).
+  const keepName = needles ? undefined : (name: string) => /^[A-Za-z_$][\w$]{0,63}$/.test(name);
+  const scrub = (thrown: unknown): unknown => {
+    try {
+      return scrubThrown(thrown, { clean, keepName });
+    } catch {
+      return new Error(WITHHELD); // a value that defeats the scrub is not passed on
     }
-    const keys = new Set([...Object.keys(target), ...(target instanceof Error ? ['message', 'stack', 'cause', 'errors'] : [])]);
-    for (const k of keys) {
-      if (!(k in target)) continue;
-      // With the secrets known, a name is scrubbed like the rest (a type name such as NotFound comes
-      // through intact). Withholding everything, a type-like name is kept so callers can test it.
-      if (k === 'name' && !needles && target instanceof Error && /^[A-Za-z_$][\w$]{0,63}$/.test(String(target.name))) continue;
-      try {
-        const value = target[k];
-        const scrubbed = scrub(value, depth + 1, seen);
-        if (scrubbed !== value) target[k] = scrubbed;
-      } catch {
-        // an unwritable field: leave the rest scrubbed
-      }
-    }
-    return target;
   };
 
   const wrapped: any = {};

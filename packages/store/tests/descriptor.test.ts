@@ -334,6 +334,101 @@ describe('errors of a created provider (#27)', () => {
     }
   });
 
+  it('scrubs a frozen error: its name, own fields (enumerable or not) and a frozen cause (#184)', async () => {
+    const token = Symbol('token');
+    const frozenWith = (key: string) => {
+      const e = new AdapterError('rejected');
+      e.name = `Err_${key}`;
+      Object.defineProperty(e, 'hidden', { value: `hidden ${key}`, enumerable: false });
+      Object.assign(e, { url: `https://h/?k=${encodeURIComponent(key)}`, [token]: `sym ${key}` });
+      (e as any).cause = Object.freeze({ headers: Object.freeze({ Authorization: key }) });
+      return Object.freeze(e);
+    };
+    const p = await createFromDescriptor(leakyWith((o) => ({
+      getList: async () => { throw frozenWith(o.credentials.secretAccessKey); },
+      getOne: () => { throw frozenWith(o.credentials.secretAccessKey); },
+    })), options);
+    for (const call of [() => p.getList({}), () => p.getOne('x')]) {
+      const err: any = await caught(call);
+      expect(err).toBeInstanceOf(AdapterError);
+      expect(Object.prototype.toString.call(err)).toBe('[object Error]');
+      expect(err.message).toBe('rejected');
+      expect(err.name).toBe('Err_[secret]');
+      expect(err.url).toBe('https://h/?k=[secret]');
+      expect(err.hidden).toBe('hidden [secret]');
+      expect(err[token]).toBe('sym [secret]');
+      expect(err.cause.headers.Authorization).toBe('[secret]');
+      // enumerability is kept: a hidden field stays hidden, an own field stays visible
+      expect(Object.keys(err)).toContain('url');
+      expect(Object.keys(err)).not.toContain('hidden');
+    }
+  });
+
+  it('scrubs an error reached twice or in a cycle, keeping a frozen AggregateError\'s errors and a NotFound name', async () => {
+    const p = await createFromDescriptor(leakyWith((o) => {
+      const key = o.credentials.secretAccessKey;
+      return {
+        getList: async () => {
+          const inner = Object.freeze(new Error(`inner ${key}`));
+          throw new AggregateError([inner], 'many', { cause: inner });
+        },
+        getOne: async () => {
+          const inner = Object.freeze(new Error(`inner ${key}`));
+          throw Object.freeze(new AggregateError([inner, inner], 'many'));
+        },
+        update: async () => {
+          const e: any = new Error(`self ${key}`);
+          e.self = e;
+          throw Object.freeze(e);
+        },
+        delete: async (id: string) => { throw Object.freeze(new NotFound(id)); },
+      };
+    }), options);
+    const agg: any = await caught(() => p.getList({}));
+    expect(agg.errors[0].message).toBe('inner [secret]');
+    expect(agg.cause.message).toBe('inner [secret]');
+    const frozenAgg: any = await caught(() => p.getOne('x'));
+    expect(frozenAgg).toBeInstanceOf(AggregateError);
+    expect(frozenAgg.errors.map((e: Error) => e.message)).toEqual(['inner [secret]', 'inner [secret]']);
+    const self: any = await caught(() => p.update('x', {}));
+    expect(self.message).toBe('self [secret]');
+    expect(self.self).toBe(self);
+    expect(isNotFound(await caught(() => p.delete('x')))).toBe(true);
+  });
+
+  it('scrubs fields that cannot be written in place: read-only, getter-only, a frozen class instance, a deep nest', async () => {
+    class HttpCall {
+      constructor(readonly url: string) {}
+    }
+    const p = await createFromDescriptor(leakyWith((o) => {
+      const key = o.credentials.secretAccessKey;
+      return {
+        getList: async () => {
+          const e = new Error('read-only');
+          Object.defineProperty(e, 'url', { value: `u ${key}`, enumerable: true, writable: false });
+          Object.defineProperty(e, 'token', { get: () => `t ${key}`, enumerable: true });
+          throw e;
+        },
+        getOne: async () => {
+          throw new Error('req', { cause: Object.freeze(new HttpCall(`https://h/?k=${key}`)) });
+        },
+        update: async () => {
+          let deep: any = { k: key };
+          for (let n = 0; n < 12; n++) deep = { deep };
+          throw Object.assign(new Error('deep'), { deep });
+        },
+      };
+    }), options);
+    const ro: any = await caught(() => p.getList({}));
+    expect(ro.message).toBe('read-only');
+    expect(ro.url).toBe('u [secret]');
+    expect(ro.token).toBe('t [secret]');
+    const req: any = await caught(() => p.getOne('x'));
+    expect(req.cause).toBeInstanceOf(HttpCall);
+    expect(req.cause.url).toBe('https://h/?k=[secret]');
+    expect(leaks(await caught(() => p.update('x', {})))).toBe(false);
+  });
+
   it('works for a frozen provider, wraps a returned unsubscribe, and keeps method identity', async () => {
     const p = await createFromDescriptor(leakyWith((o) => ({
       subscribe: () => () => {
