@@ -176,6 +176,14 @@ describe('resolveSelectionItems: the items for acture\'s resolve seam (#189)', (
     };
     const got = await resolveSelectionItems(capped, { kind: 'query', query: {} }, { pageSize: 500 });
     expect(got.matched).toBe(1200);
+    // An order that repeats page 1 in place of page 2 once on the first re-read loses page 2's
+    // rows to any walk; what matters is that the shrink holds (undone, it would skip 400 rows).
+    let calls = 0;
+    const unstable: DataProvider<(typeof rows)[number]> = {
+      ...capped,
+      getList: async (params) => (++calls === 2 ? capped.getList({ ...params, pagination: { page: 1, pageSize: params.pagination!.pageSize } }) : capped.getList(params)),
+    };
+    expect((await resolveSelectionItems(unstable, { kind: 'query', query: {} }, { pageSize: 500 })).matched).toBe(1100);
     expect(new Set(got.items.map((r) => r.id)).size).toBe(1200);
     // the id lookup by `in` walks the same way
     const slugs = rows.slice(0, 250).map((r) => r.slug);
