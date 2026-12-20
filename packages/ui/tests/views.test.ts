@@ -873,6 +873,17 @@ describe('a view whose filter this version cannot read (#190)', () => {
     expect(raw.overlay.unset).not.toContain('ordering');
   });
 
+  it('revert after a link that replaces an unreadable filter keeps the replacement', async () => {
+    const D = { id: 'D', name: 'D', scope: 'shared', version: 1, overlay: { values: { 'membership.rule.filter': badFilter, ordering: byPlays }, unset: [] } } as unknown as StoredView;
+    const views = createViewStore(songs, memory([D]), { onInvalid: () => {} });
+    await views.hydrate();
+    expect(views.fromUrlState({ view: 'D', changes: { values: { 'membership.rule.filter': jazzRule.rule.filter, 'presentation.density': 'compact' }, unset: [] } } as never)).toBe(true);
+    views.revert();
+    expect(views.get().activeId).toBe('D');
+    expect(views.get().draft.membership).toEqual(jazzRule);
+    expect(views.get().changes.values).not.toHaveProperty(['presentation.density']);
+  });
+
   it('is reported once, however often it is renamed and read again', async () => {
     const seen: unknown[] = [];
     const storage = memory([unreadableJazz]);

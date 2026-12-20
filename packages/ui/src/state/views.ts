@@ -776,7 +776,10 @@ export function createViewStore(
     const target: ViewShape = kind === 'filter' ? { ...under, membership: shown.draft.membership } : shown.draft;
     const viewId = id ?? uniqueId(name);
     if (byId.has(viewId)) throw new Error(`saveAs: a view '${viewId}' already exists`);
-    const rec = StoredViewSchema.parse({ id: viewId, name, scope, version: 1, ...(onto !== undefined ? { base: onto } : {}), overlay: overlayOver(onto, target, shown.chosen) });
+    // What the shown view chose holds over a base on its own chain; a filter carries only its membership.
+    const onChain = onto === undefined || layersOf(shown.activeId).layers.some((l) => l.source === onto);
+    const chosen = new Set([...(onChain ? shown.chosen : [])].filter((part) => kind !== 'filter' || isMembershipPart(part)));
+    const rec = StoredViewSchema.parse({ id: viewId, name, scope, version: 1, ...(onto !== undefined ? { base: onto } : {}), overlay: overlayOver(onto, target, chosen) });
     await provider.create(rec);
     stored.set(viewId, rec);
     setAside.delete(viewId);
@@ -829,7 +832,11 @@ export function createViewStore(
       emit();
     },
     revert() {
-      changes = emptyViewOverlay();
+      // A view entered through a link that replaces the membership it cannot read keeps that
+      // replacement: without it the view would show other items than it holds.
+      const cover = emptyViewOverlay();
+      for (const part of unreadable[activeId]?.parts ?? []) if (isMembershipPart(part)) writeExplicitly(cover, state.draft, part);
+      changes = cover;
       emit();
     },
     async save() {
