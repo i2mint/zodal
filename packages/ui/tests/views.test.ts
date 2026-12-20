@@ -887,6 +887,12 @@ describe('a view whose filter this version cannot read (#190)', () => {
     views.revert();
     expect(views.get().draft.membership).toEqual(jazzRule);
     expect(views.get().modified).toBe(true);
+
+    // a link that clears the unreadable filter and narrows another way reverts to all of it
+    expect(views.fromUrlState({ view: 'D', changes: { values: { 'membership.rule.search': 'blue' }, unset: ['membership.rule.filter'] } } as never)).toBe(true);
+    views.edit({ membership: {} });
+    views.revert();
+    expect(views.get().draft.membership).toEqual({ rule: { search: 'blue' } });
   });
 
   it('is reported once, however often it is renamed and read again', async () => {

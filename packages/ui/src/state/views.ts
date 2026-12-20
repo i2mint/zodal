@@ -702,8 +702,11 @@ export function createViewStore(
     changes = view && url?.changes ? changesFor(view.id, applyViewOverlay(view, url.changes), url.changes) : emptyViewOverlay();
     linkCover = undefined;
     if (view && unreadable[view.id]?.parts.some(isMembershipPart)) {
+      // The whole membership the link showed: the replaced parts and anything else it narrowed.
       const cover = emptyViewOverlay();
-      for (const part of unreadable[view.id]!.parts) if (isMembershipPart(part)) writeExplicitly(cover, applyViewOverlay(view, changes), part);
+      const shown = applyViewOverlay(view, changes);
+      const parts = new Set([...unreadable[view.id]!.parts, ...Object.keys(changes.values), ...changes.unset].filter(isMembershipPart));
+      for (const part of parts) writeExplicitly(cover, shown, part);
       linkCover = { id: view.id, overlay: cover };
     }
     emit();
