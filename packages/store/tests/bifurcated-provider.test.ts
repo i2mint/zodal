@@ -535,3 +535,19 @@ describe('bulk operations: missing ids skipped, failures propagate', () => {
     await expect(p.deleteMany(['a'])).rejects.toThrow(/ECONNRESET/);
   });
 });
+
+describe('bulk operations against a metadata provider that caps its page size', () => {
+  it('updateMany and deleteMany reach every existing id (the id lookup pages)', async () => {
+    const rows = Array.from({ length: 7 }, (_, i) => ({ id: `m${i}`, title: `T${i}` }));
+    const inner = createInMemoryProvider<any>(rows);
+    const capped = {
+      ...inner,
+      getList: (params: any) => inner.getList({ ...params, pagination: params.pagination && { ...params.pagination, pageSize: Math.min(2, params.pagination.pageSize) } }),
+    };
+    const p = createBifurcatedProvider<any>({ metadataProvider: capped as any, contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] });
+    const updated = await p.updateMany(rows.map((r) => r.id), { title: 'same' });
+    expect(updated).toHaveLength(7);
+    await p.deleteMany(rows.map((r) => r.id));
+    expect((await inner.getList({})).total).toBe(0);
+  });
+});

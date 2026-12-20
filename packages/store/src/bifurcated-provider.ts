@@ -11,6 +11,7 @@ import type { ContentRef } from '@zodal/core';
 import type { ContentWriteInit, DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
+import { getManyByField } from './by-ids.js';
 
 // ============================================================================
 // Types
@@ -150,20 +151,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
    * id the store does not hold is skipped, never one we could not check.
    */
   async function existingIds(ids: string[]): Promise<Set<string>> {
-    const unique = [...new Set(ids.map(String))];
-    const found = new Set<string>();
-    const CHUNK = 100;
-    for (let i = 0; i < unique.length; i += CHUNK) {
-      const chunk = unique.slice(i, i + CHUNK);
-      const asked: (string | number)[] = [...chunk];
-      for (const id of chunk) if (/^-?\d+$/.test(id) && Number.isSafeInteger(Number(id))) asked.push(Number(id));
-      const { data } = await metadataProvider.getList({
-        filter: { field: idField, operator: 'in', value: asked },
-        pagination: { page: 1, pageSize: asked.length },
-      });
-      for (const row of data) found.add(String((row as Record<string, unknown>)[idField]));
-    }
-    return found;
+    return new Set((await getManyByField(metadataProvider, idField, ids)).keys());
   }
 
   const provider: DataProvider<T> = {
