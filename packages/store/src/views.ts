@@ -100,7 +100,7 @@ async function walkQuery<T>(
   }
   const matches: T[] = [];
   const seen = new Set<ItemId>();
-  let read = 0;
+  let stale = 0;
   for (let page = 1; ; page++) {
     const { data, total } = await provider.getList({ filter: filter as FilterExpression | undefined, search: search || undefined, pagination: { page, pageSize } });
     let fresh = 0;
@@ -114,11 +114,12 @@ async function walkQuery<T>(
       matches.push(item);
       fresh++;
     }
-    read += data.length;
-    // Every match read (a provider that caps its page size, or uses its own, returns pages of
-    // another length, so a page's length says nothing), or a page with no item not seen before
-    // (a provider that ignores pagination, or pages that wrap around).
-    if (read >= total || !fresh) break;
+    // The walk ends when every match has been seen (counted once; a page's length says nothing: a
+    // provider may cap its page size or use its own), on an empty page, or on pages with no item
+    // not seen before: at once with no total, at the second in a row with one (an unstable order
+    // can repeat one page; a provider that ignores pagination, or wraps around, repeats forever).
+    stale = fresh ? 0 : stale + 1;
+    if (seen.size >= total || !data.length || stale >= (Number.isFinite(total) ? 2 : 1)) break;
   }
   // `expectedCount` is the count of matches the person saw, before their exceptions.
   return { matches, countChanged: selection.expectedCount !== undefined && matches.length !== selection.expectedCount };
@@ -207,11 +208,22 @@ async function fetchByIds<T>(
   if (!ids.length) return new Map();
   const ops = idField === undefined ? undefined : provider.getCapabilities?.()?.filterOperators?.[idField];
   if (idField !== undefined && (!ops || ops.includes('in'))) return getManyByField(provider, idField, ids);
-  // With idField, the keys may not be the provider's ids: ask by the field (eq), never getOne.
-  const one = async (id: ItemId): Promise<T | undefined> => {
-    if (idField === undefined) return provider.getOne(id);
-    const { data } = await provider.getList({ filter: { field: idField, operator: 'eq', value: id }, pagination: { page: 1, pageSize: 1 } });
-    return data[0];
+  if (idField !== undefined && !ops!.includes('eq')) {
+    throw new TypeError(`resolveSelectionItems: the provider takes neither 'in' nor 'eq' on '${idField}'; it cannot be asked for items by it`);
+  }
+  // With idField, the keys may not be the provider's ids: ask by the field (eq), never getOne. A
+  // row counts only when its field is the key (a provider may ignore a filter); a key that reads
+  // as a number is also asked as one, as the 'in' path does.
+  const byField = async (id: ItemId): Promise<T | undefined> => {
+    const field = idField!;
+    const values: unknown[] = [id];
+    if (typeof id === 'string' && /^-?\d+$/.test(id) && Number.isSafeInteger(Number(id))) values.push(Number(id));
+    for (const value of values) {
+      const { data } = await provider.getList({ filter: { field, operator: 'eq', value }, pagination: { page: 1, pageSize: 1 } });
+      const row = data.find((r) => String((r as Record<string, unknown>)[field]) === String(id));
+      if (row !== undefined) return row;
+    }
+    return undefined;
   };
   const found = new Map<ItemId, T>();
   let next = 0;
@@ -220,10 +232,12 @@ async function fetchByIds<T>(
     while (!failed && next < ids.length) {
       const id = ids[next++]!;
       try {
-        const item = await one(id);
+        const item = idField === undefined ? await provider.getOne(id) : await byField(id);
         if (item != null) found.set(id, item);
       } catch (e) {
-        if (isMissingItem(e)) continue; // NotFound, a 404, or an adapter's untyped not-found error
+        // getOne's NotFound, a 404, or an adapter's untyped not-found error. A list query has no
+        // "absent item" error (an absent item is an empty result), so its errors always reject.
+        if (idField === undefined && isMissingItem(e)) continue;
         failed = true; // the others stop asking
         throw e;
       }

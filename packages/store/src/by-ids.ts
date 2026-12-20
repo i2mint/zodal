@@ -29,8 +29,8 @@ export async function getManyByField<T>(
     const wanted = new Set(part);
     const asked: (string | number)[] = [...part];
     for (const id of part) if (/^-?\d+$/.test(id) && Number.isSafeInteger(Number(id))) asked.push(Number(id));
-    let read = 0;
     const seen = new Set<string>();
+    let stale = 0;
     for (let page = 1; ; page++) {
       const { data, total } = await provider.getList({ filter: { field, operator: 'in', value: asked }, pagination: { page, pageSize: BY_IDS_PAGE } });
       let fresh = 0;
@@ -41,10 +41,11 @@ export async function getManyByField<T>(
         fresh++;
         if (wanted.delete(key)) found.set(key, row);
       }
-      read += data.length;
-      // Every asked id found, every match read, or a page with no row not seen before (a provider
-      // that ignores pagination, or pages that wrap around).
-      if (!wanted.size || read >= total || !fresh) break;
+      // Every asked id found, every match read, or pages with no row not seen before: at once
+      // with no total, at the second in a row with one (an unstable order can repeat a page; a
+      // provider that ignores pagination, or pages that wrap around, repeat forever).
+      stale = fresh ? 0 : stale + 1;
+      if (!wanted.size || seen.size >= total || !data.length || stale >= (Number.isFinite(total) ? 2 : 1)) break;
     }
   }
   return found;

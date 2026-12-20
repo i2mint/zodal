@@ -137,6 +137,31 @@ describe('resolveSelectionItems: the items for acture\'s resolve seam (#189)', (
     expect(getOne).not.toHaveBeenCalled();
   });
 
+  it('by eq, keeps only the row whose field is the key, asks a numeric key as a number, and lets list errors reject', async () => {
+    const rows = [{ id: 'x1', n: 1 }, { id: 'x2', n: 2 }];
+    const inner = createInMemoryProvider(rows);
+    const ignoring: DataProvider<(typeof rows)[number]> = {
+      ...inner,
+      getCapabilities: () => ({ ...inner.getCapabilities!(), filterOperators: { n: ['eq'] } }),
+      getList: async (params) => {
+        const f = params.filter as { value?: unknown } | undefined;
+        return f?.value === 2 ? inner.getList({ ...params, filter: { field: 'n', operator: 'eq', value: 2 } }) : inner.getList({ pagination: params.pagination });
+      },
+    };
+    const got = await resolveSelectionItems(ignoring, selectIds(['2', '7']), { idField: 'n', idOf: (r) => String(r.n) });
+    expect(got.items.map((r) => r.id)).toEqual(['x2']);
+    expect(got.missing).toEqual(['7']);
+
+    const containsOnly: DataProvider<(typeof rows)[number]> = { ...inner, getCapabilities: () => ({ ...inner.getCapabilities!(), filterOperators: { n: ['contains'] } }) };
+    await expect(resolveSelectionItems(containsOnly, selectIds(['1']), { idField: 'n' })).rejects.toThrow(/neither 'in' nor 'eq'/);
+
+    const broken: DataProvider<(typeof rows)[number]> = {
+      ...ignoring,
+      getList: async () => { throw Object.assign(new Error('no such route'), { status: 404 }); },
+    };
+    await expect(resolveSelectionItems(broken, selectIds(['1']), { idField: 'n' })).rejects.toThrow(/no such route/);
+  });
+
   it('walks a provider that uses its own page size, and stops on pages that wrap around', async () => {
     const rows = Array.from({ length: 250 }, (_, i) => ({ id: `w${i}`, kind: 'x' }));
     const inner = createInMemoryProvider(rows);
@@ -157,7 +182,16 @@ describe('resolveSelectionItems: the items for acture\'s resolve seam (#189)', (
       },
     };
     expect((await resolveSelectionItems(wrapping, { kind: 'query', query: {} }, { pageSize: 10 })).matched).toBe(20);
-    expect(calls).toBe(3);
+    expect(calls).toBe(4); // two pages with nothing new, with a total
+
+    // An unstable order that repeats one page once, with a true total, still reads everything.
+    const six = createInMemoryProvider(rows.slice(0, 6));
+    let asked = 0;
+    const unstable: DataProvider<(typeof rows)[number]> = {
+      ...six,
+      getList: async (params) => (++asked === 2 ? six.getList({ ...params, pagination: { page: 1, pageSize: 1 } }) : six.getList({ ...params, pagination: { page: params.pagination!.page - (asked > 2 ? 1 : 0), pageSize: 1 } })),
+    };
+    expect((await resolveSelectionItems(unstable, { kind: 'query', query: {} }, { pageSize: 1 })).matched).toBe(6);
   });
 
   it('reads a null filter as no filter, and refuses items with no id', async () => {

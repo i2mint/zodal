@@ -31,6 +31,8 @@ const ELSEWHERE: Record<string, string[]> = {
 /** Options and fields the skill names, by the zodal interface that declares them (checked in its body). */
 const PROPERTIES: Record<string, string[]> = {
   ResolveIdsOptions: ['idOf'],
+  ResolveItemsOptions: ['idField'],
+  ResolvedSelectionItems: ['missing'],
   ResolvedSelectionIds: ['countChanged', 'matched', 'ids'],
   ProviderCapabilities: ['softDelete'],
   DataProvider: ['getCapabilities', 'getOne', 'create'],
@@ -49,7 +51,7 @@ const PROPERTIES: Record<string, string[]> = {
 const VALUE_WORDS = new Set([
   'query', 'ids', 'kind', 'some', 'manual', 'sort', 'rule', 'pinned', 'excluded', 'limit', 'keys', 'membership', 'ordering',
   'include', 'exclude', 'destructive', 'filter', 'variant', 'scope', 'true', 'false', 'null', 'items', 'rows', 'total', 'name',
-  'view', 'views', 'key', 'id', 'collection', 'provider', 'selection', 'fields', 'affordances', 'state', 'list', 'viewState', 'store', 'item', 'filterA', 'filterB',
+  'view', 'views', 'key', 'id', 'collection', 'provider', 'selection', 'fields', 'affordances', 'state', 'list', 'viewState', 'store', 'item', 'filterA', 'filterB', 'in',
 ]);
 
 /** What the store objects the skill describes carry (methods, selectors, fields). */
