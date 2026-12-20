@@ -334,6 +334,34 @@ describe('errors of a created provider (#27)', () => {
     }
   });
 
+  it('scrubs a frozen error: its name, own fields (enumerable or not) and a frozen cause (#184)', async () => {
+    const token = Symbol('token');
+    const frozenWith = (key: string) => {
+      const e = new AdapterError('rejected');
+      e.name = `Err_${key}`;
+      Object.defineProperty(e, 'hidden', { value: `hidden ${key}`, enumerable: false });
+      Object.assign(e, { url: `https://h/?k=${encodeURIComponent(key)}`, [token]: `sym ${key}` });
+      (e as any).cause = Object.freeze({ headers: Object.freeze({ Authorization: key }) });
+      return Object.freeze(e);
+    };
+    const p = await createFromDescriptor(leakyWith((o) => ({
+      getList: async () => { throw frozenWith(o.credentials.secretAccessKey); },
+      getOne: () => { throw frozenWith(o.credentials.secretAccessKey); },
+    })), options);
+    for (const call of [() => p.getList({}), () => p.getOne('x')]) {
+      const err: any = await caught(call);
+      expect(err).toBeInstanceOf(AdapterError);
+      expect(err.message).toBe('rejected');
+      const fields = [err.name, err.url, err.hidden, err[token], err.cause?.headers?.Authorization, err.stack];
+      for (const f of fields) expect(String(f)).not.toContain('shh');
+      expect(err.url).toContain('[secret]');
+      expect(err.hidden).toBe('hidden [secret]');
+      // enumerability is kept: a hidden field stays hidden, an own field stays visible
+      expect(Object.keys(err)).toContain('url');
+      expect(Object.keys(err)).not.toContain('hidden');
+    }
+  });
+
   it('works for a frozen provider, wraps a returned unsubscribe, and keeps method identity', async () => {
     const p = await createFromDescriptor(leakyWith((o) => ({
       subscribe: () => () => {

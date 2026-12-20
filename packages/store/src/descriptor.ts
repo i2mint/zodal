@@ -483,19 +483,40 @@ function scrubProviderErrors<P extends object>(provider: P, needles: readonly st
       return WITHHELD; // e.g. a value encodeURIComponent cannot encode
     }
   };
+  /**
+   * A frozen node cannot be rewritten in place, so a writable copy of the same class:
+   * every own field (string or symbol key) keeps its enumerable flag, and an Error's
+   * inherited name, message, stack and cause are copied as own fields so they can be
+   * scrubbed. Only errors, arrays and plain objects are copied; another frozen object
+   * (a class instance with private state a copy would lose) is left as it is.
+   */
+  const writableCopy = (node: object): object => {
+    const proto = Object.getPrototypeOf(node);
+    const isError = node instanceof Error;
+    if (!isError && !Array.isArray(node) && proto !== Object.prototype && proto !== null) return node;
+    const copy: any = Array.isArray(node) ? [] : Object.create(proto);
+    const own = Reflect.ownKeys(node);
+    for (const k of [...own, ...(isError ? ['name', 'message', 'stack', 'cause'] : [])]) {
+      if (!(k in node) || (Array.isArray(node) && k === 'length')) continue;
+      const enumerable = Object.getOwnPropertyDescriptor(node, k)?.enumerable ?? false;
+      let value: unknown;
+      try {
+        value = (node as any)[k];
+      } catch {
+        continue; // a getter that throws: nothing to copy
+      }
+      Object.defineProperty(copy, k, { value, enumerable, writable: true, configurable: true });
+    }
+    return copy;
+  };
   const scrub = (node: unknown, depth = 0, seen = new WeakSet<object>()): unknown => {
     if (typeof node === 'string') return clean(node);
     if (node === null || typeof node !== 'object' || depth > 8 || seen.has(node)) return node;
     seen.add(node);
-    let target: any = node;
-    if (Object.isFrozen(node) && node instanceof Error) {
-      // Cannot rewrite in place: a copy of the same class.
-      target = Object.create(Object.getPrototypeOf(node));
-      for (const k of ['name', 'message', 'stack', 'cause', ...Object.keys(node)]) {
-        if (k in node) Object.defineProperty(target, k, { value: (node as any)[k], writable: true, configurable: true });
-      }
-    }
-    const keys = new Set([...Object.keys(target), ...(target instanceof Error ? ['message', 'stack', 'cause', 'errors'] : [])]);
+    const target: any = Object.isFrozen(node) ? writableCopy(node) : node;
+    // Every own key, enumerable or not (a copied or hand-defined field can be either), plus
+    // the inherited Error fields a subclass may define on its prototype.
+    const keys = new Set<PropertyKey>([...Reflect.ownKeys(target), ...(target instanceof Error ? ['name', 'message', 'stack', 'cause', 'errors'] : [])]);
     for (const k of keys) {
       if (!(k in target)) continue;
       // With the secrets known, a name is scrubbed like the rest (a type name such as NotFound comes
