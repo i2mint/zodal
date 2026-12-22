@@ -282,6 +282,25 @@ describe('withTrash beside other wrappers', () => {
     expect((await base.getOne('s1')).title).toBe('Edited');
   });
 
+  it('a trashed item stays in the Trash when the account lists its rows without the mark', async () => {
+    const base = createInMemoryProvider<Song>(seed().slice(0, 1));
+    const account = withTrash<Song>({
+      ...base,
+      getList: async (params) => {
+        const { data, total } = await base.getList(params);
+        return { data: data.map(({ deletedAt: _, ...row }) => row as Song), total };
+      },
+    });
+    await account.delete('s1');
+    const songs = createAuthAwareProvider<Song>({
+      local: createInMemoryProvider<Song>([{ ...seed()[0]!, title: 'Edited', updatedAt: '2030-01-01' } as Song]),
+      remote: () => ({ key: 'alice', provider: account }),
+    });
+    await songs.refresh();
+    expect((await base.getOne('s1')).deletedAt).toBeTruthy();
+    expect((await base.getOne('s1')).title).not.toBe('Edited');
+  });
+
   it("a device's records merge into an account without touching what is in its Trash", async () => {
     for (const canUpsert of [true, false]) {
       const base = createInMemoryProvider<Song>(seed().slice(0, 1));
