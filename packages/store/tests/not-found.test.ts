@@ -2,7 +2,6 @@
 import { describe, it, expect } from 'vitest';
 import { NotFound, isNotFound, createInMemoryProvider, withTrash, createTieredProvider, createAuthAwareProvider } from '../src/index.js';
 import type { DataProvider } from '../src/index.js';
-import { isMissingItem } from '../src/not-found.js';
 
 describe('NotFound', () => {
   it('names the id, and is recognised across package copies by name', () => {
@@ -83,18 +82,21 @@ describe('NotFound', () => {
     await expect(missing.upsert!({ id: '2', name: 'b' })).resolves.toMatchObject({ id: '2' });
   });
 
-  it('over an adapter not on NotFound yet, withTrash still skips a missing id, and upsert still creates', async () => {
+  it('only NotFound means missing: over any other rejection withTrash rejects and upsert creates nothing', async () => {
     type Row = { id: string; name?: string; deletedAt?: string | null };
     const inner = createInMemoryProvider<Row>([{ id: '1' }], { idField: 'id' });
-    const untyped: DataProvider<Row> = { ...inner, upsert: undefined, getOne: (id) => inner.getOne(id).catch(() => Promise.reject(new Error(`Item not found: ${id}`))) };
-    const t = withTrash(untyped);
-    await t.deleteMany(['1', 'gone']);
-    await expect(t.getOne('1')).rejects.toThrow();
-    const enoent: DataProvider<Row> = { ...inner, upsert: undefined, getOne: () => Promise.reject(Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' })) };
-    await expect(createAuthAwareProvider({ local: enoent, remote: () => null }).upsert!({ id: '7' })).resolves.toMatchObject({ id: '7' });
     let created = 0;
-    const bucket: DataProvider<Row> = { ...inner, upsert: undefined, getOne: () => Promise.reject(new Error('Bucket not found: b')), create: (d) => { created++; return inner.create(d); } };
-    await expect(createAuthAwareProvider({ local: bucket, remote: () => null }).upsert!({ id: '8' })).rejects.toThrow('Bucket');
+    for (const error of [
+      new Error('Item not found: 7'),
+      new Error('Bucket not found: b'),
+      Object.assign(new Error('wrong route'), { status: 404 }),
+      Object.assign(new Error('ENOENT: no such folder'), { code: 'ENOENT' }),
+      Object.assign(new Error('The bucket does not exist'), { name: 'NoSuchBucket', $metadata: { httpStatusCode: 404 } }),
+    ]) {
+      const failing: DataProvider<Row> = { ...inner, upsert: undefined, getOne: () => Promise.reject(error), create: (d) => { created++; return inner.create(d); } };
+      await expect(createAuthAwareProvider({ local: failing, remote: () => null }).upsert!({ id: '7' })).rejects.toBe(error);
+      await expect(withTrash(failing).deleteMany(['1'])).rejects.toBe(error);
+    }
     expect(created).toBe(0);
   });
 
@@ -104,22 +106,6 @@ describe('NotFound', () => {
     await t.updateMany(['1', '2'], { name: 'z' });
     expect((await t.trashed.getOne('1')).name).toBe('a');
     expect((await t.getOne('2')).name).toBe('z');
-  });
-
-  it('isMissingItem: a missing item, never a failed read', () => {
-    const cases: [unknown, boolean][] = [
-      [new NotFound('1'), true],
-      [Object.assign(new Error('x'), { status: 404 }), true],
-      [Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' }), true],
-      [Object.assign(new Error('The specified key does not exist.'), { name: 'NoSuchKey' }), true],
-      [new Error('Item not found: 1'), true],
-      [Object.assign(new Error('The bucket does not exist'), { name: 'NoSuchBucket', $metadata: { httpStatusCode: 404 } }), false],
-      [Object.assign(new Error('Item not found: 1'), { status: 500 }), false],
-      [new Error('Bucket not found: b'), false],
-      [new TypeError('fetch failed'), false],
-      [null, false],
-    ];
-    for (const [error, missing] of cases) expect([error, isMissingItem(error)]).toEqual([error, missing]);
   });
 });
 

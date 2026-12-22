@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createInMemoryProvider } from '../src/in-memory.js';
 import { providerContract, ContractViolation, CONTRACT_SEED } from '../src/testing.js';
 import type { DataProvider } from '../src/data-provider.js';
@@ -15,6 +15,16 @@ describe('the contract kit itself', () => {
   it('runs every case for a fully capable provider', () => {
     expect(cases.filter((c) => c.skip)).toEqual([]);
     expect(cases.length).toBeGreaterThan(20);
+  });
+
+  it('warns when a skip names no case', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const [first] = await providerContract({ make: (seed) => createInMemoryProvider(seed) });
+    await providerContract({ make: (seed) => createInMemoryProvider(seed), skip: { [first!.name]: 'known' } });
+    expect(warn).not.toHaveBeenCalled();
+    await providerContract({ make: (seed) => createInMemoryProvider(seed), skip: { 'an old name': 'why' } });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"an old name"'));
+    warn.mockRestore();
   });
 
   it('catches a provider whose search is case-sensitive', async () => {

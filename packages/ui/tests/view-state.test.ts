@@ -16,7 +16,7 @@ function memory(initial: Record<string, unknown> = {}) {
   const p = {
     rows,
     getOne: vi.fn(async (id: string) => {
-      if (!rows.has(id)) throw new Error('not found');
+      if (!rows.has(id)) throw Object.assign(new Error('missing'), { name: 'NotFound' });
       return rows.get(id);
     }),
     create: vi.fn(async (item: ViewState) => void rows.set(item.id, item)),
@@ -86,6 +86,26 @@ describe('createViewStateStore', () => {
     expect(await createViewStateStore(grouped(), old, { key: 'things', migrate }).hydrate()).toMatchObject({ viewMode: 'grid', collapsedGroups: ['air'] });
     const gone = memory({ things: { id: 'things', viewMode: 'kanban' } });
     expect((await createViewStateStore(grouped(), gone, { key: 'things' }).hydrate()).viewMode).toBe('list');
+    const half = memory({ things: { id: 'things', viewMode: 'grid', sorting: null, savedViews: [{ id: 'v', name: 'V' }] } });
+    const view = createViewStateStore(grouped(), half, { key: 'things' });
+    await view.hydrate();
+    view.set({ globalFilter: 'x' });
+    await flush();
+    expect(half.rows.get('things')).toMatchObject({ viewMode: 'grid', sorting: [], savedViews: [{ id: 'v', name: 'V' }] }); // one bad field costs that field
+
+    const folded = memory({ things: { id: 'things', viewMode: 'grid', sorting: 'no', collapsedGroups: ['g1', 'g2'] } });
+    expect(await createViewStateStore(grouped(), folded, { key: 'things' }).hydrate()).toMatchObject({ collapsedGroups: ['g1', 'g2'] });
+
+    const off = memory({ things: { id: 'things', viewMode: 7, savedViews: [{ id: 'v', name: 'V', viewMode: 'grid' }], activeSavedView: 'v' } });
+    const left = createViewStateStore(grouped(), off, { key: 'things' });
+    const opened = await left.hydrate();
+    expect(opened.savedViews).toMatchObject([{ id: 'v' }]);
+    expect(opened.activeSavedView).toBeUndefined(); // it does not show as it was saved
+    for (const none of [null, [], 'x']) {
+      const store = createViewStateStore(grouped(), { ...memory(), getOne: async () => none } as never, { key: 'things' });
+      const fresh = createViewStateStore(grouped(), memory(), { key: 'things' });
+      expect(await store.hydrate()).toEqual(await fresh.hydrate());
+    }
     const bad = memory({ things: { id: 'things', collapsedGroups: 'nope' } });
     expect(await createViewStateStore(grouped(), bad, { key: 'things' }).hydrate()).toMatchObject({ viewMode: 'list', collapsedGroups: [] });
   });
@@ -99,6 +119,40 @@ describe('createViewStateStore', () => {
     off();
     view.set({ viewMode: 'list' });
     expect(seen).toEqual(['list', 'grid']);
+  });
+
+  it('a failed read is no first visit: hydrate rejects, writes nothing, and can be called again', async () => {
+    const stored = { id: 'things', viewMode: 'grid', savedViews: [{ id: 'v', name: 'V', collapsedGroups: [], sorting: [], globalFilter: '', columnFilters: [] }] };
+    const p = memory({ things: stored });
+    p.getOne.mockRejectedValueOnce(new TypeError('fetch failed'));
+    const view = createViewStateStore(grouped(), p, { key: 'things' });
+    const first = view.hydrate();
+    expect(view.hydrate()).toBe(first);
+    await expect(first).rejects.toThrow('fetch failed');
+    expect(view.hydrated()).toBe(false);
+    view.set({ globalFilter: 'bell' });
+    await flush();
+    expect(p.rows.get('things')).toBe(stored); // the saved views are still there
+    expect(await view.hydrate()).toMatchObject({ viewMode: 'grid', globalFilter: 'bell', savedViews: [{ id: 'v' }] });
+    await flush();
+    expect(p.rows.get('things')).toMatchObject({ globalFilter: 'bell', savedViews: [{ id: 'v' }] });
+  });
+
+  it('no record: read once, and a write whose read fails is reported, not created over what may be there', async () => {
+    const onError = vi.fn();
+    const p = memory();
+    const view = createViewStateStore(grouped(), p, { key: 'things', onError });
+    await view.hydrate();
+    await view.hydrate();
+    expect(p.getOne).toHaveBeenCalledTimes(1);
+    p.getOne.mockRejectedValueOnce(new TypeError('fetch failed'));
+    view.set({ viewMode: 'grid' });
+    await flush();
+    expect(p.create).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    view.set({ globalFilter: 'x' });
+    await flush();
+    expect(p.rows.get('things')).toMatchObject({ viewMode: 'grid', globalFilter: 'x' });
   });
 
   it('a failed write is reported, the choice kept in memory', async () => {

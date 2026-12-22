@@ -316,21 +316,17 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
       if (!contentSet.has(field)) {
         throw new Error(`Field '${field}' is not a content field. Content fields: ${contentFields.join(', ')}`);
       }
+      // A store of bytes may answer `getOne` without reading them, and with no word of a failure: its
+      // `headContent` says whether they are there, or fails. `null` from it is not yet "absent", since
+      // `setContent` here writes the field of the record, which it may not look at.
+      if (contentProvider.headContent && (await contentProvider.headContent(id, field)) !== null) return await toContentRef(id, field);
       let item: Record<string, any>;
       try {
         item = (await contentProvider.getOne(id)) as Record<string, any>;
       } catch (err) {
         // Only "no such item" means "no content": a network error or a 500 must not
-        // read as absent (ifAbsent would then overwrite). A typed NotFound says so; an
-        // untyped rejection (an adapter not on #168 yet) is confirmed with a query.
+        // read as absent (ifAbsent would then overwrite).
         if (isNotFound(err)) return null;
-        let total: number;
-        try {
-          total = (await contentProvider.getList({ filter: { field: idField, operator: 'eq', value: id } })).total;
-        } catch {
-          throw err;
-        }
-        if (total === 0) return null;
         throw err;
       }
       if (item[field] === undefined || item[field] === null) return null;

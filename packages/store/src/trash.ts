@@ -27,7 +27,7 @@ import type { FilterExpression, IdOf, ItemId, Selection, View } from '@zodal/cor
 import { defaultIdOf } from '@zodal/core';
 import type { DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { Version } from './versioning.js';
-import { NotFound, isMissingItem } from './not-found.js';
+import { NotFound, isNotFound } from './not-found.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
 import { resolveSelectionIds } from './views.js';
@@ -148,7 +148,7 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
         try {
           return markOf(await provider.getOne(id)) == null;
         } catch (error) {
-          if (isMissingItem(error)) return false; // absent: skipped, as the contract says
+          if (isNotFound(error)) return false; // absent: skipped, as the contract says
           throw error; // offline, forbidden...: never read as "nothing to trash"
         }
       }),

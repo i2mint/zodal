@@ -19,6 +19,7 @@ Do not write your own saved-view record, selection map, select-all logic or soft
 | A saved filter only (no sort, no layout) | `saveAs(name, { kind: 'filter' })` | `@zodal/ui` |
 | A personal tweak of a shared view | `saveAs(name)` while a shared view is active: stored as an overlay over it (`viewOverlay`, `applyViewOverlay`, `resolveViewLayers`); `provenance()` says which layer set each part | `@zodal/core`, `@zodal/ui` |
 | Share a view by link; Back undoes a filter change | `toUrlState()` / `fromUrlState()`, `encodeViewUrlState` / `decodeViewUrlState`; push a history entry per change. `encodeViewUrlState` gives `null` past its length limit: offer Save instead of a link | `@zodal/ui` |
+| Delete a view others may rest on | `remove(id)`: the views over it keep how they look and are named in `rebased`; `StaleViewError` when someone changed it since it was read (ask again to delete the new version) | `@zodal/ui` |
 | Two people saved the same view | `StaleViewError`: the write is refused, the stored view read back, the person's changes kept on top | `@zodal/ui` |
 | Move off `createViewStateStore`'s saved views | `migrateSavedViews(viewState, collection)` returns the stored views: once, before the first `hydrate()` (after it, `refresh()`), `create` each through the provider, then clear the old `savedViews` so the next start does not create them again | `@zodal/ui` |
 | Select these; shift-click; select all on this page | `createCollectionStore`: `toggleSelected`, `selectRange`, `selectAllShown`; the zustand slice `createZustandStoreSlice` | `@zodal/ui` |
