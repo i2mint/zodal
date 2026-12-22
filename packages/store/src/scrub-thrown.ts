@@ -16,19 +16,21 @@
  *    (cycles included): only those are rebuilt; the rest come back as they were.
  * 3. **Rebuild.** An error keeps its identity: its own fields are redefined (never assigned, which
  *    could run a setter that writes live state). When that cannot be done (frozen, sealed, a read-only
- *    field) or leaves the text behind (in private state an accessor shows, in a prototype it was
+ *    field, such as the `toString` of a `ZodError`) or leaves the text behind (in private state an accessor shows, in a prototype it was
  *    made from), it is copied: a real `Error` of the same class, or of the first class past such a
  *    prototype. Any other object is copied, never written: it may be live state the provider uses.
  *
  * **A copy** has the fields that were read as its own and keeps the class; what an accessor gave is
- * a hidden (non-enumerable) field, so the accessor does not run again. It has none of the class's
+ * a hidden (non-enumerable) field, so the accessor does not run again, unless it gave a function:
+ * asked on the copy, it gives one bound to the copy. It has none of the class's
  * private state, so a method may throw on it. Those a logger calls (`toJSON`, `toString`,
  * `valueOf`, `Symbol.toPrimitive`, Node's `inspect.custom`) are guarded: once the class's own has
  * thrown, a standard one answers (for JSON: the fields that hold no object, so also one the class
  * left out), and a text it returns is cleaned. An object it returns is not, so a class whose method
  * reads a secret kept outside the object (a module's `WeakMap`, a live object it closes over) can
  * show it. Functions that are an object's own fields may close over the original: a copy has none
- * (nor a `ZodError`'s `format`, nor a class's arrow-function fields), except one of a plain object;
+ * (nor a `ZodError`'s `format`, nor a class's arrow-function fields), except one of a plain object,
+ * and those listed in an array;
  * there, and on an error redefined in place, those a logger calls are replaced. These become a plain object of the
  * values read: a `Request` or `Response`, with all of them listed; a collection class that does not
  * show the cleaned entries; an object whose class holds the text on its prototype. A subclass of
@@ -51,7 +53,8 @@
  * (`path.parent.parent...`); a DOM node that only functions or a class's internals lead to; what a
  * function leads to and no ordinary field does, past `maxObjects`. **Never looked at**: the content of buffers, typed arrays and
  * blobs, `Date`, `RegExp`, `Promise`, iterators, the weak collections, a boxed string of another
- * realm, a symbol that is itself a value, the accessors named above, and private state that no
+ * realm, a symbol that is itself a value, the accessors named above, what a function of an object
+ * used as a prototype (`Object.create(client)`) closes over, and private state that no
  * field, accessor or entry shows (also when a method, such as `toJSON`, shows it).
  */
 
@@ -90,6 +93,8 @@ const FUNCTION_KEYS = new Set<PropertyKey>(['length', 'name', 'prototype', 'argu
 const BASE_PROTOTYPES = new Set<object | null>([
   null, Object.prototype, Array.prototype, Function.prototype, Error.prototype, Map.prototype, Set.prototype,
 ]);
+
+const isIndex = (key: PropertyKey | undefined): boolean => typeof key === 'string' && /^(0|[1-9]\d*)$/.test(key);
 
 /** Node's hook for printing an object. */
 const INSPECT = Symbol.for('nodejs.util.inspect.custom');
@@ -678,6 +683,7 @@ export function scrubThrown(
       if (!desc.get && typeof desc.value !== 'function') continue; // a field that happens to have that name
       const ofClass = holder !== obj && isClassPrototype(holder) && typeof desc.value === 'function';
       setHidden(copy, key, ofClass ? guarded(desc.value, standards[key]!, clean, TEXT_HOOKS.has(key)) : standards[key]);
+      if (!('toString' in copy)) setHidden(copy, 'toString', standards.toString); // no prototype: the others end there
     }
     if (!Object.hasOwn(copy, Symbol.toStringTag)) {
       const tag = tagOf(obj);
@@ -750,13 +756,12 @@ export function scrubThrown(
     const { kind, slots } = reads.get(obj)!;
     const copy = target.get(obj) as object;
     const withFunctions = kind === 'object' && isBare(obj);
+    const isListed = (slot: Slot) => kind === 'array' && isIndex(slot.key);
     for (const slot of changed ?? slots) {
-      if (slot.from !== 'own' || (typeof slot.value === 'function' && !withFunctions && !changes(slot))) continue; // may close over the original
+      if (slot.from !== 'own' || (typeof slot.value === 'function' && !withFunctions && !isListed(slot) && !changes(slot))) continue; // may close over the original
       define(copy, slot, slot.enumerable);
     }
-    if ((kind === 'map' || kind === 'set') && (changed ?? slots).some((s) => s.from === 'entry')) {
-      fillEntries(kind, copy, slots.filter((s) => s.from === 'entry').map(scrubbed));
-    }
+    if ((kind === 'map' || kind === 'set') && !changed) fillEntries(kind, copy, slots.filter((s) => s.from === 'entry').map(scrubbed));
   };
 
   /** Redefine the changed fields of an error in place, or all of them in its copy. False when it must become a copy. */
@@ -765,7 +770,7 @@ export function scrubThrown(
     for (const slot of slots) {
       if (slot.from === 'hidden') continue;
       if (t !== obj) {
-        if (slot.from === 'own' && typeof slot.value === 'function') continue; // may close over the original
+        if ((slot.from === 'own' || slot.from === 'accessor') && typeof slot.value === 'function' && !changes(slot)) continue; // may close over the original
         define(t, slot, slot.from === 'own' && slot.enumerable);
         continue;
       }
@@ -803,6 +808,7 @@ export function scrubThrown(
   for (const obj of others) fill(obj);
   let pending = new Map<object, Slot[]>(errors.map((e) => [e, reads.get(e)!.slots]));
   let unchecked = new Set(errors);
+  const refilled = new Set<object>(); // collections, whose entries are written again all at once
   while (pending.size || unchecked.size) {
     const stuck = new Set([...pending].filter(([obj, slots]) => !write(obj, slots)).map(([obj]) => obj));
     if (!stuck.size) {
@@ -827,8 +833,15 @@ export function scrubThrown(
         pending.set(p, more);
       }
     }
-    for (const [p, slots] of refill) fill(p, slots);
+    for (const [p, slots] of refill) {
+      fill(p, slots);
+      if (slots.some((s) => s.from === 'entry')) refilled.add(p);
+    }
     for (const obj of stuck) pending.set(obj, reads.get(obj)!.slots);
+  }
+  for (const obj of refilled) {
+    const { kind, slots } = reads.get(obj)!;
+    if (kind === 'map' || kind === 'set') fillEntries(kind, target.get(obj), slots.filter((s) => s.from === 'entry').map(scrubbed));
   }
   for (const obj of errors) if (target.get(obj) !== obj) setHooks(obj, target.get(obj) as object);
 
@@ -849,6 +862,7 @@ export function scrubThrown(
       for (const key of Object.getOwnPropertySymbols(copy)) delete copy[key]; // a class's internals
     }
     for (const slot of slots) {
+      if (slot.from === 'accessor' && typeof slot.value === 'function' && !changes(slot)) continue; // may close over the original
       if (HOOKS.has(slot.key!) || !(slot.from === 'accessor' || (isPlain && slot.from === 'inherited'))) continue;
       // An object is listed only when it cannot lead back here, which JSON would refuse.
       const canList = slot.value === null || typeof slot.value !== 'object' || reads.get(slot.value)?.kind === 'atom';

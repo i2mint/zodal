@@ -952,6 +952,62 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
     expect((scrub({ v: new Bag() }) as any).v).toEqual({ k: '[secret]' });
   });
 
+  it('a function an accessor gives (an autobound method) works on the copy, not on the original', () => {
+    const autobind = (proto: object, key: string) => {
+      const fn = (proto as any)[key];
+      Object.defineProperty(proto, key, { configurable: true, get(this: unknown) { return fn.bind(this); } });
+    };
+    class Job {
+      url = `https://h/?k=${NEEDLE}`;
+      toObject() { return { url: this.url }; }
+      toJSON() { return this.toObject(); }
+      [inspect.custom]() { return this.toObject(); }
+    }
+    class JobError extends Error {
+      url = `https://h/?k=${NEEDLE}`;
+      toObject() { return { url: this.url }; }
+      toJSON() { return this.toObject(); }
+    }
+    autobind(Job.prototype, 'toObject');
+    autobind(JobError.prototype, 'toObject');
+    const { v } = scrub({ v: new Job() }) as any;
+    expect([JSON.stringify(v), inspect(v)]).toEqual(['{"url":"https://h/?k=[secret]"}', "{ url: 'https://h/?k=[secret]' }"]);
+    expect(JSON.stringify(scrub(Object.freeze(new JobError('x'))))).toBe('{"url":"https://h/?k=[secret]"}');
+  });
+
+  it('functions listed in an array are kept, its own methods are not', () => {
+    const cb = () => 1;
+    const args = Object.assign([{ apiKey: NEEDLE }, cb, 3], { toJSON: () => NEEDLE });
+    const { v } = scrub({ v: args }) as any;
+    expect(v[1]).toBe(cb);
+    expect(JSON.stringify(v)).toBe('[{"apiKey":"[secret]"},null,3]');
+  });
+
+  it('an object with no prototype can still be printed when it had a method for that', () => {
+    for (const hook of ['valueOf', Symbol.toPrimitive]) {
+      const live = Object.assign(Object.create(null), { key: NEEDLE, [hook]: () => NEEDLE });
+      const { v } = scrub({ v: live }) as any;
+      expect(['' + v, String(v)]).toEqual(['[object Object]', '[object Object]']);
+    }
+  });
+
+  it('collections that hold a long chain of frozen errors are written again once', () => {
+    const chain = (into: (e: Error) => void) => {
+      let e = Object.freeze(new Error(`x ${NEEDLE}`));
+      for (let i = 0; i < 400; i++) into((e = Object.freeze(new Error(`x ${NEEDLE}`, { cause: e }))));
+    };
+    const map = new Map<number, Error>();
+    const set = new Set<Error>();
+    chain((e) => map.set(map.size, e));
+    chain((e) => set.add(e));
+    const writes = vi.spyOn(Map.prototype, 'set');
+    const out = scrub({ map }) as { map: typeof map };
+    const count = writes.mock.contexts.filter((m) => m === out.map).length;
+    writes.mockRestore();
+    expect(count).toBeLessThanOrEqual(2 * map.size);
+    expect([...out.map.values(), ...(scrub({ set }) as { set: typeof set }).set].every((e) => e.message === 'x [secret]' && !inspect(e, { depth: 1 }).includes(NEEDLE))).toBe(true);
+  });
+
   it('the toStringTag accessor of an emitter is not run', () => {
     let runs = 0;
     class Socket {
