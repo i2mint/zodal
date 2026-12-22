@@ -139,11 +139,11 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
    * too: they have no mark. When no row has a value for the field, `null` included, the store may leave it
    * out of its lists, so each is read by itself.
    */
-  async function idsInTrash(query: Extract<Selection, { kind: 'query' }>['query']): Promise<ItemId[]> {
+  async function idsInTrash(query: Extract<Selection, { kind: 'query' }>['query'], isIn = isMark): Promise<ItemId[]> {
     const { items } = await resolveSelectionItems(trashed, { kind: 'query', query }, { idOf });
-    if (items.some((item) => markOf(item) !== undefined)) return items.filter((item) => isMark(markOf(item))).map(idOf);
+    if (items.some((item) => markOf(item) !== undefined)) return items.filter((item) => isIn(markOf(item))).map(idOf);
     const read = await fetchByIds(provider, items.map(idOf), { concurrency });
-    return items.map(idOf).filter((id) => read.has(id) && isMark(markOf(read.get(id)!)));
+    return items.map(idOf).filter((id) => read.has(id) && isIn(markOf(read.get(id)!)));
   }
 
   /**
@@ -157,11 +157,11 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     return items.filter((item) => !isMark(markOf(item)) && !inTrash.has(String(idOf(item)))).map(idOf);
   }
 
-  /** What a call on the Trash acts on: ids that are named as they are; of what a query finds, only what has the mark. */
-  async function idsToActOn(target: readonly ItemId[] | Selection): Promise<ItemId[]> {
+  /** What a call on the Trash acts on: ids that are named as they are; of what a query finds, only what `isIn`. */
+  async function idsToActOn(target: readonly ItemId[] | Selection, isIn = isMark): Promise<ItemId[]> {
     const selection = Array.isArray(target) ? undefined : (target as Selection);
     if (selection?.kind !== 'query') return idsOf(target, trashed);
-    const ids = new Set([...(await idsInTrash(selection.query)), ...(selection.include ?? [])]);
+    const ids = new Set([...(await idsInTrash(selection.query, isIn)), ...(selection.include ?? [])]);
     for (const id of selection.exclude ?? []) ids.delete(id);
     return [...ids];
   }
@@ -310,7 +310,8 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     },
 
     async restore(target) {
-      const ids = await idsToActOn(target);
+      // Also a value that is no mark (`false`, `''`): the Trash lists it, for it is not null, and this takes it out.
+      const ids = await idsToActOn(target, (value) => value != null);
       if (ids.length) await provider.updateMany(ids, mark(null));
       return ids;
     },

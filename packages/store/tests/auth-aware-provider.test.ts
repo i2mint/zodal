@@ -1,7 +1,9 @@
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { createInMemoryProvider } from '../src/in-memory.js';
 import { createAuthAwareProvider, isMergeIncomplete, mergeByUpdatedAt } from '../src/auth-aware-provider.js';
 import { createBifurcatedProvider } from '../src/bifurcated-provider.js';
+import { createTieredProvider } from '../src/tiered-provider.js';
+import { NotFound } from '../src/not-found.js';
 import { withTrash } from '../src/trash.js';
 import { providerContract } from '../src/testing.js';
 import type { DataProvider } from '../src/data-provider.js';
@@ -239,7 +241,7 @@ describe('the sign-in merge trusts a list only for what it keeps (#251)', () => 
     }
   });
 
-  it('reads each record it may write once, a few at a time, and none that the list settles', async () => {
+  it('reads each record it may write, in the live items and then in the Trash, a few at a time, and none that the list settles', async () => {
     const base = createInMemoryProvider<any>([p('old', 'account', '2026-09-01T00:00:00Z')]);
     let open = 0;
     let most = 0;
@@ -257,19 +259,34 @@ describe('the sign-in merge trusts a list only for what it keeps (#251)', () => 
     const device = [p('old', 'device'), ...Array.from({ length: 20 }, (_, n) => p(`n${n}`, 'device'))];
     const { written, kept } = await mergeByUpdatedAt<any>()(device, withTrash(counting));
     expect([written.length, kept]).toEqual([20, ['old']]);
-    expect(read.length).toBe(20);
+    expect(read.length).toBe(40);
+    read.length = 0;
+    await mergeByUpdatedAt<any>()([p('new', 'device')], counting); // no Trash: once
+    expect(read).toEqual(['new']);
     expect(most).toBeGreaterThan(1);
     expect(most).toBeLessThanOrEqual(8);
   });
 
-  it('a record without an id is given one by the account, and not asked for', async () => {
+  it('a record without an id is not merged, for a second copy could not be told from the first, and is reported', async () => {
     const base = createInMemoryProvider<any>([]);
-    const asked: string[] = [];
-    let next = 0;
-    const account: DataProvider<any> = { ...base, upsert: undefined, getOne: (id) => { asked.push(id); return base.getOne(id); }, create: (x) => base.create({ ...x, id: x.id ?? `made-${++next}` }) };
-    await mergeByUpdatedAt<any>()([{ name: 'a' }, { name: 'b' }], account);
-    expect(asked).toEqual([]);
-    expect(await ids(base)).toEqual(['made-1', 'made-2']);
+    const error = await mergeByUpdatedAt<any>()([{ name: 'a' }, p('b', 'B'), { name: 'c' }], base).catch((e) => e);
+    expect(error).toMatchObject({ result: { written: ['b'], kept: [] }, failed: [{ isRefused: true }, { isRefused: true }], message: expect.stringContaining('it has no `id`') });
+    expect(await ids(base)).toEqual(['b']);
+  });
+
+  it('a Trash whose `getOne` finds only what is in it: a live item is read among the live ones', async () => {
+    const base = createInMemoryProvider<any>([p('a', 'account'), p('b', 'account', '2030-01-01T00:00:00Z')]);
+    const songs = withTrash(base);
+    const account = { ...songs, getList: async (q: any) => { const { data } = await songs.getList(q); const shown = data.filter((x: any) => x.id !== 'b'); return { data: shown, total: shown.length }; }, trashed: { ...songs.trashed, getOne: async (id: string) => { throw new NotFound(id); } } };
+    expect(await mergeByUpdatedAt<any>()([p('a', 'device', '2028-01-01T00:00:00Z'), p('b', 'device')], account)).toEqual({ written: ['a'], kept: ['b'] });
+    expect((await base.getOne('b')).name).toBe('account');
+  });
+
+  it('an item that is listed and not found by its id is reported, not taken for merged', async () => {
+    const base = createInMemoryProvider<any>([p('a', 'account')]);
+    const account: DataProvider<any> = { ...base, getOne: async (id) => { throw new NotFound(id); } };
+    const error = await mergeByUpdatedAt<any>()([p('a', 'device', '2030-01-01T00:00:00Z')], account).catch((e) => e);
+    expect(error).toMatchObject({ result: { written: [], kept: [] }, failed: [{ id: 'a', isRefused: false }] });
   });
 
   it('an account whose missing items reject with a plain Error: the error names the contract', async () => {
@@ -286,6 +303,11 @@ describe('the sign-in merge trusts a list only for what it keeps (#251)', () => 
       expect((await songs.getOne('a')).name).toBe('A');
       expect(await songs.emptyTrash()).toBe(1);
       expect(await ids(base)).toEqual(['a']);
+      // The Trash lists it, for it is not null: the merge still takes it for live, and a restore takes it out.
+      expect(await mergeByUpdatedAt<any>()([p('a', 'device', '2030-01-01T00:00:00Z')], songs)).toEqual({ written: ['a'], kept: [] });
+      await base.update('a', { deletedAt });
+      expect(await songs.restore({ kind: 'query', query: {} } as never)).toEqual(['a']);
+      expect((await songs.trashed.getList({})).data).toEqual([]);
     }
   });
 });
@@ -379,5 +401,139 @@ describe('one record the account refuses does not stop the others (#243)', () =>
       await expect(mergeByUpdatedAt<any>()(Array.from({ length: 30 }, (_, n) => p(`r${n}`, 'R')), account), name).rejects.toBe(failure);
       expect(writes, name).toBe(1);
     }
+  });
+});
+
+describe('what a merge leaves out is merged later, and nothing else is taken for merged', () => {
+  afterEach(() => vi.useRealTimers());
+  const signIn = (local: DataProvider<any>, provider: DataProvider<any>, more = {}) => {
+    const errors: any[] = [];
+    return { errors, account: createAuthAwareProvider<any>({ local, remote: () => ({ key: 'alice', provider }), onMergeError: (e) => errors.push(e), ...more }) };
+  };
+  const refusal = (status?: number) => Object.assign(new Error('no'), status ? { status } : {});
+
+  it('content whose write fails once is written the next time, with its record', async () => {
+    const store = (items: any[], contents: any[]) => {
+      const contentProvider = createInMemoryProvider<any>(contents);
+      return { contentProvider, provider: createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider<any>(items), contentProvider, contentFields: ['body'] }) };
+    };
+    for (const status of [undefined, 413, 503]) {
+      const local = store([p('a', 'device', '2030-01-01T00:00:00Z')], [{ id: 'a', body: 'new' }]).provider;
+      const { contentProvider, provider } = store([p('a', 'account')], [{ id: 'a', body: 'old' }]);
+      let isBroken = true;
+      for (const name of ['update', 'upsert', 'create'] as const) {
+        const real = contentProvider[name] as (...args: any[]) => Promise<any>;
+        contentProvider[name] = (async (...args: any[]) => { if (isBroken) throw refusal(status); return real(...args); }) as never;
+      }
+      const { errors, account } = signIn(local, provider);
+      await account.getList({});
+      expect(errors).toHaveLength(1);
+      expect((await provider.getOne('a')).name).toBe('account'); // not the new title over the old body
+      isBroken = false;
+      await account.refresh();
+      expect([(await provider.getOne('a')).name, await provider.getContent!('a', 'body')], String(status)).toEqual(['device', 'new']);
+    }
+  });
+
+  it("a merge of one's own, in parts or under other ids: only what it says was merged is", async () => {
+    const merge = mergeByUpdatedAt<any>();
+    const parts = async (records: any[], remote: DataProvider<any>) => {
+      const rename = records.map((x) => ({ ...x, id: `u-${x.id}` }));
+      await merge(rename.slice(0, 2), remote);
+      return merge(rename.slice(2), remote);
+    };
+    const base = createInMemoryProvider<any>([]);
+    let isRefusing = true;
+    const provider: DataProvider<any> = { ...base, upsert: async (x) => { if (isRefusing && x.name === 'bad') throw refusal(422); return base.upsert!(x); } };
+    const { account } = signIn(createInMemoryProvider<any>([p('a', 'bad'), p('b', 'B'), p('c', 'C'), p('d', 'D')]), provider, { merge: parts });
+    await account.getList({});
+    expect(await ids(base)).toEqual(['u-b']);
+    isRefusing = false;
+    await account.refresh();
+    expect(await ids(base)).toEqual(['u-a', 'u-b', 'u-c', 'u-d']);
+  });
+
+  it('a short outage behind a cache is no refusal: the next operation sends the records', async () => {
+    const base = createInMemoryProvider<any>([]);
+    let isDown = false;
+    let goesDown = true; // between the reads and the first write
+    const offline = (f: any) => async (...args: any[]) => { if (isDown) throw new TypeError('fetch failed'); return f(...args); };
+    const cold = Object.fromEntries(Object.entries(base).map(([k, f]) => [k, k === 'getCapabilities' || k === 'subscribe' ? f : offline(f)])) as unknown as DataProvider<any>;
+    const tiered = createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold });
+    await tiered.getList({});
+    const { errors, account } = signIn(createInMemoryProvider<any>([p('a', 'A'), p('b', 'B')]), { ...tiered, getOne: (id) => tiered.getOne(id).finally(() => { isDown = goesDown; }) });
+    await account.getList({}).catch(() => {});
+    expect(errors).toHaveLength(1);
+    expect(errors[0].failed.map((f: any) => f.isRefused)).toEqual([false, false]);
+    isDown = goesDown = false;
+    await account.getList({});
+    expect(await ids(base)).toEqual(['a', 'b']);
+  });
+
+  it('a failure that may pass is tried again after a wait that grows, not on every operation', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 0 });
+    const base = createInMemoryProvider<any>([]);
+    let tries = 0;
+    const { account } = signIn(createInMemoryProvider<any>([p('a', 'A')]), { ...base, upsert: async () => { tries += 1; throw refusal(); } });
+    const after: number[] = [];
+    for (const second of [0, 0, 0, 1, 2, 3, 6, 7, 3600, 3600, 3899, 3900]) {
+      vi.setSystemTime(second * 1000);
+      await account.getList({});
+      after.push(tries);
+    }
+    expect(after).toEqual([1, 2, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6]);
+    await account.refresh();
+    expect(tries).toBe(7);
+  });
+
+  it('a merge gives up on an account that takes long to fail, and leaves the rest for later', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 0 });
+    let writes = 0;
+    const account: DataProvider<any> = { ...createInMemoryProvider<any>([]), upsert: async () => { writes += 1; vi.setSystemTime(Date.now() + 4000); throw new TypeError('timeout'); } };
+    const error = await mergeByUpdatedAt<any>()(Array.from({ length: 30 }, (_, n) => p(`r${n}`, 'R')), account).catch((e) => e);
+    expect(writes).toBe(3);
+    expect(error.failed.map((f: any) => f.id)).toEqual(Array.from({ length: 30 }, (_, n) => `r${n}`));
+  });
+
+  it("the device's own failure to read content stops no other record", async () => {
+    const store = (items: any[], contents: any[]) => createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider<any>(items), contentProvider: createInMemoryProvider<any>(contents), contentFields: ['body'] });
+    const local = store([p('a', 'A'), p('b', 'B')], [{ id: 'a', body: 'x' }, { id: 'b', body: 'y' }]);
+    const broken: DataProvider<any> = { ...local, getContent: (id, field) => (id === 'a' ? Promise.reject(refusal(500)) : local.getContent!(id, field)) };
+    const provider = store([], []);
+    const { errors, account } = signIn(broken, provider);
+    await account.getList({});
+    expect(await provider.getContent!('b', 'body')).toBe('y');
+    expect(errors).toMatchObject([{ failed: [{ id: 'a', isRefused: false }] }]);
+  });
+
+  it('refresh() while a merge runs waits for it, also after a refusal at an earlier sign-in', async () => {
+    const base = createInMemoryProvider<any>([]);
+    const local = createInMemoryProvider<any>([p('x', 'bad')]);
+    const calls: string[] = [];
+    let isSignedIn = true;
+    const errors: any[] = [];
+    const slow = async (x: any) => { calls.push(x.id); await new Promise((r) => setTimeout(r, 5)); if (x.name === 'bad') throw refusal(422); return base.create(x); };
+    const account = createAuthAwareProvider<any>({ local, remote: () => (isSignedIn ? { key: 'alice', provider: { ...base, upsert: undefined, create: slow } } : null), onMergeError: (e) => errors.push(e) });
+    await account.getList({});
+    isSignedIn = false;
+    await account.getList({});
+    await local.create(p('n', 'new'));
+    calls.length = errors.length = 0;
+    isSignedIn = true;
+    const first = account.getList({});
+    await new Promise((r) => setTimeout(r, 1));
+    await Promise.all([first, account.refresh()]);
+    expect(calls).toEqual(['x', 'n']);
+    expect(errors).toHaveLength(1);
+  });
+
+  it('a handler that throws does not lock the provider', async () => {
+    const base = createInMemoryProvider<any>([]);
+    let isRefusing = true;
+    const provider: DataProvider<any> = { ...base, upsert: async (x) => { if (isRefusing) throw refusal(422); return base.upsert!(x); } };
+    const { account } = signIn(createInMemoryProvider<any>([p('a', 'A')]), provider, { onMergeError: (e: unknown) => { throw e; } });
+    await expect(account.getList({})).rejects.toThrow('could not be merged');
+    isRefusing = false;
+    expect((await account.getList({})).data).toHaveLength(1);
   });
 });

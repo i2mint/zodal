@@ -472,7 +472,7 @@ describe('the Trash and the sign-in merge, through wrappers (#243)', () => {
     const { trashed: _, ...hidden } = withTrash<Song>(base);
     await hidden.delete('s1');
     const errors = await signIn(hidden, newer());
-    expect(errors).toMatchObject([{ message: expect.stringMatching(/refused 1 record.*\(s1\).*a Trash it does not show/), cause: { message: expect.stringContaining('already exists') } }]);
+    expect(errors).toMatchObject([{ message: expect.stringMatching(/1 record\(s\) of the device could not be merged.*\(s1\).*a Trash it does not show/), cause: { message: expect.stringContaining('already exists') } }]);
     expect(ids((await base.getList({})).data)).toEqual(['s1', 's2']); // the others are merged
     expect((await base.getOne('s1')).deletedAt).toBeTruthy();
     await hidden.restore(['s1']);

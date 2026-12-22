@@ -17,9 +17,10 @@
  *   The default merge is a union by id where the strictly newer `updatedAt` wins; with
  *   `appendOnly`, a union that never overwrites. An item in the account's Trash stays there.
  * - **Until a merge has succeeded nothing is cached**, and a failed merge is retried on
- *   the next operation; it never deletes or rewrites a local record. When the account refuses only
- *   some records, the others are merged and `onMergeError` is given a {@link MergeIncomplete}: those
- *   it names stay on the device, and are tried again at the next sign-in or `refresh()`.
+ *   the next operation; it never deletes or rewrites a local record. When only some records fail,
+ *   the others are merged and `onMergeError` is given a {@link MergeIncomplete}: those it names stay
+ *   on the device. Ones the account refused are tried again at the next sign-in or `refresh()`, the
+ *   others at a later operation too, after a wait that grows.
  *
  * Accounts are told apart by `key`: return the same key for the same account even when
  * `remote()` builds a new provider object each call. A bare provider is keyed by identity.
@@ -66,9 +67,11 @@ export interface MergeResult {
 export interface MergeFailure {
   id: string;
   error: unknown;
+  /** The same record would be refused again: it waits for the next sign-in or `refresh()`. Otherwise a later operation tries again too, after a wait that grows. */
+  isRefused: boolean;
 }
 
-/** The account refused some records of the device; the others are merged. */
+/** Some records of the device could not be merged; the ones `result` names are. */
 export class MergeIncomplete extends Error {
   constructor(
     /** What was merged. */
@@ -80,7 +83,7 @@ export class MergeIncomplete extends Error {
     const first = failed[0]?.error;
     const ids = failed.slice(0, 5).map(({ id }) => id).join(', ');
     super(
-      `The account refused ${failed.length} record(s) of the device (${ids}${failed.length > 5 ? ', ...' : ''}); the others are merged. ` +
+      `${failed.length} record(s) of the device could not be merged into the account (${ids}${failed.length > 5 ? ', ...' : ''}); the others are. ` +
         `The first: ${first instanceof Error ? first.message : String(first)}.${hint ? ` ${hint}` : ''}`,
       { cause: first },
     );
@@ -96,7 +99,9 @@ export function isMergeIncomplete(error: unknown): error is MergeIncomplete {
 /**
  * Merges device records (the ones new or changed since the last merge) into an account. `device` is
  * the store they come from, to read their content from. Reject with {@link MergeIncomplete} when
- * only some could not be merged; any other rejection means none is taken for merged.
+ * only some could not be merged: of the device's records, those its `result` names are taken for
+ * merged, and no other (so add up the results of a merge made of several). Any other rejection means
+ * none is.
  */
 export type MergeUp<T> = (records: T[], remote: DataProvider<T>, device?: DataProvider<T>) => Promise<MergeResult>;
 
@@ -138,8 +143,9 @@ export interface AuthAwareProviderOptions<T> {
   /** Which device records were already merged into which account. Default: in memory. */
   mergeState?: DataProvider<MergeStateRecord>;
   /**
-   * Told when a merge failed (it is retried on the next operation), or left some records out
-   * ({@link MergeIncomplete}: retried at the next sign-in or `refresh()`). Default: console.warn.
+   * Told when a merge failed, or left some records out ({@link MergeIncomplete}). It is retried on
+   * a later operation, or, when all it left out were refused, at the next sign-in or `refresh()`.
+   * Default: console.warn.
    */
   onMergeError?: (error: unknown) => void;
 }
@@ -175,6 +181,10 @@ const listAll = <T extends Record<string, any>>(provider: DataProvider<T>, keyOf
 
 /** How many records are read at once from the account, just before they are written. */
 const READ_AHEAD = 8;
+/** How long a merge goes on through failures that are no refusal, before it leaves the rest for the next try. */
+const MAX_LOST_MS = 10_000;
+/** How long after a merge that left records out the next may start: at once the first time, then 2 s, 4 s, ... up to 5 minutes. */
+const retryDelay = (tries: number): number => (tries <= 1 ? 0 : Math.min(1000 * 2 ** (tries - 1), 300_000));
 
 /**
  * The default merge: a record the account lacks is added; a record both have is
@@ -188,10 +198,12 @@ const READ_AHEAD = 8;
  * just before it is written.
  *
  * Content (a `ContentRef` of a bifurcated device store) is read from the device and written with its
- * record; a content field that holds none is left out.
+ * record; a content field that holds none is left out. For a record the account has, it is written
+ * first: when the rest then fails, the account's `updatedAt` is still the old one, and the record is sent again.
  *
- * A record the account refuses does not stop the others: the merge then rejects with
- * {@link MergeIncomplete}, which says what was done. A store that is down stops it at once.
+ * A record that fails does not stop the others: the merge then rejects with {@link MergeIncomplete},
+ * which says what was done. An account that is signed out, busy or down stops it. A record without an
+ * id is not merged: it could not be told from a copy sent before.
  */
 export function mergeByUpdatedAt<T extends Record<string, any>>({
   idField = 'id',
@@ -226,55 +238,87 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
     const isKeptByList = (item: T, id: string): boolean => {
       const live = listed.get(id);
       const other = listedInTrash.get(id);
-      // In both lists, without a mark: a store that skips an operator it does not know lists live items in the Trash.
-      if (other && (!live || isMark(other[trash!.trashField]))) return true;
+      if (other) {
+        const mark = other[trash!.trashField];
+        // In both lists, without a mark: a store that skips an operator it does not know lists live items in the Trash.
+        if (isMark(mark) || (!live && mark === undefined)) return true;
+      }
       return live !== undefined && isKept(item, live);
     };
-    /** The account's copy, read by itself: from the Trash where there is one, which sees live items too. */
+    /** The account's copy, read by itself. */
     const inAccount = async (item: T, id: string): Promise<T | 'kept' | undefined> => {
-      if (keyOf(item) == null) return undefined; // the account gives it an id
-      const found = await readOne(trash?.trashed ?? remote, id).catch((cause) => {
-        const reason = cause instanceof Error ? cause.message : String(cause);
-        throw copyStatus(new Error(`it could not be read in the account (${reason}). If the account has no such item, its \`getOne\` must reject with NotFound`, { cause }), cause);
-      });
-      if (!found) return listed.has(id) ? 'kept' : undefined; // listed, and not to be read: deleted since, or hidden in a Trash
-      return (trash && isMark(found[trash.trashField])) || isKept(item, found) ? 'kept' : found;
+      const row = listed.get(id);
+      const read = (provider: DataProvider<T>) =>
+        readOne(provider, (row ? keyOf(row) : id) as string).catch((cause) => {
+          const reason = cause instanceof Error ? cause.message : String(cause);
+          throw copyStatus(new Error(`it could not be read in the account (${reason}). If the account has no such item, its \`getOne\` must reject with NotFound`, { cause }), cause);
+        });
+      const found = await read(remote);
+      if (found) return (trash && isMark(found[trash.trashField])) || isKept(item, found) ? 'kept' : found;
+      if (trash && (await read(trash.trashed))) return 'kept';
+      if (row) throw new Error('the account lists it, but does not find it by its id: it may have been deleted since');
+      return undefined;
     };
-    const write = async (item: T, id: string, existing: T | undefined): Promise<void> => {
-      const whole = await withContent(item, id, device);
-      // One it hides in a Trash must not be overwritten: `create` refuses it.
-      if (existing === undefined && isHidden) await remote.create(whole);
-      else if (remote.upsert) await remote.upsert(whole);
-      else if (existing === undefined) await remote.create(whole);
+    const contentFields = remote.getCapabilities?.()?.contentFields ?? [];
+    const write = async (id: string, existing: T | undefined, { fields, content }: Parts<T>): Promise<void> => {
+      const whole = { ...fields, ...content } as T;
+      const hasContent = Object.keys(content).length > 0;
+      if (existing === undefined) {
+        // One it hides in a Trash must not be overwritten: `create` refuses it.
+        await (remote.upsert && !isHidden && !hasContent ? remote.upsert(whole) : remote.create(whole));
+      } else if (hasContent) {
+        await remote.update(id, content);
+        await remote.update(id, fields);
+      } else if (remote.upsert) await remote.upsert(whole);
       else await remote.update(id, whole);
     };
 
+    const failed: MergeFailure[] = [];
     const todo: { item: T; id: string }[] = [];
     for (const item of records) {
       const id = String(keyOf(item));
-      if (keyOf(item) != null && isKeptByList(item, id)) result.kept.push(id);
+      if (keyOf(item) == null) failed.push({ id, error: new Error(`it has no \`${idField}\``), isRefused: true });
+      else if (isKeptByList(item, id)) result.kept.push(id);
       else todo.push({ item, id });
     }
-    const failed: MergeFailure[] = [];
+    let lost = 0; // time spent on what failed
     for (let at = 0; at < todo.length; at += READ_AHEAD) {
       const part = todo.slice(at, at + READ_AHEAD);
+      const readSince = Date.now();
       const found = await Promise.allSettled(part.map(({ item, id }) => inAccount(item, id)));
+      if (found.some(({ status }) => status === 'rejected')) lost += Date.now() - readSince;
       let answers = false; // asked once per part: whether the account still answers after a failure
       for (const [i, { item, id }] of part.entries()) {
         const read = found[i]!;
+        if (read.status === 'fulfilled' && read.value === 'kept') {
+          result.kept.push(id);
+          continue;
+        }
+        let parts: Parts<T>;
+        try {
+          parts = await partsOf(item, id, device, contentFields);
+        } catch (error) {
+          failed.push({ id, error, isRefused: false }); // the device's own failure says nothing of the account
+          continue;
+        }
+        const writtenSince = Date.now();
         try {
           if (read.status === 'rejected') throw read.reason;
-          if (read.value === 'kept') {
-            result.kept.push(id);
-            continue;
-          }
-          await write(item, id, read.value);
+          await write(id, read.value as T | undefined, parts);
           result.written.push(id);
         } catch (error) {
-          if (isAboutTheStore(error)) throw error;
-          if (!answers) await remote.getList({ pagination: { page: 1, pageSize: 1 } }).catch(() => { throw error; });
-          answers = true;
-          failed.push({ id, error });
+          if (isAboutTheAccount(error)) throw error;
+          const isRefused = isRefusal(error);
+          if (!isRefused && !answers) {
+            await remote.getList({ pagination: { page: 1, pageSize: 1 } }).catch(() => { throw error; });
+            answers = true;
+          }
+          failed.push({ id, error, isRefused });
+          lost += Date.now() - writtenSince;
+          if (lost < MAX_LOST_MS) continue;
+          // The list may come from a cache in front of an account that is down: leave the rest for the next try.
+          failed.push(...todo.slice(at + i + 1).map((rest) => ({ id: rest.id, error, isRefused: false })));
+          throw new MergeIncomplete(result, failed);
         }
       }
     }
@@ -287,35 +331,51 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
   };
 }
 
-/** Whether an error is about the account as a whole (signed out, too many requests, a failing server), whatever the record. */
-function isAboutTheStore(error: unknown): boolean {
+const statusOf = (error: unknown): number | undefined => {
   const status = (error as { status?: unknown } | null)?.status;
-  return typeof status === 'number' && ([401, 408, 429].includes(status) || status >= 500);
-}
+  return typeof status === 'number' ? status : undefined;
+};
+/** Whether an error is about the account as a whole (signed out, too slow, too many requests), whatever the record. */
+const isAboutTheAccount = (error: unknown): boolean => [401, 408, 429].includes(statusOf(error) ?? 0);
+/** Whether the account said no to this record: sending it again as it is would not help. */
+const isRefusal = (error: unknown): boolean => {
+  const status = statusOf(error) ?? 0;
+  return status >= 400 && status < 500 && !isAboutTheAccount(error);
+};
 
 /** `error` with the `status` of its cause. */
 function copyStatus(error: Error, cause: unknown): Error {
-  const status = (cause as { status?: unknown } | null)?.status;
+  const status = statusOf(cause);
   return status === undefined ? error : Object.assign(error, { status });
 }
 
-/** The device's record with its content in place of references; a content field that holds none is left out. */
-async function withContent<T extends Record<string, any>>(item: T, id: string, device: DataProvider<T> | undefined): Promise<T> {
-  if (!device?.getContent) return item;
-  const declared = device.getCapabilities?.()?.contentFields;
-  const fields = declared
-    ? declared.filter((field) => item[field] === undefined || isContentRef(item[field])) // a list may leave them out
-    : Object.keys(item).filter((field) => isContentRef(item[field]));
-  const whole: Record<string, any> = { ...item };
-  for (const field of fields) {
-    delete whole[field];
-    if (device.headContent && (await device.headContent(id, field)) === null) continue;
-    const content = await device.getContent(id, field).catch((error) => {
-      if (!isNotFound(error)) throw error;
-    });
-    if (content != null) whole[field] = content;
+/** A record to send: its content apart from its other fields. */
+interface Parts<T> {
+  fields: Partial<T>;
+  content: Partial<T>;
+}
+
+/** The device's record, with its content in place of references; a content field that holds none is left out. `contentFields` are the account's. */
+async function partsOf<T extends Record<string, any>>(item: T, id: string, device: DataProvider<T> | undefined, contentFields: readonly string[]): Promise<Parts<T>> {
+  const fields: Record<string, any> = { ...item };
+  const content: Record<string, any> = {};
+  const declared = device?.getContent ? (device.getCapabilities?.()?.contentFields ?? []) : [];
+  for (const field of new Set([...declared, ...contentFields, ...Object.keys(item).filter((key) => isContentRef(item[key]))])) {
+    const isMissing = item[field] === undefined ? declared.includes(field) : isContentRef(item[field]); // a list may leave it out
+    let value: unknown = item[field];
+    if (isMissing && device?.getContent) {
+      value = undefined;
+      if (!device.headContent || (await device.headContent(id, field)) !== null) {
+        value = await device.getContent(id, field).catch((error) => {
+          if (!isNotFound(error)) throw error;
+        });
+      }
+    }
+    delete fields[field];
+    if (value != null) content[field] = value;
+    else if (item[field] === null) content[field] = null; // cleared on the device
   }
-  return whole as T;
+  return { fields: fields as Partial<T>, content: content as Partial<T> };
 }
 
 /** An item, or `undefined` when there is none. A read that fails rejects: never "there is none". */
@@ -395,9 +455,10 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
       if (!isMergeIncomplete(error)) throw error;
       incomplete = error;
     }
-    const refused = new Set(incomplete?.failed.map(({ id }) => id));
+    // Only what it says was merged: a merge of one's own may know the records under other ids, or have stopped before some.
+    const done = incomplete && new Set([...incomplete.result.written, ...incomplete.result.kept].map(String));
     for (const item of dirty) {
-      if (refused.has(idOf(item))) continue;
+      if (done && !done.has(idOf(item))) continue;
       const record: MergeStateRecord = {
         id: stateId(target.key, idOf(item)),
         account: target.key,
@@ -415,30 +476,47 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
 
   // Per account key: the merge of the current sign-in (in flight or done), and its view.
   const merges = new Map<string, Promise<boolean>>();
-  /** The accounts that refused some records at the last merge. */
-  const refusing = new Set<string>();
+  /** The accounts whose last merge left records out: how many merges in a row did, and when the next may start. */
+  const unfinished = new Map<string, { tries: number; retryAt: number }>();
   const views = new Map<string, DataProvider<T>>();
   let signedInAs: string | null = null;
 
+  function forgetMerge(key: string): void {
+    merges.delete(key);
+    unfinished.delete(key);
+  }
+
   function mergeOnce(target: RemoteAccount<T>): Promise<boolean> {
-    let pending = merges.get(target.key);
-    if (!pending) {
-      pending = mergeUp(target).then(
-        (incomplete) => {
-          if (incomplete) {
-            refusing.add(target.key);
-            onMergeError(incomplete);
-          }
-          return true;
-        },
-        (error) => {
-          merges.delete(target.key); // retried on the next operation
-          onMergeError(error);
-          return false;
-        },
-      );
-      merges.set(target.key, pending);
-    }
+    const { key } = target;
+    const last = unfinished.get(key);
+    const known = merges.get(key);
+    if (known && !(last && Date.now() >= last.retryAt)) return known;
+    unfinished.delete(key); // a merge under way is not started again
+    const isCurrent = () => merges.get(key) === pending;
+    const tell = (error: unknown) => {
+      try {
+        onMergeError(error);
+      } catch (thrown) {
+        if (isCurrent()) forgetMerge(key); // or every later operation would reject with it
+        throw thrown;
+      }
+    };
+    const pending: Promise<boolean> = mergeUp(target).then(
+      (incomplete) => {
+        if (!incomplete) return true;
+        const isRefused = incomplete.failed.every((failure) => failure.isRefused);
+        const tries = (last?.tries ?? 0) + 1;
+        if (isCurrent()) unfinished.set(key, { tries, retryAt: isRefused ? Infinity : Date.now() + retryDelay(tries) });
+        tell(incomplete);
+        return isRefused;
+      },
+      (error) => {
+        if (isCurrent()) forgetMerge(key); // retried on the next operation
+        tell(error);
+        return false;
+      },
+    );
+    merges.set(key, pending);
     return pending;
   }
 
@@ -484,14 +562,14 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
     for (;;) {
       const target = account();
       if (!target) {
-        if (signedInAs !== null) merges.delete(signedInAs); // the next sign-in merges again
+        if (signedInAs !== null) forgetMerge(signedInAs); // the next sign-in merges again
         signedInAs = null;
         announce('local');
         follow(local);
         return local;
       }
       if (signedInAs !== target.key) {
-        if (signedInAs !== null) merges.delete(signedInAs);
+        if (signedInAs !== null) forgetMerge(signedInAs);
         signedInAs = target.key;
       }
       const merged = await mergeOnce(target);
@@ -597,7 +675,7 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
     },
     async refresh() {
       const key = account()?.key;
-      if (key !== undefined && refusing.delete(key)) merges.delete(key);
+      if (key !== undefined && unfinished.has(key)) forgetMerge(key);
       await current();
       return lastSource!;
     },
