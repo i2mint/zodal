@@ -895,6 +895,105 @@ describe('a view whose filter this version cannot read (#190)', () => {
     expect(views.get().draft.membership).toEqual({ rule: { search: 'blue' } });
   });
 
+  describe('follow-ups (#198)', () => {
+    const vector = 'membership.rule.vector';
+    const rec = (id: string, over: { base?: string; scope?: string; values?: Record<string, unknown>; unset?: string[] }) =>
+      ({ id, name: id, scope: over.scope ?? 'shared', version: 1, ...(over.base ? { base: over.base } : {}), overlay: { values: over.values ?? {}, unset: over.unset ?? [] } }) as unknown as StoredView;
+    const open = async (...records: StoredView[]) => {
+      const storage = memory(records);
+      const views = createViewStore(songs, storage, { onInvalid: () => {} });
+      await views.hydrate();
+      const overlayOf = async (id: string) => ((await storage.getOne(id)) as unknown as { overlay: { values: Record<string, unknown>; unset: string[] } }).overlay;
+      return { storage, views, overlayOf };
+    };
+
+    it('a clear of a part this version does not know counts: the view is shown, and is not removed from under another', async () => {
+      const { views, overlayOf } = await open(
+        rec('B', { values: { [vector]: [1] } }),
+        rec('V', { base: 'B', unset: [vector] }),
+        rec('child', { base: 'V', scope: 'personal', values: { ordering: byPlays } }),
+        rec('own', { base: 'V', scope: 'personal', unset: [vector] }),
+      );
+      expect(Object.keys(views.get().unreadable)).toEqual(['B']);
+      views.select('V');
+      expect(views.get().activeId).toBe('V');
+      await expect(views.remove('V')).rejects.toThrow(/'child' rest on 'V'.*membership\.rule\.vector/);
+      await views.remove('child');
+      await views.remove('V'); // 'own' clears it itself
+      expect((await overlayOf('own')).unset).toContain(vector);
+      expect(views.get().unreadable.own).toBeUndefined();
+    });
+
+    it('the clear stays noted through a rename, a save and a refresh', async () => {
+      const { views, overlayOf } = await open(rec('B', { values: { [vector]: [1] } }), rec('V', { base: 'B', unset: [vector] }));
+      await views.rename('V', 'Renamed');
+      views.select('V');
+      views.edit({ ordering: byPlays });
+      await views.save();
+      expect(views.get().unreadable.V).toBeUndefined();
+      await views.refresh();
+      expect(views.get()).toMatchObject({ activeId: 'V', modified: false });
+      expect((await overlayOf('V')).unset).toContain(vector);
+    });
+
+    it('what rests on a clear this version cannot write is not linked to, nor saved over, the view below it', async () => {
+      const { views } = await open(rec('B', { values: { [vector]: [1] } }), rec('mine', { base: 'B', scope: 'personal', values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [vector] }));
+      views.select('mine');
+      const link = decodeViewUrlState(encodeViewUrlState(views.toUrlState()));
+      expect(link!.view).toBe(ALL_VIEW_ID);
+      expect(views.fromUrlState(link)).toBe(true);
+      expect(views.get().draft.membership).toEqual(jazzRule);
+      views.select('mine');
+      await expect(views.saveAs('Over', { base: 'B' })).rejects.toThrow(/membership of 'B' cannot be read/);
+    });
+
+    it('refresh stays on a view whose unreadable filter a link replaced, and it can be saved as a personal view', async () => {
+      const { views, overlayOf } = await open(unreadableJazz);
+      expect(views.fromUrlState({ view: 'j4', changes: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } } as never)).toBe(true);
+      await views.refresh();
+      expect(views.get()).toMatchObject({ activeId: 'j4', modified: true });
+      expect(views.get().draft.membership).toEqual(jazzRule);
+      views.edit({ ordering: byPlays });
+      views.revert();
+      expect(views.get().draft.membership).toEqual(jazzRule);
+      const mine = await views.saveAs('Mine');
+      expect((await overlayOf(mine.id)).values['membership.rule.filter']).toEqual(jazzRule.rule.filter);
+      expect(views.get()).toMatchObject({ activeId: mine.id, modified: false });
+      expect(views.get().unreadable[mine.id]).toBeUndefined();
+    });
+
+    it('refresh goes to "All" when the changes replace only some of what cannot be read', async () => {
+      const { storage, views } = await open(unreadableJazz);
+      views.fromUrlState({ view: 'j4', changes: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } } as never);
+      await storage.update('j4', { version: 2, overlay: { values: { 'membership.rule.filter': badFilter, [vector]: [1] }, unset: [] } } as never);
+      await views.refresh();
+      expect(views.get().activeId).toBe(ALL_VIEW_ID);
+      expect(views.get().draft.membership).toEqual(jazzRule);
+    });
+
+    it('an unreadable ordering changed by hand and set back is no change; one a link set stays', async () => {
+      const { views, overlayOf } = await open(rec('S', { values: { ordering: { kind: 'shuffle' } } }));
+      views.select('S');
+      const shown = views.get().draft.ordering;
+      views.edit({ ordering: byPlays });
+      expect(views.get().modified).toBe(true);
+      views.edit({ presentation: { ...views.get().draft.presentation, density: 'compact' } } as never);
+      views.edit({ ordering: shown });
+      expect(Object.keys(views.get().changes.values)).toEqual(['presentation.density']);
+      await views.save();
+      expect((await overlayOf('S')).values.ordering).toEqual({ kind: 'shuffle' });
+
+      expect(views.fromUrlState({ view: 'S', changes: { values: { ordering: shown }, unset: [] } } as never)).toBe(true);
+      views.edit({ ordering: byPlays });
+      views.edit({ ordering: shown });
+      expect(views.get().changes.values.ordering).toEqual(shown);
+      views.revert();
+      views.edit({ ordering: byPlays });
+      views.edit({ ordering: shown });
+      expect(views.get().modified).toBe(false);
+    });
+  });
+
   it('is reported once, however often it is renamed and read again', async () => {
     const seen: unknown[] = [];
     const storage = memory([unreadableJazz]);
@@ -966,5 +1065,90 @@ describe('saved-view store follow-ups, review round 1 (#187)', () => {
     const views = createViewStore(songs, memory([rec]), { onInvalid: () => {} });
     await views.hydrate();
     expect(Object.keys(views.get().unreadable)).toContain('__proto__');
+  });
+});
+
+describe('saved-view store: what a link or a refresh left does not outlive it (#198)', () => {
+  const F = 'membership.rule.filter';
+  const badFilter = { field: 'stars', operator: 'fuzzyNear', value: 4 };
+  const f = (value: string) => ({ field: 'genre', operator: 'eq', value });
+  const sort = (field: string) => ({ kind: 'sort', keys: [{ field }] });
+  const over = (id: string, values: Record<string, unknown> = {}) => ({ id, name: id, scope: 'shared', version: 1, overlay: { values, unset: [] } }) as unknown as StoredView;
+  const open = async (...records: StoredView[]) => {
+    const storage = memory(records);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    const remote = async (id: string, values: Record<string, unknown>) => {
+      const { version } = (await storage.getOne(id)) as StoredView;
+      await storage.update(id, { version: version + 1, overlay: { values, unset: [] } } as never);
+      await views.refresh();
+    };
+    return { storage, views, remote };
+  };
+
+  it('revert goes back to what covered the view when it became unreadable, not to an older link', async () => {
+    const { views, remote } = await open(over('j', { [F]: badFilter }));
+    views.fromUrlState({ view: 'j', changes: { values: { [F]: f('LINK') }, unset: [] } } as never);
+    await remote('j', { [F]: f('readable') });
+    views.select('j');
+    views.edit({ membership: { rule: { filter: f('EDIT') } } } as never);
+    await remote('j', { [F]: badFilter });
+    views.revert();
+    expect(views.get().activeId).toBe('j');
+    expect(views.get().draft.membership.rule?.filter).toEqual(f('EDIT'));
+
+    const saved = await open(over('j', { [F]: badFilter }));
+    saved.views.fromUrlState({ view: 'j', changes: { values: { [F]: f('LINK') }, unset: [] } } as never);
+    await saved.views.save();
+    saved.views.edit({ membership: { rule: { filter: f('EDIT') } } } as never);
+    await saved.remote('j', { [F]: badFilter });
+    saved.views.revert();
+    expect(saved.views.get().draft.membership.rule?.filter).toEqual(f('EDIT'));
+  });
+
+  it('an ordering a link set is the link\'s until it is saved, or the view selected again', async () => {
+    const later = { kind: 'shuffle' };
+    for (const leave of ['save', 'select'] as const) {
+      const { storage, views, remote } = await open(over('S', leave === 'select' ? { ordering: later } : {}));
+      views.fromUrlState({ view: 'S', changes: { values: { ordering: sort('plays') }, unset: [] } } as never);
+      if (leave === 'save') {
+        await views.save();
+        await remote('S', { ordering: later });
+      } else views.select('S');
+      const shown = views.get().draft.ordering;
+      views.edit({ ordering: sort('genre') } as never);
+      views.edit({ ordering: shown } as never);
+      expect(views.get().modified, leave).toBe(false);
+      expect(((await storage.getOne('S')) as StoredView).overlay.values.ordering).toEqual(later);
+    }
+  });
+
+  it('an ordering chosen while the view was readable survives an edit of another part', async () => {
+    const { views, remote } = await open(over('S', { ordering: sort('genre') }));
+    views.select('S');
+    const fallback = views.get().views.find((v) => v.id === ALL_VIEW_ID)!.ordering;
+    views.edit({ ordering: fallback } as never);
+    await remote('S', { ordering: { kind: 'shuffle' } });
+    views.edit({ presentation: { density: 'compact' } } as never);
+    expect(views.get().changes.values.ordering).toEqual(fallback);
+  });
+
+  it('a base rewritten while saveAs runs does not leave the new view shown without its filter', async () => {
+    const { storage, views, remote } = await open(over('j'));
+    views.select('j');
+    views.edit({ ordering: sort('plays') } as never);
+    const create = storage.create.bind(storage);
+    let go!: () => void;
+    const gate = new Promise<void>((done) => (go = done));
+    storage.create = async (x: never) => (await gate, create(x));
+    const saving = views.saveAs('Mine');
+    await Promise.resolve();
+    await remote('j', { [F]: badFilter });
+    go();
+    await saving;
+    const { activeId, unreadable, changes, modified } = views.get();
+    expect([activeId, unreadable.mine?.showable]).toEqual(['mine', false]);
+    expect(modified).toBe(true); // what is shown is said to be a change over it, so not taken for what it holds
+    expect([...Object.keys(changes.values), ...changes.unset]).toContain(F);
   });
 });
