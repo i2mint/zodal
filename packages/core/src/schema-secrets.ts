@@ -115,7 +115,7 @@ export interface SecretInspection {
   paths: SecretPath[];
   /** The subset of `paths` marked explicitly (`.meta({ sensitivity: 'secret' })`), not matched by name. */
   marked: SecretPath[];
-  /** Fields whose names look secret but are declared `.meta({ sensitivity: 'public' })`: never redacted by name. */
+  /** Fields whose names look secret but are declared `.meta({ sensitivity: 'public' })`, and the entries (`'*'`) of a record whose values are: never redacted by name. */
   publicPaths: SecretPath[];
   /**
    * Secrets whose value would be published with the schema: a default, catch
@@ -191,6 +191,8 @@ export function inspectSecrets(schema: unknown): SecretInspection {
           if (isMarkedSecret(def.keyType)) marked.set(key(path), path);
           return;
         }
+        // Its keys are names no schema declares: values marked public make them all ordinary ones.
+        if (isMarkedPublic(def.valueType)) publicPaths.set(key([...path, '*']), [...path, '*']);
         return walk(def.valueType, [...path, '*'], depth + 1, false);
       case 'tuple':
         (def.items ?? []).forEach((item: unknown, i: number) => walk(item, [...path, i], depth + 1, false));

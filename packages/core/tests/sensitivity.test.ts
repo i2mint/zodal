@@ -188,20 +188,20 @@ describe('names a dependent could not rely on (#202)', () => {
 });
 
 describe('names that are paths (#210)', () => {
-  it.each(['use:apiKey', 'use.apiKey', 'allow/token', 'has__password', ' use:apiKey', 'ConnectionString:Default', 'ConnectionString__Default', 'CONNECTION_STRING__MAIN', 'conn-string.main'])(
+  it.each(['use:apiKey', 'use.apiKey', 'allow/token', 'has__password', ' use:apiKey', 'useStripe.apiKey', 'use-proxy.password', 'useProxy/token', 'IS_PROD__API_KEY', '/use/apiKey', '_use:apiKey', 'ConnectionString:Default', 'ConnectionString__Default', 'CONNECTION_STRING__MAIN', 'conn-string.main'])(
     '%s is secret', (k) => expect(isSecretName(k)).toBe(true));
-  it.each(['useApiKey', 'use_api_key', 'use-api-key', 'withCredentials', 'has token', 'use:cache', 'connectionStringName', 'ConnectionString:Length'])(
+  it.each(['useApiKey', 'use_api_key', 'use-api-key', 'withCredentials', 'has token', 'use:cache', 'is:active', 'has/x', '_useApiKey', 'useApiKey_', '/useApiKey', 'connectionString.help', 'form.connectionString.title', 'connectionStringName', 'ConnectionString:Length'])(
     '%s is not', (k) => expect(isSecretName(k)).toBe(false));
 });
 
 describe('holdsSecretName', () => {
   it('finds a value under a secret-looking name, at any depth', () => {
-    for (const v of [{ openaiApiKey: 'sk' }, { a: [{ token: 'x' }] }, new Map([['apiKey', 'x']]), { h: [['Authorization', 'Bearer x']] }, { pin: 1234 }, { credentials: { user: 'u' } }, new Set([{ password: 'x' }])]) {
+    for (const v of [{ openaiApiKey: 'sk' }, { a: [{ token: 'x' }] }, new Map([['apiKey', 'x']]), { h: [['Authorization', 'Bearer x']] }, { pin: 1234 }, { credentials: { user: 'u' } }, new Set([{ password: 'x' }]), new Set([['token', 'x']])]) {
       expect(holdsSecretName(v), JSON.stringify(v)).toBe(true);
     }
   });
   it('not an ordinary value, an empty secret, a flag, or a name declared public', () => {
-    for (const v of [undefined, null, 'apiKey', 3, [], ['apiKey'], ['a', 'token'], { maxTokens: 5 }, { apiKey: '' }, { apiKey: null }, { useApiKey: 'x' }, { token: false }]) {
+    for (const v of [undefined, null, 'apiKey', 3, [], ['apiKey'], ['a', 'token'], ['password', 'otp'], new Set(['password', 'otp']), { sort: ['key', 'asc'] }, new Uint8Array(9), { maxTokens: 5 }, { apiKey: '' }, { apiKey: null }, { useApiKey: 'x' }, { token: false }]) {
       expect(holdsSecretName(v), JSON.stringify(v)).toBe(false);
     }
     expect(holdsSecretName({ init: { credentials: 'include' } }, [['init', 'credentials']])).toBe(false);
@@ -215,8 +215,11 @@ describe('holdsSecretName', () => {
     let wide: any = {};
     for (let i = 0; i < 30; i++) wide = { a: wide, b: wide };
     expect(holdsSecretName(wide)).toBe(false);
+    expect(holdsSecretName(wide, Array.from({ length: 24 }, (_, i) => [...Array(i).fill('*'), 'key']))).toBe(false);
     let deep: any = {};
     for (let i = 0; i < 40; i++) deep = { deep };
     expect(holdsSecretName(deep)).toBe(true);
+    expect(holdsSecretName({ get x() { throw new Error('no'); } })).toBe(true);
+    expect(holdsSecretName(new Map([[Object.create(null), 'x']]), [['a']])).toBe(false);
   });
 });

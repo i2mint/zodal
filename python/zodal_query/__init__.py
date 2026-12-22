@@ -21,7 +21,7 @@ Lower-casing follows each runtime's Unicode version, so a few recently added let
 
 import math
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cmp_to_key
@@ -260,7 +260,8 @@ _NOT_A_CONDITION = 'Not a filter condition ({field, operator, value}, or and / o
 
 def _compile_parts(expression, name):
     parts = expression[name]
-    if not isinstance(parts, (list, tuple)):  # an empty dict would match every row
+    # An empty dict or string would match every row.
+    if not isinstance(parts, Iterable) or isinstance(parts, (str, bytes, Mapping)):
         raise ValueError(f'{name!r} takes a list of filter conditions, got {parts!r}')
     return [filter_to_function(part) for part in parts]
 
@@ -358,8 +359,8 @@ def apply_query(rows, params=None, *, search_fields=None, exclude_from_search=()
     params = params or {}
     result = list(rows)
     expression = params.get('filter')
-    empty = isinstance(expression, Collection) and not isinstance(expression, str)
-    if expression or empty:  # what JavaScript calls truthy: an empty object or list too
+    is_container = isinstance(expression, Collection) and not isinstance(expression, str)
+    if expression or is_container:  # what JavaScript calls truthy: an empty object or list too
         result = list(filter(filter_to_function(expression), result))
     if params.get('search'):
         result = [

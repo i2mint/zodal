@@ -21,9 +21,11 @@ describe('a form default and a secret-sounding name', () => {
       marked: headers.default({ openaiApiKey: 'x' }).meta({ sensitivity: 'public' }),
       plain: headers.default({ openaiApiKey: 'x' }),
       fine: headers.default({ accept: 'json' }),
+      widths: z.record(z.string(), z.number().meta({ sensitivity: 'public' })).default({ key: 120, name: 80 }),
+      methods: z.array(z.enum(['password', 'otp'])).default(['password', 'otp']),
       mode: z.object({ credentials: z.string().meta({ sensitivity: 'public' }) }).default({ credentials: 'include' }),
     });
-    expect(got).toMatchObject({ marked: undefined, plain: undefined, fine: { accept: 'json' }, mode: { credentials: 'include' } });
+    expect(got).toMatchObject({ marked: undefined, plain: undefined, fine: { accept: 'json' }, widths: { key: 120, name: 80 }, methods: ['password', 'otp'], mode: { credentials: 'include' } });
   });
 
   it('the same in an options form, for a group of fields too', () => {
@@ -31,7 +33,9 @@ describe('a form default and a secret-sounding name', () => {
       headers: z.record(z.string(), z.string()).default({ openaiApiKey: 'x' }).meta({ sensitivity: 'public' }),
       auth: z.object({ user: z.string(), password: z.string() }).default({ user: 'u', password: 'p' }),
       retry: z.object({ attempts: z.number() }).default({ attempts: 3 }),
-    }));
-    expect(fields.map((f) => [f.name, f.defaultValue])).toEqual([['headers', undefined], ['auth', undefined], ['retry', { attempts: 3 }]]);
+      s3: z.object({ region: z.string(), secretAccessKey: z.string().optional() }).default({ region: 'us-east-1' }),
+      named: z.object({ region: z.string() }).default({ region: 'eu' }),
+    }), { secretPaths: [['named', 'region']] });
+    expect(fields.map((f) => [f.name, f.defaultValue])).toEqual([['headers', undefined], ['auth', undefined], ['retry', { attempts: 3 }], ['s3', { region: 'us-east-1' }], ['named', undefined]]);
   });
 });

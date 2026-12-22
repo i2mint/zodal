@@ -1,7 +1,7 @@
 """The query cases shared with the TypeScript evaluator (tests/fixtures/query-parity.json)."""
 
 import json
-from collections import UserDict
+from collections import UserDict, deque
 from pathlib import Path
 from types import MappingProxyType
 
@@ -41,6 +41,13 @@ def test_an_empty_filter_is_refused_whatever_its_type(empty):
 def test_and_or_take_a_list(name, parts):
     with pytest.raises(ValueError, match='takes a list'):
         filter_to_function({name: parts})
+
+
+@pytest.mark.parametrize('of', [list, tuple, iter, deque])
+def test_and_takes_any_sequence_of_conditions(of):
+    condition = {'field': 'id', 'operator': 'eq', 'value': 'a'}
+    keep = filter_to_function({'and': of([condition])})
+    assert [keep({'id': i}) for i in 'aab'] == [True, True, False]
 
 
 @pytest.mark.parametrize('of', [list, set, frozenset])
