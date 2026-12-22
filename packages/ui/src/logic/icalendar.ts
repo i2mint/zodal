@@ -64,15 +64,17 @@ const fold = (line: string): string => {
   }
   return out;
 };
+/** A row that was not checked may hold `false` or `NaN` for "none": not to be written as a word. */
+const isAbsent = (value: unknown): boolean => value === undefined || value === null || value === false || value !== value;
 /** A text value: a line break in it is written `\n`, and no other control character is allowed. */
 const escapeText = (text: unknown): string =>
-  String(text ?? '')
+  String(isAbsent(text) ? '' : text)
     .replace(/\r\n?|[\u0085\u2028\u2029]/g, '\n') // some readers end a line at the last three too
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
     .replace(/[\\;,]/g, '\\$&')
     .replace(/\n/g, '\\n');
 /** An address is not escaped as text is: what would end the line, or is no part of an address, is percent-encoded. */
-const cleanUrl = (url: unknown): string => String(url).trim().replace(/[\u0000-\u0020\u007f\u0085\u2028\u2029"<>\\^`{|}]/g, encodeURIComponent);
+const cleanUrl = (url: unknown): string => String(isAbsent(url) ? '' : url).trim().replace(/[\u0000-\u0020\u007f\u0085\u2028\u2029"<>\\^`{|}]/g, encodeURIComponent);
 /** `NAME:value`, or nothing for a value that is absent or empty. */
 const line = (name: string, value: string): string[] => (value ? [`${name}:${value}`] : []);
 const compact = (day: Day): string => day.replace(/-/g, '');
@@ -112,7 +114,7 @@ export function toICalendar<T>(items: readonly T[], { eventOf, prodId = DEFAULT_
       ...line('SUMMARY', escapeText(event.summary)),
       ...line('DESCRIPTION', escapeText(event.description)),
       ...line('LOCATION', escapeText(event.location)),
-      ...line('URL', cleanUrl(event.url ?? '')),
+      ...line('URL', cleanUrl(event.url)),
       `STATUS:${of.approximate ? 'TENTATIVE' : 'CONFIRMED'}`,
       'TRANSP:TRANSPARENT', // it does not make the day busy
       'END:VEVENT',

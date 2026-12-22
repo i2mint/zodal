@@ -11,6 +11,7 @@ import {
   monthLabel,
   monthOf,
   toICalendar,
+  datesFrom,
   weekdayLabels,
   type ItemDates,
   type MonthGrid,
@@ -227,7 +228,26 @@ describe('agenda', () => {
   });
 });
 
+describe('datesFrom', () => {
+  it('reads the fields it is given, dates and instants in the time zone', () => {
+    const datesOf = datesFrom({ start: 'from', end: 'to', approximate: 'guess' }, { timeZone: 'UTC' });
+    expect(datesOf({ from: '2026-12-24', to: new Date('2026-12-26T23:30:00Z'), guess: true })).toEqual({ start: '2026-12-24', end: '2026-12-26', approximate: true });
+    expect(datesFrom({ start: 'at' }, { timeZone: 'Asia/Tokyo' })({ at: '2026-12-24T20:00:00Z' })).toEqual({ start: '2026-12-25', end: null, approximate: false });
+    const items = [{ from: null }, { from: '' }, { from: 'soon' }, {}, { from: '2026-12-30', to: false, guess: 'no' }, { from: false }, { from: true }, { from: 5n }, { from: Object.create(null) }, { from: ['2026-12-24'] }];
+    const { leftOut, weeks } = monthGrid(items, { month: '2026-12', datesOf });
+    expect(leftOut).toMatchObject({ undated: [items[0], items[1], items[3], items[5]], invalid: [items[2], items[6], items[7], items[8], items[9]] });
+    expect(weeks.flatMap((w) => w.bars).map((b) => [b.start, b.approximate])).toEqual([['2026-12-30', false]]);
+  });
+});
+
 describe('toICalendar', () => {
+  it('writes nothing for a value that is false or NaN in a row nobody checked', () => {
+    const none = { summary: 'Fair', description: false, location: NaN, url: false } as never;
+    const { text } = toICalendar([1], { eventOf: () => ({ uid: 'a', start: '2026-12-24', ...(none as object) }) as never });
+    expect(text).toContain('SUMMARY:Fair');
+    expect(text).not.toMatch(/DESCRIPTION|LOCATION|URL|false|NaN/);
+  });
+
   const stamp = new Date('2026-12-22T10:20:30.456Z');
   type Row = { id: string; title: string; from?: string; to?: string; guess?: boolean; note?: string; link?: string };
   const file = (rows: Row[], more: object = {}) =>
