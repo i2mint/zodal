@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { inspect } from 'node:util';
+import { describe, it, expect, vi } from 'vitest';
 import { scrubThrown, TOO_DEEP } from '../src/scrub-thrown.js';
 
 const NEEDLE = 'made-up-needle-42';
@@ -169,12 +170,224 @@ describe('scrubThrown (#184)', () => {
     expect(call.url).toBe('https://h/?k=[secret]');
   });
 
-  it('keeps a name keepName says to keep, and non-enumerable fields stay hidden in a copy', () => {
+  it('keeps a name `keep` says to keep, and non-enumerable fields stay hidden in a copy', () => {
     const e = Object.freeze(Object.defineProperty(new Error(`m ${NEEDLE}`), 'hidden', { value: NEEDLE, enumerable: false }));
-    const out = scrubThrown(e, { clean: () => 'withheld', keepName: (n) => n === 'Error' }) as any;
+    const out = scrubThrown(e, { clean: () => 'withheld', keep: (n) => n === 'Error' }) as any;
     expect(out.name).toBe('Error');
     expect(out.message).toBe('withheld');
     expect(out.hidden).toBe('withheld');
     expect(Object.keys(out)).not.toContain('hidden');
+  });
+});
+
+describe('scrubThrown: values no own field shows (#195)', () => {
+  /** Everything a logger or a caller could read off the result, at any depth it prints. */
+  const shown = (v: unknown) => inspect(v, { depth: 20, showHidden: true, getters: true });
+  const carry = (data: unknown) => Object.assign(new Error('x'), { data });
+  const through = (data: unknown) => (scrub(carry(data)) as any).data;
+
+  it('Map and Set entries: keys, values and nested ones, in a copy', () => {
+    const map = new Map<unknown, unknown>([['authorization', NEEDLE], [NEEDLE, 1], ['deep', new Map([['k', [NEEDLE]]])]]);
+    const cause = scrub(new Error('x', { cause: map })) as Error;
+    const out = cause.cause as Map<unknown, unknown>;
+    expect(out).toBeInstanceOf(Map);
+    expect([...out.keys()]).toEqual(['authorization', '[secret]', 'deep']);
+    expect(shown(out)).not.toContain(NEEDLE);
+    expect(map.get('authorization')).toBe(NEEDLE); // the live one is not written
+    expect([...(through(new Set([NEEDLE, 'b'])) as Set<string>)]).toEqual(['[secret]', 'b']);
+  });
+
+  it('a Map that holds itself, an error in a Map, and a Map with nothing to scrub', () => {
+    const loop = new Map<string, unknown>([['k', NEEDLE]]);
+    loop.set('self', loop);
+    const out = through(loop);
+    expect(out.get('self')).toBe(out);
+    const frozen = Object.freeze(new Error(`inner ${NEEDLE}`));
+    expect((through(new Map([['e', frozen]])).get('e') as Error).message).toBe('inner [secret]');
+    const quiet = new Map([['a', new Set([1])]]);
+    expect(through(quiet)).toBe(quiet);
+  });
+
+  it('Headers, URLSearchParams and FormData, as the same class', () => {
+    const headers = through(new Headers({ Authorization: `Bearer ${NEEDLE}`, Accept: 'json' }));
+    expect(headers).toBeInstanceOf(Headers);
+    expect([...headers]).toEqual([['accept', 'json'], ['authorization', 'Bearer [secret]']]);
+    const form = new FormData();
+    form.append('token', NEEDLE);
+    form.append('file', new Blob(['b']));
+    const formOut = through(form);
+    expect(formOut.get('token')).toBe('[secret]');
+    expect(formOut.get('file')).toBeInstanceOf(Blob);
+    expect(through(new URLSearchParams({ a: NEEDLE, b: '1' })).toString()).toBe('a=%5Bsecret%5D&b=1');
+    const quiet = new Headers({ Accept: 'json' });
+    expect(through(quiet)).toBe(quiet);
+  });
+
+  it('a header whose name holds the value, and a fetch library\'s own Headers, become plain objects', () => {
+    expect(through(new Headers({ [NEEDLE]: 'v' }))).toEqual({ '[secret]': 'v' });
+    class OwnHeaders {
+      #list = new Map([['authorization', NEEDLE]]);
+      get(k: string) { return this.#list.get(k); }
+      append(k: string, v: string) { this.#list.set(k, v); }
+      entries() { return this.#list.entries(); }
+      [Symbol.iterator]() { return this.entries(); }
+    }
+    expect(through(new OwnHeaders())).toEqual({ authorization: '[secret]' });
+  });
+
+  it('never calls a client that answers every property', () => {
+    let calls = 0;
+    const client: any = new Proxy({}, { get: () => () => (calls++, client), has: () => true });
+    scrub(Object.assign(new Error(`m ${NEEDLE}`), { client }));
+    expect(calls).toBe(0);
+  });
+
+  it('a URL, in any part of it, stays a URL where it still is one', () => {
+    const url = through(new URL(`https://h.example/p?key=${NEEDLE}&b=1`)) as URL;
+    expect(url).toBeInstanceOf(URL);
+    expect(url.searchParams.get('key')).toBe('[secret]');
+    expect(JSON.stringify({ url })).not.toContain(NEEDLE);
+    const signedIn = Object.assign(new URL('https://h.example/'), { username: 'u', password: NEEDLE });
+    expect(shown(through(signedIn))).not.toContain(NEEDLE);
+    expect(String(through(new URL(`https://${NEEDLE}.example/`)))).not.toContain(NEEDLE);
+    const quiet = new URL('https://h.example/');
+    expect(through(quiet)).toBe(quiet);
+  });
+
+  it('a URL that escapes the value by its own rules', () => {
+    const odd = 'p&ss w@rd/!+=';
+    const cleanOdd = (t: string) => t.split(odd).join('[secret]');
+    const url = new URL('https://h.example/');
+    url.password = odd;
+    url.username = 'u';
+    const out = (scrubThrown(carry(url), { clean: cleanOdd }) as any).data;
+    expect(decodeURIComponent(String(out))).not.toContain(odd);
+  });
+
+  it('a field set on a URL is cleaned in a copy, the URL itself never written', () => {
+    const url = Object.assign(new URL('https://h.example/'), { token: NEEDLE });
+    const out = through(url);
+    expect(out).not.toBe(url);
+    expect(String(out)).toBe('https://h.example/');
+    expect(out.token).toBe('[secret]');
+    expect(url.token).toBe(NEEDLE);
+  });
+
+  it('a Request and a Response, as plain objects of what they show', () => {
+    const request = through(new Request(`https://h.example/?k=${NEEDLE}`, { headers: { authorization: NEEDLE } }));
+    expect(request.url).toBe('https://h.example/?k=[secret]');
+    expect(request.method).toBe('GET');
+    expect(request.headers.get('authorization')).toBe('[secret]');
+    expect(shown(request)).not.toContain(NEEDLE);
+    const response = through(new Response('body', { status: 401, headers: { 'x-echo': NEEDLE } }));
+    expect(response.status).toBe(401);
+    expect(response.headers.get('x-echo')).toBe('[secret]');
+    expect(JSON.parse(JSON.stringify(response)).status).toBe(401);
+    const quiet = new Response('body', { status: 401 });
+    expect(through(quiet)).toBe(quiet);
+    expect(quiet.bodyUsed).toBe(false);
+  });
+
+  it('a getter over a private field: a plain object, or for an error a copy of its class', () => {
+    class Call {
+      #url: string;
+      method = 'GET';
+      constructor(url: string) { this.#url = url; }
+      get url() { return this.#url; }
+      toJSON() { return { url: this.#url }; }
+    }
+    const call = through(new Call(`https://h/?k=${NEEDLE}`));
+    expect(call).toEqual({ method: 'GET', url: 'https://h/?k=[secret]' });
+    expect(JSON.stringify(call)).toContain('[secret]'); // the class\'s toJSON would throw on a copy
+
+    class HttpError extends Error {
+      #url: string;
+      constructor(url: string) { super('http'); this.#url = url; }
+      get url() { return this.#url; }
+    }
+    const e = new HttpError(`https://h/?k=${NEEDLE}`);
+    const out = scrub(e) as HttpError;
+    expect(out).toBeInstanceOf(HttpError);
+    expect(out.url).toBe('https://h/?k=[secret]');
+    expect(out.message).toBe('http');
+  });
+
+  it('data inherited through Object.create, with no way back to it', () => {
+    const base = { authorization: NEEDLE };
+    const headers = through(Object.assign(Object.create(base), { accept: 'json' }));
+    expect(headers).toEqual({ authorization: '[secret]', accept: 'json' });
+    expect(Object.getPrototypeOf(headers)).toBe(Object.prototype);
+    const made = scrub(Object.create(new TypeError(`m ${NEEDLE}`))) as Error;
+    expect(made).toBeInstanceOf(TypeError);
+    expect(made.message).toBe('m [secret]');
+    for (let p: any = made; p; p = Object.getPrototypeOf(p)) expect(shown(p)).not.toContain(NEEDLE);
+  });
+
+  it('a boxed string, and a function\'s own fields', () => {
+    const boxed = through(new String(`t ${NEEDLE}`));
+    expect(boxed).toBeInstanceOf(String);
+    expect(String(boxed)).toBe('t [secret]');
+    expect(through(Object.assign(() => {}, { url: NEEDLE }))).toBe(TOO_DEEP);
+    const quiet = Object.assign(() => {}, { retries: 3 });
+    expect(through(quiet)).toBe(quiet);
+  });
+
+  it('withholds an object whose traps throw, keeping the error and its type', () => {
+    const fail = () => { throw new Error('trap'); };
+    for (const trap of ['getOwnPropertyDescriptor', 'getPrototypeOf', 'ownKeys'] as const) {
+      const out = scrub(Object.assign(new NotFoundLike(`m ${NEEDLE}`), { odd: new Proxy({ a: 1 }, { [trap]: fail }) })) as any;
+      expect(out, trap).toBeInstanceOf(NotFoundLike);
+      expect(out.message).toBe('m [secret]');
+      expect(out.odd).toBe(TOO_DEEP);
+    }
+    const sealed = new Proxy(new NotFoundLike(`m ${NEEDLE}`), { isExtensible: fail });
+    expect((scrub(sealed) as Error).message).toBe('m [secret]');
+  });
+
+  it('withholds a DOM node without reading it', () => {
+    let read = 0;
+    class Node {
+      get innerText() { read++; return NEEDLE; }
+    }
+    vi.stubGlobal('Node', Node);
+    try {
+      expect(through(new Node())).toBe(TOO_DEEP);
+      expect(read).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('writes a parent\'s fields again only where a child became a copy', () => {
+    const stuck = (n: number, cause?: Error) => {
+      const e = new Error('x');
+      Object.defineProperty(e, 'detail', { get: () => `d${n} ${NEEDLE}`, enumerable: true });
+      if (cause) Object.defineProperty(e, 'cause', { value: cause, writable: false });
+      return e;
+    };
+    // K children, each stuck in a different round (a chain below it), under one parent of F fields.
+    const K = 20;
+    const F = 200;
+    let writes = 0;
+    const parent: any = new Error('parent');
+    for (let n = 0; n < F; n++) {
+      let v = NEEDLE;
+      Object.defineProperty(parent, `f${n}`, { get: () => v, set: (x) => { writes++; v = x; }, enumerable: true, configurable: true });
+    }
+    for (let k = 0; k < K; k++) {
+      let chain = stuck(k);
+      for (let n = 0; n < k; n++) chain = Object.defineProperty(new Error('link'), 'cause', { value: chain, writable: false });
+      parent[`child${k}`] = chain;
+    }
+    const out = scrub(parent) as any;
+    expect(writes).toBe(F);
+    let c = out[`child${K - 1}`];
+    while (c.cause) c = c.cause;
+    expect(c.detail).toBe(`d${K - 1} [secret]`);
+  });
+
+  it('refuses a budget that is not one', () => {
+    for (const maxObjects of [0, -1, NaN, 1.5]) expect(() => scrub(new Error('x'), maxObjects)).toThrow(RangeError);
+    expect((scrub(new Error(NEEDLE), Infinity) as Error).message).toBe('[secret]');
   });
 });
