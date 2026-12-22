@@ -22,7 +22,7 @@
  * `at` into the record and leaves the other fields alone.
  */
 
-import { isMissingItem } from './not-found.js';
+import { isNotFound } from './not-found.js';
 import type { DataProvider, GetListParams, GetListResult, DataChangeEvent } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
@@ -122,7 +122,7 @@ const statusOf = (error: unknown): number | undefined => {
 
 /** The default `fallbackOn`: no status (network failure) or a 5xx; never a missing item (it is gone). */
 export function isUnreachable(error: unknown): boolean {
-  if (isMissingItem(error)) return false;
+  if (isNotFound(error)) return false;
   const status = statusOf(error);
   return status === undefined || status >= 500;
 }
@@ -183,18 +183,15 @@ export function createTieredProvider<T extends Record<string, any>>(
     return serial(job).catch(onCacheError);
   }
 
-  async function tryGet<V>(provider: DataProvider<V>, id: string): Promise<V | undefined> {
+  /** The cached copy, `undefined` when there is none. A failed read is reported, and is `'unknown'`. */
+  async function cachedCopy(id: string): Promise<{ item: T | undefined } | 'unknown'> {
     try {
-      return await provider.getOne(id);
-    } catch {
-      return undefined;
+      return { item: await hot.getOne(id) };
+    } catch (error) {
+      if (isNotFound(error)) return { item: undefined };
+      onCacheError(error);
+      return 'unknown';
     }
-  }
-
-  async function put<V extends Record<string, any>>(provider: DataProvider<V>, id: string, value: V) {
-    if (provider.upsert) await provider.upsert(value);
-    else if ((await tryGet(provider, id)) !== undefined) await provider.update(id, value);
-    else await provider.create(value);
   }
 
   /** Write many records in one operation when the provider can (`upsertMany`), else one by one. */
@@ -238,7 +235,7 @@ export function createTieredProvider<T extends Record<string, any>>(
     try {
       return await write();
     } catch (error) {
-      if (isMissingItem(error)) await cacheJob(() => forget([id]));
+      if (isNotFound(error)) await cacheJob(() => forget([id]));
       throw error;
     }
   }
@@ -291,13 +288,14 @@ export function createTieredProvider<T extends Record<string, any>>(
     await putMany(hot, unique, idOf);
     if (!checkedIds) {
       const id = ids[0]!;
-      if ((await tryGet(hot, id)) === undefined) {
+      const copy = await cachedCopy(id);
+      if (copy !== 'unknown' && copy.item === undefined) {
         throw new Error(
           `zodal tiered provider: the hot tier does not find an item by its '${idField}' ` +
             `(${id}); give hot, cold and the tier the same idField`,
         );
       }
-      checkedIds = true;
+      checkedIds = copy !== 'unknown';
     }
     await enforceBudget();
   }
@@ -308,12 +306,19 @@ export function createTieredProvider<T extends Record<string, any>>(
   }
 
   /** Refresh copies already cached (a write or a remote change), without counting a use. */
-  function refresh(items: T[]): Promise<void> {
-    return cacheJob(async () => {
+  async function refresh(items: T[]): Promise<void> {
+    const unknown: string[] = [];
+    await cacheJob(async () => {
       const cachedOnes: T[] = [];
-      for (const item of items) if ((await tryGet(hot, idOf(item))) !== undefined) cachedOnes.push(item);
+      for (const item of items) {
+        const copy = await cachedCopy(idOf(item));
+        if (copy === 'unknown') unknown.push(idOf(item));
+        else if (copy.item !== undefined) cachedOnes.push(item);
+      }
       await store(cachedOnes, { touchThem: false });
     });
+    // Whether they are cached is not known: a copy left as it was would be served in place of the new item.
+    if (unknown.length) await cacheJob(() => forget(unknown));
   }
 
   // A budget lowered since the last session (or maxItems 0) applies before the first read.
@@ -342,7 +347,8 @@ export function createTieredProvider<T extends Record<string, any>>(
 
     async getOne(id: string): Promise<T> {
       await ready;
-      const cachedItem = await tryGet(hot, id);
+      const copy = await cachedCopy(id);
+      const cachedItem = copy === 'unknown' ? undefined : copy.item;
       if (cachedItem !== undefined && isFresh(cachedItem)) {
         await cacheJob(() => touch(id));
         return cachedItem;
@@ -351,7 +357,7 @@ export function createTieredProvider<T extends Record<string, any>>(
       try {
         item = await cold.getOne(id);
       } catch (error) {
-        if (isMissingItem(error) && cachedItem !== undefined) {
+        if (isNotFound(error) && (copy === 'unknown' || cachedItem !== undefined)) {
           await cacheJob(() => forget([id])); // deleted remotely: drop the copy
         } else if (cachedItem !== undefined && fallbackOn(error)) {
           onFallback({ op: 'getOne', id, error });

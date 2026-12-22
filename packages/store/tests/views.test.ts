@@ -271,18 +271,11 @@ describe('resolveSelectionItems: the items for acture\'s resolve seam (#189)', (
     await expect(resolveSelectionItems(noIds, { kind: 'query', query: {} })).rejects.toThrow(/has no id.*pass idOf/);
   });
 
-  it('reads an adapter\'s untyped "not found" as missing', async () => {
-    const plainNotFound: DataProvider<(typeof items)[number]> = {
-      ...songs(),
-      getOne: async (id: string) => {
-        const found = items.find((i) => i.id === id);
-        if (!found) throw new Error(`Item not found: ${id}`);
-        return found;
-      },
-    };
-    const got = await resolveSelectionItems(plainNotFound, selectIds(['a', 'gone']));
-    expect(got).toMatchObject({ missing: ['gone'] });
-    expect(got.items.map((i) => i.id)).toEqual(['a']);
+  it('any rejection but NotFound is a failed read, not a missing item', async () => {
+    for (const error of [new Error('Item not found: gone'), Object.assign(new Error('x'), { status: 404 }), new TypeError('fetch failed')]) {
+      const failing: DataProvider<(typeof items)[number]> = { ...songs(), getOne: () => Promise.reject(error) };
+      await expect(resolveSelectionItems(failing, selectIds(['a']))).rejects.toBe(error);
+    }
   });
 
   it('reads few pages from a provider that ignores the in filter, stopping once every id is found', async () => {

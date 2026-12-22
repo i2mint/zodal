@@ -60,6 +60,7 @@ import type {
   ViewShape,
 } from '@zodal/core';
 import { initialView } from '../generators/view-config.js';
+import { isNotFound } from './not-found.js';
 import type { SavedView, ViewState } from './view-state.js';
 
 // -- the stored record ------------------------------------------------------------------------
@@ -111,16 +112,6 @@ export class StaleViewError extends Error {
   }
 }
 
-/**
- * Errors that say "the item is not there": zodal#168's `NotFound` (by name, across package
- * copies), a 404, and the untyped forms adapters not on `NotFound` yet throw (`Item not found: <id>`,
- * `ENOENT`, `NoSuchKey`; zodal#183).
- */
-const isNotFound = (e: unknown): boolean => {
-  const x = e as { name?: unknown; status?: unknown; code?: unknown; message?: unknown } | null;
-  if (!x || typeof x !== 'object') return false;
-  return x.name === 'NotFound' || x.status === 404 || x.code === 'ENOENT' || x.name === 'NoSuchKey' || (x.status === undefined && /^Item not found: /.test(String(x.message)));
-};
 const isWriteConflict = (e: unknown) => (e as { name?: unknown } | null)?.name === 'WriteConflict';
 
 // -- the collection's built-in views ----------------------------------------------------------

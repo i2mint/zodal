@@ -414,7 +414,7 @@ describe('review round 2', () => {
     expect(saved.membership.rule).toEqual({ filter: rock, search: 'blue' });
   });
 
-  it('a view deleted elsewhere is a stale write with the real in-memory provider (untyped "not found")', async () => {
+  it('a view deleted elsewhere is a stale write with the real in-memory provider (`NotFound`)', async () => {
     const storage = memory([team]);
     const views = createViewStore(songs, storage);
     await views.hydrate();
