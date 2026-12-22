@@ -247,6 +247,62 @@ describe('createZustandStoreSlice: selection', () => {
     expect(renamed.state().selection).toEqual({ kind: 'ids', ids: ['Beta'] });
   });
 
+  it('an item no longer shown is still the one its open mutations noted', async () => {
+    const make = async (mode: 'optimistic' | 'undoable') => {
+      const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+      const seen: any[] = [];
+      const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { key: (x) => x.name, mode, undoSeconds: 60, onFeedback: (f) => seen.push(f) }));
+      await store.getState().fetchData!();
+      return { provider, seen, state: () => store.getState(), select: (...ids: string[]) => store.getState().setSelection({ kind: 'ids', ids }) };
+    };
+    const beta = { kind: 'ids', ids: ['Beta'] };
+    const created = { id: '9', name: 'X', status: 'active', priority: 1 } as const;
+
+    // Deleted twice, the first time in vain.
+    const twice = await make('optimistic');
+    const remove = twice.provider.delete;
+    let calls = 0;
+    twice.provider.delete = async (id) => (calls++ ? remove(id) : Promise.reject(new Error('offline')));
+    twice.select('Alpha', 'Beta');
+    await Promise.allSettled([twice.state().deleteItem!('1'), twice.state().deleteItem!('1')]);
+    expect(twice.state().selection).toEqual(beta);
+
+    const undoneFirst = await make('undoable');
+    undoneFirst.select('Alpha', 'Beta');
+    void undoneFirst.state().deleteItem!('1');
+    void undoneFirst.state().deleteItem!('1');
+    undoneFirst.seen[0].undo();
+    await undoneFirst.state().flushMutations!();
+    expect(undoneFirst.state().selection).toEqual(beta);
+
+    // A create undone while a delete of the same item waits.
+    const both = await make('undoable');
+    void both.state().createItem!({ ...created });
+    both.select('Beta', 'X');
+    void both.state().deleteItem!('9');
+    both.seen[0].undo();
+    expect(both.state().selection).toEqual(beta);
+
+    // A create, undone, of an id whose former item is being deleted.
+    const reused = await make('undoable');
+    void reused.state().deleteItem!('1');
+    void reused.state().createItem!({ ...created, id: '1' });
+    reused.select('Beta', 'X');
+    reused.seen[1].undo();
+    expect(reused.state().selection).toEqual(beta);
+
+    // A failed delete, asked for again by a new call when another page is loaded.
+    const paged = await make('optimistic');
+    const really = paged.provider.delete;
+    paged.provider.delete = () => Promise.reject(new Error('offline'));
+    paged.select('Alpha', 'Beta');
+    await paged.state().deleteItem!('1').catch(() => {});
+    paged.state().setItems(sampleData.slice(1).map((x) => ({ ...x })));
+    paged.provider.delete = really;
+    await paged.state().deleteItem!('1');
+    expect(paged.state().selection).toEqual(beta);
+  });
+
   it('a second delete, a reset, an undone create: what is gone is never left selected', async () => {
     const make = async (mode: 'undoable' | 'optimistic') => {
       const inner = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });

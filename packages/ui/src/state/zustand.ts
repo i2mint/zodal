@@ -19,7 +19,7 @@ import type { CollectionDefinition } from '@zodal/core';
 import type { DataProvider, GetListParams } from '@zodal/store';
 import { createCollectionStore, type CollectionState, type CollectionStore, type CollectionStoreOptions, type ItemsSource } from './store.js';
 import type { RowSelectionUpdate } from './selection.js';
-import { createMutations, type MutationCallOptions, type MutationOptions } from './mutations.js';
+import { createMutations, type ItemKeys, type MutationCallOptions, type MutationOptions } from './mutations.js';
 
 /** The bound actions interface — actions don't take state as first arg. */
 export interface BoundCollectionActions<T> {
@@ -112,14 +112,16 @@ export function createZustandStoreSlice<T>(
   // An item leaves the selection when its delete is done, by a retry too, or its create undone. One
   // whose delete is undone or failed keeps its place there, also when its page is no longer loaded.
   // The selection names items by the store's key, which may differ from the provider's id.
-  const noteItem = (id: string) => {
-    const { items } = get() as CollectionState<T>;
-    const at = items.findIndex((item: any) => String(item?.[collection.idField]) === id);
-    const key = at >= 0 ? store.keyOf(items[at]!, at) : id;
-    return () => set((s: CollectionState<T>) => store.actions.syncSelection(s, [key]));
+  const itemKeys: ItemKeys = {
+    keyOf: (id) => {
+      const { items } = get() as CollectionState<T>;
+      const at = items.findIndex((item: any) => String(item?.[collection.idField]) === id);
+      return at >= 0 ? store.keyOf(items[at]!, at) : undefined;
+    },
+    forget: (key) => set((s: CollectionState<T>) => store.actions.syncSelection(s, [key])),
   };
   // Mutations in the slice's mode (zodal#110); their overlays survive a refetch.
-  const m = provider ? createMutations<any>(provider as DataProvider<any>, get, setSynced, { ...mutations, idField: collection.idField }, noteItem) : undefined;
+  const m = provider ? createMutations<any>(provider as DataProvider<any>, get, setSynced, { ...mutations, idField: collection.idField }, itemKeys) : undefined;
   return {
     ...store.initialState,
     getCollectionStore: () => store,
