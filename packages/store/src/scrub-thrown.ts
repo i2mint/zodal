@@ -22,8 +22,9 @@
  *
  * **A copy** has the fields that were read as its own and keeps the class; what an accessor gave is
  * a hidden (non-enumerable) field, so the accessor does not run again, unless it gave a function:
- * that one is asked again on the copy, for one bound to it (`undefined` when it throws there, or
- * gives anything but a function). It has none of the class's
+ * that one is asked again on the copy, for one bound to it (`undefined` when it throws there, gives
+ * anything but a function, or gives the original's again: a method bound once and kept on the class).
+ * It has none of the class's
  * private state, so a method may throw on it. Those a logger calls (`toJSON`, `toString`,
  * `valueOf`, `Symbol.toPrimitive`, Node's `inspect.custom`) are guarded: once the class's own has
  * thrown, a standard one answers (for JSON: the fields that hold no object, so also one the class
@@ -31,7 +32,8 @@
  * reads a secret kept outside the object (a module's `WeakMap`, a live object it closes over) can
  * show it. Functions that are an object's own fields may close over the original: a copy has none
  * (nor a `ZodError`'s `format`, nor a class's arrow-function fields), except one of a plain object,
- * and those listed in an array;
+ * and those listed in an array or a collection, which are kept as they are unless their source
+ * holds a secret;
  * there, and on an error redefined in place, those a logger calls are replaced. These become a plain object of the
  * values read: a `Request` or `Response`, with all of them listed; a collection class that does not
  * show the cleaned entries; an object whose class holds the text on its prototype. A subclass of
@@ -45,8 +47,9 @@
  *
  * **Withheld** ({@link TOO_DEEP} in the rebuilt parent), since nobody knows what they hold: an
  * object left unread past `maxObjects`, one that cannot be inspected (a revoked Proxy), a DOM node
- * or window (reading one runs layout and leads to the whole page), and a function whose name or
- * fields hold a secret. So a value with nothing to scrub comes back as it was unless it holds one
+ * or window (reading one runs layout and leads to the whole page), a function whose name or fields
+ * hold a secret, and one kept in a copy whose source holds one (a source is checked by `cleanKey`,
+ * like a name). So a value with nothing to scrub comes back as it was unless it holds one
  * of the first three.
  *
  * **Not looked at**, passed on in a value with nothing to scrub, and withheld in any other: past
@@ -55,7 +58,8 @@
  * function leads to and no ordinary field does, past `maxObjects`. **Never looked at**: the content of buffers, typed arrays and
  * blobs, `Date`, `RegExp`, `Promise`, iterators, the weak collections, a boxed string of another
  * realm, a symbol that is itself a value, the accessors named above, what a function of an object
- * used as a prototype (`Object.create(client)`) closes over, and private state that no
+ * used as a prototype (`Object.create(client)`) closes over, what a function that is kept closes over
+ * or is bound to (calling it may give a secret), the source of an error's own functions, and private state that no
  * field, accessor or entry shows (also when a method, such as `toJSON`, shows it).
  */
 
@@ -89,6 +93,15 @@ const CLASS_KEYS = new Set<PropertyKey>(['constructor', '__proto__', Symbol.toSt
 
 /** What a function has whatever it holds (`name` is checked apart). */
 const FUNCTION_KEYS = new Set<PropertyKey>(['length', 'name', 'prototype', 'arguments', 'caller']);
+
+/** A function's source text, as `String(f)` prints it whatever its own `toString` does. */
+const sourceOf = (f: object): string => {
+  try {
+    return Function.prototype.toString.call(f);
+  } catch {
+    return ''; // a Proxy, in some engines
+  }
+};
 
 /** Prototypes with nothing of the value's own to read. */
 const BASE_PROTOTYPES = new Set<object | null>([
@@ -205,6 +218,10 @@ const PLATFORM: Record<string, unknown[]> = {
   URL: ['http://h/'], Headers: [], URLSearchParams: [], FormData: [], File: [[], ''], Blob: [],
 };
 const PAIR_CLASSES = new Set(['Headers', 'URLSearchParams', 'FormData']);
+
+/** Is the function in `slot` content, which a copy keeps: listed in an array or a collection, or a field of a plain object? */
+const isContent = (holder: object, kind: Kind, slot: Slot): boolean =>
+  slot.from === 'entry' || (slot.from === 'own' && (kind === 'array' ? isIndex(slot.key) : kind === 'object' && isBare(holder)));
 
 type Kind = 'error' | 'array' | 'map' | 'set' | 'object' | 'function' | 'atom';
 
@@ -601,6 +618,11 @@ export function scrubThrown(
         if (slot.text !== v) r.dirty = true;
         continue;
       }
+      if (typeof v === 'function' && isContent(obj, r.kind, slot) && cleanKey(sourceOf(v)) !== sourceOf(v)) {
+        slot.cut = 'must';
+        r.dirty = true;
+        continue;
+      }
       const via = viaOf(r, slot);
       if (via > r.via) later[via]!.push({ holder: obj, slot });
       else follow(obj, slot);
@@ -677,17 +699,22 @@ export function scrubThrown(
    * An accessor that gave a function, which may close over the original: asked on the copy, for a
    * function only. Not one of a prototype the copy does not have: that was left out for its text.
    */
-  const defineAsked = (copy: object, { holder, key }: Slot): void => {
+  const defineAsked = (copy: object, { holder, key, value: original }: Slot): void => {
     if (HOOKS.has(key!) || !Object.prototype.isPrototypeOf.call(holder!, copy)) return; // for hooks see `setHooks`
     const { get: ask, set } = Reflect.getOwnPropertyDescriptor(holder!, key!) ?? {};
+    let asking = false; // the class's accessor may read its own key, which is this one where it cannot be taken off
     const get = function (this: unknown): unknown {
-      Reflect.deleteProperty(copy, key!); // the class's accessor may look for a field it stored itself, or store one
+      if (asking) return undefined;
+      asking = true;
+      // The class's accessor may look for a field it stored itself, or store one.
+      if (Object.isExtensible(copy)) Reflect.deleteProperty(copy, key!);
       try {
         const given = ask?.call(this);
-        return typeof given === 'function' ? given : undefined;
+        return typeof given === 'function' && given !== original ? given : undefined;
       } catch {
         return undefined;
       } finally {
+        asking = false;
         if (!Object.hasOwn(copy, key!)) Object.defineProperty(copy, key!, asked);
       }
     };
@@ -777,10 +804,8 @@ export function scrubThrown(
   const fill = (obj: object, changed?: readonly Slot[]): void => {
     const { kind, slots } = reads.get(obj)!;
     const copy = target.get(obj) as object;
-    const withFunctions = kind === 'object' && isBare(obj);
-    const isListed = (slot: Slot) => kind === 'array' && isIndex(slot.key);
     for (const slot of changed ?? slots) {
-      if (slot.from !== 'own' || (typeof slot.value === 'function' && !withFunctions && !isListed(slot) && !changes(slot))) continue; // may close over the original
+      if (slot.from !== 'own' || (typeof slot.value === 'function' && !isContent(obj, kind, slot) && !changes(slot))) continue; // may close over the original
       define(copy, slot, slot.enumerable);
     }
     if ((kind === 'map' || kind === 'set') && !changed) fillEntries(kind, copy, slots.filter((s) => s.from === 'entry').map(scrubbed));

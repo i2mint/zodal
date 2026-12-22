@@ -1042,6 +1042,43 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
     expect(JSON.stringify(v)).toBe('[{"apiKey":"[secret]"},null,3]');
   });
 
+  it('a listed function whose source holds a secret is withheld, wherever a copy would keep it (#218)', () => {
+    const leak = eval(`(() => '${NEEDLE}')`) as () => string;
+    const fine = () => 1;
+    expect(scrub([leak, fine])).toEqual([TOO_DEEP, fine]);
+    expect(scrub({ log: leak, fine })).toEqual({ log: TOO_DEEP, fine });
+    expect([...(scrub(new Set([leak, fine])) as Set<unknown>)]).toEqual([TOO_DEEP, fine]);
+    expect([...(scrub(new Map([['a', leak]])) as Map<string, unknown>)]).toEqual([['a', TOO_DEEP]]);
+    leak.toString = () => 'nothing here';
+    expect(scrub([leak])).toEqual([TOO_DEEP]);
+    const clean = [fine];
+    expect(scrub(clean)).toBe(clean);
+  });
+
+  it('a method an accessor bound once and kept on the class does not lead back to the original (#218)', () => {
+    let memo: (() => string) | undefined;
+    class Client {
+      url = NEEDLE;
+      get show() { return (memo ??= () => this.url); }
+      get fresh() { return () => this.url; }
+    }
+    const { v } = scrub({ v: new Client() }) as any;
+    expect([v.show, v.fresh()]).toEqual([undefined, '[secret]']);
+  });
+
+  it('an accessor that gives a function can be read on a copy made non-extensible, sealed or frozen (#218)', () => {
+    class Client {
+      url = NEEDLE;
+      get show() { return () => this.url; }
+      get own(): unknown { return Object.hasOwn(this, 'own') ? this.own : () => this.url; }
+    }
+    for (const close of [Object.preventExtensions, Object.seal, Object.freeze]) {
+      const { v } = scrub({ v: new Client() }) as any;
+      close(v);
+      for (const _ of [1, 2]) expect([v.show(), v.own]).toEqual(['[secret]', undefined]);
+    }
+  });
+
   it('an object with no prototype can still be printed when it had a method for that', () => {
     for (const hook of ['valueOf', Symbol.toPrimitive]) {
       const live = Object.assign(Object.create(null), { key: NEEDLE, [hook]: () => NEEDLE });
