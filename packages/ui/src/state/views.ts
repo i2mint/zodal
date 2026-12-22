@@ -303,6 +303,12 @@ export interface SaveAsOptions {
   kind?: 'view' | 'filter';
 }
 
+/** What `ViewStore.remove` did. */
+export interface RemovedView {
+  /** The ids of the views that rested on the removed one, now stored over its base. */
+  rebased: string[];
+}
+
 export interface ViewStore {
   get(): ViewStoreState;
   /** Called after every change. Returns the unsubscribe. */
@@ -347,7 +353,7 @@ export interface ViewStore {
    * one already deleted elsewhere is no error. Also refused when a view resting on it holds parts this version cannot read, in its own record or the removed one, or
    * when the removed one clears a part this version does not know: it could not keep how it looks.
    */
-  remove(id: string): Promise<{ rebased: string[] }>;
+  remove(id: string): Promise<RemovedView>;
   /** Which layer set each part of the draft (`'default'`, a view id, `'changes'`). */
   provenance(): Partial<Record<ViewPart, string>>;
   /** The active view and its changes, for the URL; a personal view is inlined over a view others can read. */
@@ -994,12 +1000,12 @@ export function createViewStore(
    * after this store's own writes to it. It takes the queues of the views over it one by one, and
    * nothing that holds one of those waits for a removal.
    */
-  const remove = async (id: string): Promise<{ rebased: string[] }> => {
+  const remove = async (id: string): Promise<RemovedView> => {
     const removal: Removal = { seen: storedOrThrow(id, 'remove'), aside: setAside.get(id) };
     asked.add(removal);
     return serial('\u0000remove', () => serial(id, () => removeNow(id, removal))).finally(() => asked.delete(removal));
   };
-  const removeNow = async (id: string, { seen, aside }: Removal): Promise<{ rebased: string[] }> => {
+  const removeNow = async (id: string, { seen, aside }: Removal): Promise<RemovedView> => {
     const rebased: string[] = [];
     const refuse = (now: StoredNow) => {
       removing = undefined;
