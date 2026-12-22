@@ -9,8 +9,8 @@
  *
  * The wrapper is a `DataProvider` (built by spreading the wrapped provider, so its optional
  * methods carry over; like every zodal provider, the wrapped one is a plain object, not a class
- * instance), so it composes with other wrappers and renderers). Over `createBifurcatedProvider` it goes on the
- * outside: inside it, a delete would leave the item in the Trash without its content):
+ * instance), so it composes with other wrappers and renderers. Over `createBifurcatedProvider` it goes on the
+ * outside: inside, a delete would leave the item in the Trash without its content, so it is refused):
  *
  * - `delete` / `deleteMany` set the mark; `getList` leaves marked items out and `getOne` rejects
  *   them, as after a hard delete (the DataProvider contract holds); `trashed.getOne` finds them.

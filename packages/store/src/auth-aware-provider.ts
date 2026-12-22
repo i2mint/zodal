@@ -148,8 +148,11 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
     if (records.length === 0) return result;
     const remoteById = new Map((await listAll(remote)).map((item) => [String(item[idField]), item]));
     // An item in the account's Trash (`withTrash`) was deleted there: it stays there, and can be restored.
-    const { trashed } = remote as Partial<TrashProvider<T>>;
-    const inTrash = new Set(trashed ? (await listAll(trashed)).map((item) => String(item[idField])) : []);
+    // The mark is looked at too: a store that skips an operator it does not know lists live items there.
+    const { trashed, trashField } = remote as Partial<TrashProvider<T>>;
+    const inTrash = new Set(
+      (trashed && trashField ? await listAll(trashed) : []).filter((item) => item[trashField!] != null).map((item) => String(item[idField])),
+    );
     for (const item of records) {
       const id = String(item[idField]);
       const existing = remoteById.get(id);

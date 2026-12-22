@@ -271,6 +271,17 @@ describe('withTrash beside other wrappers', () => {
     expect(await docs.getContent!('1', 'body')).toBe('text');
   });
 
+  it('a newer edit from the device reaches a live item, also when the store cannot filter on the mark', async () => {
+    const base = createInMemoryProvider<Song>(seed().slice(0, 1));
+    const ignoresFilters = { ...base, getList: (params: Parameters<typeof base.getList>[0]) => base.getList({ ...params, filter: undefined }) };
+    const songs = createAuthAwareProvider<Song>({
+      local: createInMemoryProvider<Song>([{ ...seed()[0]!, title: 'Edited', updatedAt: '2030-01-01' } as Song]),
+      remote: () => ({ key: 'alice', provider: withTrash<Song>(ignoresFilters) }),
+    });
+    await songs.refresh();
+    expect((await base.getOne('s1')).title).toBe('Edited');
+  });
+
   it("a device's records merge into an account without touching what is in its Trash", async () => {
     for (const canUpsert of [true, false]) {
       const base = createInMemoryProvider<Song>(seed().slice(0, 1));

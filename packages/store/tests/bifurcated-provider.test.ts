@@ -799,10 +799,15 @@ describe('a delete the metadata store refuses', () => {
     }
   });
 
-  it('a metadata store that cannot say yet what it does can still be used', async () => {
+  it('a metadata store that cannot say yet what it does can be wrapped, and deletes once it can say', async () => {
     const metadataProvider = createInMemoryProvider<any>([{ id: '1', title: 'A' }]);
+    const contentProvider = createInMemoryProvider<any>([{ id: '1', body: 'text' }]);
+    const { getCapabilities } = metadataProvider;
     metadataProvider.getCapabilities = () => { throw new Error('not connected'); };
-    const docs = createBifurcatedProvider<any>({ metadataProvider, contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] });
+    const docs = createBifurcatedProvider<any>({ metadataProvider, contentProvider, contentFields: ['body'] });
+    await expect(docs.delete('1')).rejects.toThrow('not connected');
+    expect(await docs.getContent!('1', 'body')).toBe('text');
+    metadataProvider.getCapabilities = getCapabilities;
     await docs.delete('1');
     expect((await metadataProvider.getList({})).total).toBe(0);
   });

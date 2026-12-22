@@ -139,8 +139,9 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     let caps: ProviderCapabilities | undefined;
     try {
       caps = metadataProvider.getCapabilities?.();
-    } catch {
-      return; // it cannot say (not connected yet)
+    } catch (error) {
+      if (when === 'made') return; // it cannot say yet (not connected): the first delete asks again
+      throw error; // unknown is not a yes: the content would be gone if the item then stays
     }
     if (caps?.softDelete) {
       throw new Error(
