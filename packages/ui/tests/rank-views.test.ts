@@ -115,8 +115,14 @@ describe('rankViews', () => {
       const cases: [z.ZodRawShape, object][] = [
         [{ startsOn: day, endsOn: day.optional() }, { start: 'startsOn', end: 'endsOn' }],
         [{ until: z.date(), from: z.date() }, { start: 'from', end: 'until' }],
-        [{ createdAt: z.date(), dueDate: z.iso.datetime() }, { start: 'dueDate' }],
-        [{ endDate: day, date: day }, { start: 'date' }], // no named start: which one ends what is a guess
+        [{ endedAt: day, startedAt: day }, { start: 'startedAt', end: 'endedAt' }],
+        [{ registrationStart: day, registrationEndsOn: day, startsOn: day, endDate: day }, { start: 'registrationStart', end: 'registrationEndsOn' }],
+        [{ registrationStart: day, startsOn: day, endDate: day }, { start: 'startsOn', end: 'endDate' }],
+        [{ registrationEnd: day, startsOn: day }, { start: 'startsOn' }],
+        [{ end1: day, start1: day }, { start: 'start1', end: 'end1' }],
+        [{ enddate: day, startdate: day }, { start: 'startdate', end: 'enddate' }],
+        [{ 'end-date': day, 'start-date': day }, { start: 'start-date', end: 'end-date' }],
+        [{ start: z.union([z.iso.date(), z.iso.datetime(), z.null()]) }, { start: 'start' }],
       ];
       for (const [shape, dates] of cases) {
         const { collection, found } = calendar(shape);
@@ -125,6 +131,19 @@ describe('rankViews', () => {
         expect(() => toViewConfig(collection, 'calendar')).toThrow(/needs a date field/);
         expect(toViewConfig(collection, 'calendar', found.options).dates).toMatchObject(dates);
       }
+    });
+
+    it('is a fallback over a date that may mean something else', () => {
+      const day = z.iso.date();
+      const shapes: z.ZodRawShape[] = [{ createdAt: z.date(), dueDate: z.iso.datetime() }, { endDate: day, addedAt: day, creationDate: day, lastLoginAt: day, dueDate: day }];
+      for (const shape of shapes) {
+        const { found } = calendar(shape);
+        expect(found).toMatchObject({ applicable: true, score: VIEW_FIT.fallback, gaps: [{ code: 'dateField', blocking: false }] });
+        expect(found.options).toEqual({ dates: { start: 'dueDate' } });
+      }
+      expect(calendar({ trashedOn: day, day }, { trash: { field: 'trashedOn' } }).found.options).toEqual({ dates: { start: 'day' } });
+      const unreadable = defineCollection(z.object({ ...base, day }), { fields: { day: { readable: false } } } as never);
+      expect(row(rankViews(unreadable), 'calendar').applicable).toBe(false);
     });
 
     it('is blocked with no date to place items by, and when the declaration is wrong', () => {

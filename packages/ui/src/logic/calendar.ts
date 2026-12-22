@@ -221,7 +221,8 @@ export interface DateFields {
 /**
  * A `datesOf` that reads fields of the item: `datesFrom(toViewConfig(events, 'calendar').dates)`.
  * A `Date`, a timestamp or an ISO date-time counts as the day it falls on in `timeZone` (default: the
- * browser's). A value that is no date is given as text, so that the item is listed as invalid.
+ * browser's). `false` is no date, like `null`; any other value that is none is given as text, so that the
+ * item is listed as invalid.
  *
  * A `Date` made from a day alone (`new Date('2026-12-24')`, or a driver's `DATE` column) is midnight
  * UTC, which is the day before in the Americas: pass `'UTC'` for such a field.
@@ -229,8 +230,9 @@ export interface DateFields {
 export function datesFrom(fields: DateFields, { timeZone }: { timeZone?: string } = {}): (item: unknown) => ItemDates {
   const read = (item: unknown, field: string | null | undefined): Day | null => {
     const value = field ? (item as Record<string, unknown> | null | undefined)?.[field] : undefined;
-    if (value === undefined || value === null || value === '') return null;
-    return dayOf(value as Date | number | string, timeZone) ?? String(value);
+    if (value === undefined || value === null || value === '' || value === false) return null;
+    const readable = value instanceof Date || typeof value === 'number' || typeof value === 'string';
+    return (readable ? dayOf(value, timeZone) : undefined) ?? String(value);
   };
   return (item) => ({
     start: read(item, fields.start),

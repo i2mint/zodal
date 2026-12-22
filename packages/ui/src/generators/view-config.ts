@@ -33,7 +33,7 @@ import type {
   ResolvedFieldAffordance,
   ViewMode,
 } from '@zodal/core';
-import { getFieldChoices, getStringFormat, getZodBaseType, unwrapZodSchema } from '@zodal/core';
+import { getFieldChoices, getStringFormat, getZodBaseType, resolveTrashAffordance, unwrapZodSchema } from '@zodal/core';
 import { fieldOptions, type VocabularyOption } from './form-config.js';
 
 // ============================================================================
@@ -456,9 +456,23 @@ const kanbanTester: ViewTester = (collection) => {
 };
 
 /** Dates of the record, not of what it is about. */
-const RECORD_DATE = /(^|_)(created|updated|modified|deleted|archived|synced|imported|indexed|seen|accessed|viewed)(_|$)/;
-const START_DATE = /(^|_)(start|starts|begin|begins|from)(_|$)/;
-const END_DATE = /(^|_)(end|ends|finish|finishes|until|to|through)(_|$)/;
+const RECORD_DATE = /(^|_)(created|creation|added|updated?|modified|modification|deleted|archived|synced|imported|indexed|seen|accessed|viewed|login)(_|$)/;
+const START_DATE = /(^|_)(starts?|started|begins?|began|from)(_|$)/;
+const END_DATE = /(^|_)(ends?|ended|finish|finishes|finished|completed|until|to|through)(_|$)/;
+/** Words that tell nothing apart: `startsOn` and `endDate` belong together. */
+const FILLER = /(^|_)(at|on|date|day|time)(?=_|$)/g;
+
+/** A key in lower-case words: `startsOn`, `start-on`, `start1`, `startdate` give `starts_on`, `start_on`, `start_1`, `start_date`. */
+const wordsOf = (key: string): string =>
+  key
+    .replace(/([a-z\d])([A-Z])/g, '$1_$2')
+    .replace(/([a-z])(\d)/gi, '$1_$2')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '_')
+    .replace(/(^|_)(start|end)(date|day|time)(?=_|$)/g, '$1$2_$3');
+
+/** What a start or an end is of: `registration` for `registrationEnd`, nothing for `endsOn`. */
+const subjectOf = (key: string, role: RegExp): string => wordsOf(key).replace(role, '_').replace(FILLER, '').replace(/^_+|_+$/g, '').replace(/_+/g, '_');
 
 const calendarTester: ViewTester = (collection) => {
   if (collection.affordances.calendar) {
@@ -469,13 +483,26 @@ const calendarTester: ViewTester = (collection) => {
       return { score: VIEW_FIT.none, reasons: [], gaps: [{ code: 'dateField', reason: (error as Error).message, blocking: true }] };
     }
   }
-  const words = (key: string) => key.replace(/([a-z\d])([A-Z])/g, '$1_$2').toLowerCase();
   const shape = collection.schema.shape as Record<string, z.ZodType>;
+  const trashField = resolveTrashAffordance(collection.affordances)?.field;
   const candidates = collection
     .getVisibleFields()
-    .filter((k) => showable(collection.fieldAffordances[k]) && isDateField(shape[k]) && !RECORD_DATE.test(words(k)));
-  const named = candidates.find((k) => START_DATE.test(words(k)));
-  const start = named ?? candidates.find((k) => !END_DATE.test(words(k)));
+    .filter((k) => showable(collection.fieldAffordances[k]) && isDateField(shape[k]) && k !== trashField && !RECORD_DATE.test(wordsOf(k)));
+  const starts = candidates.filter((k) => START_DATE.test(wordsOf(k)));
+  const ends = candidates.filter((k) => !starts.includes(k) && END_DATE.test(wordsOf(k)));
+  // An end of something else (`registrationEnd`) is not the end of the item.
+  const endOf = (start: string) => ends.find((k) => subjectOf(k, END_DATE) === subjectOf(start, START_DATE));
+  const named = starts.find(endOf) ?? starts[0];
+  if (named) {
+    const end = endOf(named);
+    return {
+      score: VIEW_FIT.good,
+      reasons: [`'${named}' ${end ? `and '${end}' give` : 'gives'} each item its days (calendar is not declared)`],
+      gaps: [],
+      options: { dates: { start: named, ...(end ? { end } : {}) } },
+    };
+  }
+  const start = candidates.find((k) => !ends.includes(k));
   if (!start) {
     return {
       score: VIEW_FIT.none,
@@ -483,12 +510,11 @@ const calendarTester: ViewTester = (collection) => {
       gaps: [{ code: 'dateField', reason: 'no date field to place items by; declare affordances.calendar', blocking: true }],
     };
   }
-  const end = named && candidates.find((k) => k !== start && END_DATE.test(words(k)));
   return {
-    score: VIEW_FIT.good,
-    reasons: [`'${start}' ${end ? `and '${end}' give` : 'gives'} each item its days (calendar is not declared)`],
-    gaps: [],
-    options: { dates: { start, ...(end ? { end } : {}) } },
+    score: VIEW_FIT.fallback,
+    reasons: [`'${start}' is a date`],
+    gaps: [{ code: 'dateField', reason: `'${start}' may not say when an item takes place; declare affordances.calendar`, blocking: false }],
+    options: { dates: { start } },
   };
 };
 
@@ -719,11 +745,16 @@ const knownIn = (collection: CollectionDefinition<any>): Known => (key, role) =>
   return key;
 };
 
-/** A field declared to hold a day or an instant: a date, or a string in an ISO format. */
-const isDateField = (schema: z.ZodType): boolean =>
-  getZodBaseType(schema) === 'date' || ['date', 'datetime'].includes(getStringFormat(schema) ?? '');
-/** Zod types whose values `dayOf` can read: a plain string may hold ISO dates, a number a timestamp. */
-const DAY_TYPES = new Set(['date', 'string', 'number', 'int']);
+/** A field declared to hold a day or an instant: a date, a string in an ISO format, or a union of these. */
+const isDateField = (schema: z.ZodType): boolean => {
+  const { type, options } = (unwrapZodSchema(schema) as any)._zod?.def ?? {};
+  if (type === 'union') return options.filter((o: z.ZodType) => !['null', 'undefined'].includes(getZodBaseType(o))).every(isDateField);
+  return type === 'date' || ['date', 'datetime'].includes(getStringFormat(schema) ?? '');
+};
+/** Zod types that never hold a day. Others may: a string, a timestamp, a union, a custom type. */
+const NO_DAY_TYPES = new Set(['boolean', 'bigint', 'symbol', 'array', 'tuple', 'set', 'object', 'record', 'map', 'function', 'promise', 'file']);
+/** Zod types that may hold `true`. */
+const FLAG_TYPES = new Set(['boolean', 'literal', 'union', 'custom', 'any', 'unknown']);
 
 function resolveDates(collection: CollectionDefinition<any>, passed: CalendarConfig | undefined, known: Known): ViewDateFields {
   const config = passed ?? collection.affordances.calendar;
@@ -731,17 +762,18 @@ function resolveDates(collection: CollectionDefinition<any>, passed: CalendarCon
     throw new Error("toViewConfig: a calendar needs a date field; declare affordances.calendar or pass { dates: { start: '<field>' } }");
   }
   const shape = collection.schema.shape as Record<string, z.ZodType>;
-  const field = <K extends string | null | undefined>(key: K, role: string, types: ReadonlySet<string>, wants: string): K => {
+  const field = <K extends string | null | undefined>(key: K, role: string, fits: (type: string) => boolean, wants: string): K => {
     if (typeof key !== 'string') return key;
     const type = getZodBaseType(shape[known(key, role)]);
-    if (!types.has(type)) throw new Error(`toViewConfig: ${role} field '${key}' holds no ${wants} (it is of type '${type}')`);
+    if (!fits(type)) throw new Error(`toViewConfig: ${role} field '${key}' holds no ${wants} (it is of type '${type}')`);
     return key;
   };
+  const holdsDay = (type: string) => !NO_DAY_TYPES.has(type);
   if (typeof config.start !== 'string') throw new Error('toViewConfig: calendar.start must name a field');
   return {
-    start: field(config.start, 'calendar.start', DAY_TYPES, 'date'),
-    end: field(config.end, 'calendar.end', DAY_TYPES, 'date') ?? null,
-    approximate: field(config.approximate, 'calendar.approximate', BADGE_TYPES, 'yes or no') ?? null,
+    start: field(config.start, 'calendar.start', holdsDay, 'date'),
+    end: field(config.end, 'calendar.end', holdsDay, 'date') ?? null,
+    approximate: field(config.approximate, 'calendar.approximate', (type) => FLAG_TYPES.has(type), 'yes or no') ?? null,
   };
 }
 

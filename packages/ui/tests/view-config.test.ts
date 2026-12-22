@@ -416,6 +416,21 @@ describe('calendar (#192)', () => {
     expect(() => toViewConfig(make({ start: 'from', approximate: 'place' }), 'calendar')).toThrow(/holds no yes or no/);
   });
 
+  it('takes any field that may hold a day', () => {
+    const start = [z.union([z.iso.date(), z.iso.datetime()]), z.union([z.string(), z.date()]), z.any(), z.custom<Date>(), z.number(), z.string()];
+    for (const day of start) {
+      const events = defineCollection(z.object({ id: z.string(), day, sure: z.any() }), { affordances: { calendar: { start: 'day', approximate: 'sure' } } } as never);
+      expect(toViewConfig(events, 'calendar').dates).toEqual({ start: 'day', end: null, approximate: 'sure' });
+    }
+  });
+
+  it('an item shows two badges and one text, as a card does', () => {
+    const kind = z.enum(['a', 'b']);
+    const events = defineCollection(z.object({ id: z.string(), title: z.string(), day: z.iso.date(), k1: kind, k2: kind, k3: kind, t1: z.string(), t2: z.string() }), { affordances: { calendar: { start: 'day' } } } as never);
+    const { fields } = toViewConfig(events, 'calendar');
+    expect([fields.badges.length, fields.secondary.length]).toEqual([2, 1]);
+  });
+
   it('the store switches to it when it is offered', () => {
     const events = make({ start: 'from' }, { views: ['list', 'calendar'] });
     const store = createCollectionStore(events);
