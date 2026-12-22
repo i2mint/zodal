@@ -895,6 +895,105 @@ describe('a view whose filter this version cannot read (#190)', () => {
     expect(views.get().draft.membership).toEqual({ rule: { search: 'blue' } });
   });
 
+  describe('follow-ups (#198)', () => {
+    const vector = 'membership.rule.vector';
+    const rec = (id: string, over: { base?: string; scope?: string; values?: Record<string, unknown>; unset?: string[] }) =>
+      ({ id, name: id, scope: over.scope ?? 'shared', version: 1, ...(over.base ? { base: over.base } : {}), overlay: { values: over.values ?? {}, unset: over.unset ?? [] } }) as unknown as StoredView;
+    const open = async (...records: StoredView[]) => {
+      const storage = memory(records);
+      const views = createViewStore(songs, storage, { onInvalid: () => {} });
+      await views.hydrate();
+      const overlayOf = async (id: string) => ((await storage.getOne(id)) as unknown as { overlay: { values: Record<string, unknown>; unset: string[] } }).overlay;
+      return { storage, views, overlayOf };
+    };
+
+    it('a clear of a part this version does not know counts: the view is shown, and is not removed from under another', async () => {
+      const { views, overlayOf } = await open(
+        rec('B', { values: { [vector]: [1] } }),
+        rec('V', { base: 'B', unset: [vector] }),
+        rec('child', { base: 'V', scope: 'personal', values: { ordering: byPlays } }),
+        rec('own', { base: 'V', scope: 'personal', unset: [vector] }),
+      );
+      expect(Object.keys(views.get().unreadable)).toEqual(['B']);
+      views.select('V');
+      expect(views.get().activeId).toBe('V');
+      await expect(views.remove('V')).rejects.toThrow(/'child' rest on 'V'.*membership\.rule\.vector/);
+      await views.remove('child');
+      await views.remove('V'); // 'own' clears it itself
+      expect((await overlayOf('own')).unset).toContain(vector);
+      expect(views.get().unreadable.own).toBeUndefined();
+    });
+
+    it('the clear stays noted through a rename, a save and a refresh', async () => {
+      const { views, overlayOf } = await open(rec('B', { values: { [vector]: [1] } }), rec('V', { base: 'B', unset: [vector] }));
+      await views.rename('V', 'Renamed');
+      views.select('V');
+      views.edit({ ordering: byPlays });
+      await views.save();
+      expect(views.get().unreadable.V).toBeUndefined();
+      await views.refresh();
+      expect(views.get()).toMatchObject({ activeId: 'V', modified: false });
+      expect((await overlayOf('V')).unset).toContain(vector);
+    });
+
+    it('what rests on a clear this version cannot write is not linked to, nor saved over, the view below it', async () => {
+      const { views } = await open(rec('B', { values: { [vector]: [1] } }), rec('mine', { base: 'B', scope: 'personal', values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [vector] }));
+      views.select('mine');
+      const link = decodeViewUrlState(encodeViewUrlState(views.toUrlState()));
+      expect(link!.view).toBe(ALL_VIEW_ID);
+      expect(views.fromUrlState(link)).toBe(true);
+      expect(views.get().draft.membership).toEqual(jazzRule);
+      views.select('mine');
+      await expect(views.saveAs('Over', { base: 'B' })).rejects.toThrow(/membership of 'B' cannot be read/);
+    });
+
+    it('refresh stays on a view whose unreadable filter a link replaced, and it can be saved as a personal view', async () => {
+      const { views, overlayOf } = await open(unreadableJazz);
+      expect(views.fromUrlState({ view: 'j4', changes: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } } as never)).toBe(true);
+      await views.refresh();
+      expect(views.get()).toMatchObject({ activeId: 'j4', modified: true });
+      expect(views.get().draft.membership).toEqual(jazzRule);
+      views.edit({ ordering: byPlays });
+      views.revert();
+      expect(views.get().draft.membership).toEqual(jazzRule);
+      const mine = await views.saveAs('Mine');
+      expect((await overlayOf(mine.id)).values['membership.rule.filter']).toEqual(jazzRule.rule.filter);
+      expect(views.get()).toMatchObject({ activeId: mine.id, modified: false });
+      expect(views.get().unreadable[mine.id]).toBeUndefined();
+    });
+
+    it('refresh goes to "All" when the changes replace only some of what cannot be read', async () => {
+      const { storage, views } = await open(unreadableJazz);
+      views.fromUrlState({ view: 'j4', changes: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: [] } } as never);
+      await storage.update('j4', { version: 2, overlay: { values: { 'membership.rule.filter': badFilter, [vector]: [1] }, unset: [] } } as never);
+      await views.refresh();
+      expect(views.get().activeId).toBe(ALL_VIEW_ID);
+      expect(views.get().draft.membership).toEqual(jazzRule);
+    });
+
+    it('an unreadable ordering changed by hand and set back is no change; one a link set stays', async () => {
+      const { views, overlayOf } = await open(rec('S', { values: { ordering: { kind: 'shuffle' } } }));
+      views.select('S');
+      const shown = views.get().draft.ordering;
+      views.edit({ ordering: byPlays });
+      expect(views.get().modified).toBe(true);
+      views.edit({ presentation: { ...views.get().draft.presentation, density: 'compact' } } as never);
+      views.edit({ ordering: shown });
+      expect(Object.keys(views.get().changes.values)).toEqual(['presentation.density']);
+      await views.save();
+      expect((await overlayOf('S')).values.ordering).toEqual({ kind: 'shuffle' });
+
+      expect(views.fromUrlState({ view: 'S', changes: { values: { ordering: shown }, unset: [] } } as never)).toBe(true);
+      views.edit({ ordering: byPlays });
+      views.edit({ ordering: shown });
+      expect(views.get().changes.values.ordering).toEqual(shown);
+      views.revert();
+      views.edit({ ordering: byPlays });
+      views.edit({ ordering: shown });
+      expect(views.get().modified).toBe(false);
+    });
+  });
+
   it('is reported once, however often it is renamed and read again', async () => {
     const seen: unknown[] = [];
     const storage = memory([unreadableJazz]);
