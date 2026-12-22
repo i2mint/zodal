@@ -10,6 +10,8 @@ class NotFoundLike extends Error {
   override name = 'NotFoundLike';
 }
 
+const fineBound = (() => 1).bind(null);
+
 describe('scrubThrown (#184)', () => {
   it('rewrites an error in place, keeping its identity, and leaves a value with no secret untouched', () => {
     const e = new Error(`bad key ${NEEDLE}`);
@@ -1066,6 +1068,19 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
     expect(scrub(clean)).toBe(clean);
   });
 
+  it('a function that only ends like a built-in one is read; a built-in one has no text of its own (#218)', () => {
+    const disguised = eval(`(() => { return '${NEEDLE}' // { [native code]\n})`) as () => string;
+    expect(scrub([disguised])).toEqual([TOO_DEEP]);
+    const native = [Date.now, Map, fineBound];
+    expect(scrubThrown(native, { clean: (t) => t.replaceAll('native', '*'), cleanKey: (t) => t.replaceAll('native', '*') })).toBe(native);
+  });
+
+  it('a thrown function whose source holds a secret is withheld itself, with fields or without (#218)', () => {
+    const leak = () => eval(`(() => '${NEEDLE}')`) as () => string;
+    expect([scrub(leak()), scrub(Object.assign(leak(), { a: 1 }))]).toEqual([TOO_DEEP, TOO_DEEP]);
+    expect(scrub(fineBound)).toBe(fineBound);
+  });
+
   it('a function referenced from many places has its source read once', () => {
     let texts = 0;
     const shared = () => 1;
@@ -1089,9 +1104,11 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
       url = NEEDLE;
       get show() { return (memo ??= () => this.url); }
       get fresh() { return () => this.url; }
+      read() { return this.url; }
+      get onClass() { return ((Client.prototype as any)._read ??= this.read.bind(this)); }
     }
     const { v } = scrub({ v: new Client() }) as any;
-    expect([v.show, v.fresh()]).toEqual([undefined, '[secret]']);
+    expect([v.show, v.onClass, v.fresh()]).toEqual([undefined, undefined, '[secret]']);
   });
 
   it('an accessor that gives a function can be read on a copy made non-extensible, sealed or frozen (#218)', () => {

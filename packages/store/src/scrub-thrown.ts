@@ -20,23 +20,27 @@
  *    made from), it is copied: a real `Error` of the same class, or of the first class past such a
  *    prototype. Any other object is copied, never written: it may be live state the provider uses.
  *
- * **A copy** has the fields that were read as its own and keeps the class; what an accessor gave is
- * a hidden (non-enumerable) field, so the accessor does not run again, unless it gave a function:
- * that one is asked again on the copy, for one bound to it (`undefined` when it throws there, gives
- * anything but a function, or gives the original's again and that is no method of the class: one bound
- * once and kept, or one shared by all, which look the same). It has none of the class's
- * private state, so a method may throw on it. Those a logger calls (`toJSON`, `toString`,
- * `valueOf`, `Symbol.toPrimitive`, Node's `inspect.custom`) are guarded: once the class's own has
- * thrown, a standard one answers (for JSON: the fields that hold no object, so also one the class
- * left out), and a text it returns is cleaned. An object it returns is not, so a class whose method
- * reads a secret kept outside the object (a module's `WeakMap`, a live object it closes over) can
- * show it. Functions that are an object's own fields may close over the original: a copy has none
- * (nor a `ZodError`'s `format`, nor a class's arrow-function fields), except one of a plain object,
- * and those listed in an array or a collection;
- * there, and on an error redefined in place, those a logger calls are replaced. These become a plain object of the
- * values read: a `Request` or `Response`, with all of them listed; a collection class that does not
- * show the cleaned entries; an object whose class holds the text on its prototype. A subclass of
- * `Array`, `Map`, `Set` or a platform class becomes that class.
+ * **A copy** has the fields that were read as its own, keeps the class, and has none of the class's
+ * private state, so a method may throw on it.
+ *
+ * - What an accessor gave is a hidden (non-enumerable) field, so the accessor does not run again,
+ *   unless it gave a function: that one is asked again on the copy, for one bound to it. The answer
+ *   is `undefined` when the accessor throws there, or gives anything but a function, a function whose
+ *   source holds a secret, or the original's again and that is no method of the class: one bound once
+ *   and kept, or one shared by all, which look the same.
+ * - The methods a logger calls (`toJSON`, `toString`, `valueOf`, `Symbol.toPrimitive`, Node's
+ *   `inspect.custom`) are guarded: once the class's own has thrown, a standard one answers (for
+ *   JSON: the fields that hold no object, so also one the class left out), and a text it returns is
+ *   cleaned. An object it returns is not, so a class whose method reads a secret kept outside the
+ *   object (a module's `WeakMap`, a live object it closes over) can show it.
+ * - Functions that are an object's own fields may close over the original: a copy has none (nor a
+ *   `ZodError`'s `format`, nor a class's arrow-function fields), except one of a plain object, and
+ *   those listed in an array or a collection; there, and on an error redefined in place, those a
+ *   logger calls are replaced.
+ * - These become a plain object of the values read: a `Request` or `Response`, with all of them
+ *   listed; a collection class that does not show the cleaned entries; an object whose class holds
+ *   the text on its prototype. A subclass of `Array`, `Map`, `Set` or a platform class becomes that
+ *   class.
  *
  * **Reading runs the accessors a class defines**, which may do anything: so not those of live
  * input or output (an emitter: a socket, a stream, a database client), of a function, of what only
@@ -54,14 +58,22 @@
  * **Not looked at**, passed on in a value with nothing to scrub, and withheld in any other: past
  * {@link MAX_FRESH} in a row, the objects an accessor makes anew at each read
  * (`path.parent.parent...`); a DOM node that only functions or a class's internals lead to; what a
- * function leads to and no ordinary field does, past `maxObjects`. **Never looked at**: the content of buffers, typed arrays and
- * blobs, `Date`, `RegExp`, `Promise`, iterators, the weak collections, a boxed string of another
- * realm, a symbol that is itself a value, the accessors named above, what a function of an object
- * used as a prototype (`Object.create(client)`) closes over, what a function
- * closes over or is bound to, whether it is kept or an accessor gives it on the copy (calling it may
- * give a secret), the `prototype` of a function, the class of an object (its name and source, its
- * methods and theirs), a thrown value that is itself a function with no fields, and private state that no
- * field, accessor or entry shows (also when a method, such as `toJSON`, shows it).
+ * function leads to and no ordinary field does, past `maxObjects`.
+ *
+ * **Never looked at**:
+ *
+ * - the content of buffers, typed arrays and blobs, `Date`, `RegExp`, `Promise`, iterators, the weak
+ *   collections, a boxed string of another realm, a symbol that is itself a value, and the accessors
+ *   named above;
+ * - what a function closes over or is bound to, whether it is kept or an accessor gives it on the
+ *   copy (calling it may give a secret), its `prototype`, and a static field of it named `caller`,
+ *   `arguments` or `length`, or a `name` that is no text;
+ * - the functions of an object used as a prototype (`Object.create(client)`): their source, their
+ *   fields, what they close over;
+ * - the class of an object: its name and source, its methods and theirs, a function an accessor
+ *   bound once and hid there as a method is;
+ * - private state that no field, accessor or entry shows (also when a method, such as `toJSON`,
+ *   shows it).
  */
 
 /** What replaces an object that is not passed on (unread past `maxObjects`, or that cannot be inspected or copied). */
@@ -99,7 +111,8 @@ const FUNCTION_KEYS = new Set<PropertyKey>(['length', 'name', 'prototype', 'argu
 const sourceOf = (f: object): string => {
   try {
     const source = Function.prototype.toString.call(f);
-    return /\{\s*\[native code\]\s*\}\s*$/.test(source.slice(-40)) ? '' : source; // a built-in or a bound one: no text of its own
+    // A built-in or a bound one has no text of its own. The whole text is matched: a comment may end like one.
+    return /^[^{]*\{\s*\[native code\]\s*\}\s*$/.test(source) ? '' : source;
   } catch {
     return ''; // a Proxy, in some engines
   }
@@ -533,6 +546,16 @@ export function scrubThrown(
   };
 
   const rootKind = kindOf(value);
+  const dirtySources = new Map<object, boolean>(); // one function may be referenced from many places
+  const hasDirtySource = (f: object): boolean => {
+    let dirty = dirtySources.get(f);
+    if (dirty === undefined) {
+      const source = sourceOf(f);
+      dirtySources.set(f, (dirty = cleanKey(source) !== source));
+    }
+    return dirty;
+  };
+  if (typeof value === 'function' && hasDirtySource(value)) return TOO_DEEP;
   if (rootKind === undefined) return value;
   if (rootKind === 'dom' || rootKind === 'opaque') throw new TypeError('scrubThrown: the value cannot be inspected');
 
@@ -564,15 +587,6 @@ export function scrubThrown(
         r.dirty = r.atom.dirty;
       }
     }
-  };
-  const dirtySources = new Map<object, boolean>(); // one function may be referenced from many places
-  const hasDirtySource = (f: object): boolean => {
-    let dirty = dirtySources.get(f);
-    if (dirty === undefined) {
-      const source = sourceOf(f);
-      dirtySources.set(f, (dirty = cleanKey(source) !== source));
-    }
-    return dirty;
   };
   /** The cleaned key of a field, when it differs. */
   const renamed = (r: Read, key: PropertyKey | undefined): PropertyKey | undefined => {
@@ -716,7 +730,8 @@ export function scrubThrown(
     /** Is the original's own function one the copy has anyway, as a method (`get all() { return this.list }`)? */
     const isMethod = (f: unknown): boolean => {
       for (let p = Object.getPrototypeOf(copy); p; p = Object.getPrototypeOf(p)) {
-        if (Reflect.ownKeys(p).some((k) => Reflect.getOwnPropertyDescriptor(p, k)?.value === f)) return true;
+        const isOne = (d: PropertyDescriptor | undefined) => d?.value === f && !d?.enumerable; // an enumerable one was assigned there later
+        if (Reflect.ownKeys(p).some((k) => isOne(Reflect.getOwnPropertyDescriptor(p, k)))) return true;
       }
       return false;
     };
