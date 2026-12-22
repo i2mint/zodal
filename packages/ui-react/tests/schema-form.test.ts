@@ -421,6 +421,39 @@ describe('SchemaForm', () => {
       await page.unmount();
     });
 
+    it('a control that hands the focus to one inside it still holds it; the user pressing a key or the pointer there does not', async () => {
+      for (const inShadow of [false, true]) {
+        for (const acts of [false, true]) {
+          const host = document.createElement('div');
+          document.body.append(host);
+          const root = inShadow ? host.attachShadow({ mode: 'open' }) : host;
+          const el = document.createElement('div');
+          root.append(el);
+          const radios = createElement('div', { tabIndex: 0, id: 'group' }, createElement('input', { id: 'option', tabIndex: -1 }));
+          const Input = ({ config }: { config: { name: string } }) => (config.name === 'count' ? radios : createElement('input', { id: config.name }));
+          const form = createRoot(el);
+          const render = (errors: Record<string, string>) =>
+            act(async () => form.render(createElement('form', null, createElement(SchemaForm, { collection, value: {}, onChange: () => {}, registry: createRendererRegistry<ComponentType<any>>(), fallback: Input as ComponentType<any>, errors }))));
+          const focusedId = () => (inShadow ? host.shadowRoot! : document).activeElement?.id;
+          await render({});
+          await act(async () => {
+            el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+            await new Promise((done) => setTimeout(done, 5));
+          });
+          await render({ count: 'Pick one' });
+          expect(focusedId()).toBe('group');
+          const option = el.querySelector<HTMLElement>('#option')!;
+          if (acts) option.dispatchEvent(new Event('pointerdown', { bubbles: true, composed: true }));
+          option.focus();
+          await render({ count: 'Pick one' });
+          await render({ name: 'Required' });
+          expect(focusedId(), `shadow ${inShadow}, user ${acts}`).toBe(acts ? 'option' : 'name');
+          await act(async () => form.unmount());
+          host.remove();
+        }
+      }
+    });
+
     it('sections of one form know of each other\'s edits', async () => {
       let next: Errors = { name: 'Required' };
       const seen: (string | null)[] = [];
@@ -499,6 +532,8 @@ describe('SchemaForm', () => {
         ['<button id="pick">Pick</button><input id="text">', 'text'],
         ['<input tabindex="-1" id="inner"><button id="outer">Pick</button>', 'outer'],
         ['<div tabindex="-1" id="only"></div>', 'only'],
+        ['<button>Help</button><button tabindex="0" aria-haspopup="listbox" id="list"></button>', 'list'],
+        ['<button>Help</button><button tabindex="0" role="slider" id="slider"></button>', 'slider'],
         ['<input aria-invalid="true" aria-hidden="true" id="native"><button id="shown">Pick</button>', 'shown'],
       ]) {
         root.innerHTML = `<div data-field="c" data-invalid>${inside}</div>`;

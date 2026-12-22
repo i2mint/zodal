@@ -180,7 +180,7 @@ const CONTROLS = [
   ':is(input, select, textarea, [tabindex]:not(button, [contenteditable])):not([aria-hidden="true"], [tabindex="-1"])',
   '[contenteditable]:not([contenteditable="false"], [aria-hidden="true"])',
   '[contenteditable="false"][tabindex]:not([aria-hidden="true"], [tabindex="-1"])', // a read-only editor, after a chip's own editor
-  'button:is([role="radio"], [role="combobox"], [role="checkbox"], [role="switch"]):not([aria-hidden="true"], [tabindex="-1"])',
+  'button:is([role="radio"], [role="combobox"], [role="checkbox"], [role="switch"], [role="option"], [role="slider"], [role="spinbutton"], [aria-haspopup="listbox"]):not([aria-hidden="true"], [tabindex="-1"])',
   'button:not([aria-hidden="true"], [tabindex="-1"])',
   '[tabindex="-1"]:not([aria-hidden="true"])',
 ];
@@ -361,6 +361,8 @@ interface SubmitFocus {
   control: HTMLElement | null;
   /** The element that then had the focus: the control, or one inside it. */
   placed: Element | null;
+  /** The user pressed something since: a focus that moves is theirs. */
+  acted: boolean;
   /** The focus is being moved here, not by the user. */
   placing: boolean;
   /** How many `SchemaForm`s the form has now. */
@@ -380,6 +382,11 @@ function isWithin(control: Element, node: Node | null): boolean {
   return false;
 }
 
+/** What a person does to move the focus. */
+const USER_ACTS = ['pointerdown', 'keydown'] as const;
+/** Did the control that was given the focus hand it to one inside it, rather than the user move it there? */
+const isHandedOn = ({ control, acted }: SubmitFocus, active: Element | null): boolean => !acted && !!control && isWithin(control, active);
+
 /**
  * Focus the first invalid control after a submit that ends with errors. The listener is on the
  * `<form>`, this one or the host's around the fields.
@@ -398,7 +405,7 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
   const formOf = useCallback((): { form: HTMLElement; state: SubmitFocus } | undefined => {
     const form = rootRef.current?.closest('form');
     if (!form) return undefined;
-    const state = submitFocus.get(form) ?? { awaiting: false, edited: new Set<string>(), control: null, placed: null, placing: false, mounted: 0 };
+    const state = submitFocus.get(form) ?? { awaiting: false, edited: new Set<string>(), control: null, placed: null, acted: false, placing: false, mounted: 0 };
     submitFocus.set(form, state);
     return { form, state };
   }, []);
@@ -407,8 +414,7 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
     const { form, state } = formOf() ?? {};
     if (!form || !state?.awaiting) return;
     const active = focused(form);
-    // A control may take the focus itself, then hand it to one inside it.
-    if (state.control && state.placed === state.control && isWithin(state.control, active)) state.placed = active;
+    if (isHandedOn(state, active)) state.placed = active;
     if (state.placed && active && active !== form.ownerDocument.body && active !== state.placed) {
       state.awaiting = false; // the user moved on where no `focusin` is seen: inside a shadow root, into an iframe
       return;
@@ -418,7 +424,7 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
     // From the form, so that two sections of one form agree on which control is first.
     state.placing = true;
     const control = focusFirstInvalid(form, { skip: isStale });
-    if (control) [state.control, state.placed] = [control, focused(form)];
+    if (control) [state.control, state.placed, state.acted] = [control, focused(form), false];
     state.placing = false;
   }, [formOf]);
 
@@ -443,11 +449,16 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
     // Typing anywhere in the form ends the wait: errors that come of it never take the focus.
     const onInput = (): void => void (state.awaiting = false);
     const onFocus = (): void => {
-      if (state.placed && !state.placing) state.awaiting = false; // the user moved on
+      if (!state.placed || state.placing) return;
+      const active = focused(form);
+      if (isHandedOn(state, active)) state.placed = active;
+      else state.awaiting = false; // the user moved on
     };
+    const onAct = (): void => void (state.acted = true);
     const doc = form.ownerDocument;
     state.mounted++;
     doc.addEventListener('focusin', onFocus);
+    for (const type of USER_ACTS) doc.addEventListener(type, onAct, true);
     form.addEventListener('submit', onSubmit);
     form.addEventListener('input', onInput);
     return () => {
@@ -457,6 +468,7 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
         state.edited.clear();
       }
       doc.removeEventListener('focusin', onFocus);
+      for (const type of USER_ACTS) doc.removeEventListener(type, onAct, true);
       form.removeEventListener('submit', onSubmit);
       form.removeEventListener('input', onInput);
     };
