@@ -58,6 +58,27 @@ swipeActions(scheme, [], 'trailing').map(a => a.name);  // ['More', 'Done', 'Arc
 
 The gesture is a pure state machine (`swipeStart`, `swipeMove`, `swipeEnd`, `DEFAULT_SWIPE_SETTINGS`): a renderer feeds it pointer positions and draws the offset it returns. `@zodal/ui-vanilla` has the DOM renderer. Swipe is a shortcut: a renderer must also give every row a visible menu. Decision and research: [ADR 0003](https://github.com/i2mint/zodal/blob/main/docs/adr/0003-labelled-rows-and-swipe-actions.md).
 
+## A month of dated items: `monthGrid` in `@zodal/ui/logic`
+
+Lays out items with a start and an optional end in the week rows of a month, as plain data for any renderer. No date library: a day is a `YYYY-MM-DD` string, ends are inclusive.
+
+```typescript
+import { dayOf, monthGrid, monthLabel, weekdayLabels } from '@zodal/ui/logic';
+
+const grid = monthGrid(events, {
+  month: '2026-12',
+  datesOf: (e) => ({ start: e.from, end: e.to, approximate: e.tentative }),
+  maxDays: 60, // leave out what lasts longer
+});
+monthLabel(grid.month, 'en-US');  // 'December 2026'
+weekdayLabels('en-US');           // ['Mon', 'Tue', ...]
+grid.weeks[0].bars;               // { item, lane, column, span, continuesBefore, continuesAfter, approximate }
+grid.weeks[0].days[2].hidden;     // the items behind that day's "+n" (more than maxLanes, 3 by default)
+grid.leftOut;                     // { undated, long, invalid }: say so beside the grid
+```
+
+For a timestamp or a `Date`, `dayOf(value, timeZone)` gives its day. Draw an `approximate` bar so that it differs by more than its colour.
+
 ## What's Inside
 
 - **Generators** -- `toColumnDefs()`, `toFormConfig()`, `toFilterConfig()` (headless, framework-agnostic)
