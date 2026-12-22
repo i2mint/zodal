@@ -175,6 +175,32 @@ describe('withTrash: reading many ids (#183)', () => {
     }
   });
 
+  it('a store that answers with trashed items too gives none a new mark, and none is edited', async () => {
+    const drops: ((params: GetListParams) => GetListParams)[] = [
+      (params) => ({ ...params, filter: (params.filter as { and?: FilterExpression<any>[] })?.and?.find((f) => (f as { operator?: string }).operator === 'in') ?? params.filter }), // no `isNull`
+      ({ filter: _, ...params }) => params, // no filter at all
+    ];
+    for (const drop of drops) {
+      const { base, store } = counting({ serverFilter: true });
+      await base.update('s1', { deletedAt: 'before' });
+      const songs = withTrash({ ...store, getList: (params) => store.getList(drop(params)) }, { stamp: () => 'now' });
+      await songs.updateMany(['s1', 's2'], { genre: 'new' });
+      expect((await base.getOne('s1')).genre).not.toBe('new');
+      expect((await base.getOne('s2')).genre).toBe('new');
+      expect(await songs.moveToTrash(['s1', 's2'])).toEqual(['s2']);
+      await songs.deleteMany(['s1', 's3']);
+      expect((await base.getOne('s1')).deletedAt).toBe('before');
+      expect((await base.getOne('s3')).deletedAt).toBe('now');
+    }
+  });
+
+  it('a store that cannot say what it filters on is read by id', async () => {
+    const { store, reads } = counting({ serverFilter: true });
+    const songs = withTrash({ ...store, getCapabilities: () => { throw new Error('offline'); } });
+    expect(await songs.moveToTrash(['s1', 's2'])).toEqual(['s1', 's2']);
+    expect(reads).toMatchObject({ one: 2, list: 0 });
+  });
+
   it('a list that still shows an old mark, or shows none, neither skips an item nor marks it twice', async () => {
     const { base, store } = counting({ serverFilter: true });
     const songs = withTrash(store, { stamp: () => 'now' });

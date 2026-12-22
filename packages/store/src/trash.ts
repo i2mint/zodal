@@ -180,6 +180,8 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     const byQuery = ids.length > 1 && queriesLive()
       ? await getManyByField<T>({ getList: scoped(live) }, idField!, ids).catch(() => new Map<string, T>())
       : new Map<string, T>();
+    // A store that skips an operator it does not know, or keeps the mark under another name, gives trashed ones too.
+    for (const [id, item] of byQuery) if (markOf(item) != null) byQuery.delete(id);
     const byOne = await fetchByIds(provider, [...new Set(ids)].filter((id) => !byQuery.has(String(id))), { concurrency });
     return ids.filter((id) => {
       if (byQuery.has(String(id))) return true;
