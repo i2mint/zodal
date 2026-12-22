@@ -82,14 +82,10 @@ export interface MonthGrid<T> {
   };
 }
 
-/** When an item takes place: needed unless the items themselves have `start`, `end` and `approximate`. */
-type DatesOf<T> = 'start' extends keyof T
-  ? [T] extends [ItemDates]
-    ? { datesOf?: (item: T) => ItemDates }
-    : { datesOf: (item: T) => ItemDates }
-  : { datesOf: (item: T) => ItemDates };
-
-export type MonthGridOptions<T> = MonthGridSettings & DatesOf<T>;
+export interface MonthGridOptions<T> extends MonthGridSettings {
+  /** When an item takes place. Needed unless the items themselves have `start`, `end` and `approximate`. */
+  datesOf: (item: T) => ItemDates;
+}
 
 export interface MonthGridSettings {
   /** The month to show, `YYYY-MM`. */
@@ -163,8 +159,8 @@ const zoneFormat = (timeZone: string): Intl.DateTimeFormat => {
   return format;
 };
 
-/** `YYYY-MM-DDTHH:MM...`, and its zone when it names one. */
-const DATE_TIME = /^(\d{4}-\d{2}-\d{2})[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$/i;
+/** The day, the time to the second, and the zone when one is named (`Z`, `+09:00`, `+0900`, `+09`). */
+const DATE_TIME = /^(\d{4}-\d{2}-\d{2})[T ]((?:[01]\d|2[0-3]):[0-5]\d)(:[0-5]\d)?(?:[.,]\d+)?\s*(?:(Z)|([+-]\d{2}):?(\d{2})?)?$/i;
 
 /**
  * The day an instant falls on in `timeZone` (default: the browser's). A string is an ISO day, or an
@@ -173,13 +169,14 @@ const DATE_TIME = /^(\d{4}-\d{2}-\d{2})[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?\s*
  */
 export function dayOf(value: Date | number | string | null | undefined, timeZone?: string): Day | undefined {
   if (value === null || value === undefined) return undefined;
+  let instant: Date | number | string = value;
   if (typeof value === 'string') {
-    if (isDay(value)) return value;
-    const [, day, zone] = DATE_TIME.exec(value) ?? [];
-    if (!day || !isDay(day)) return undefined;
-    if (!zone) return day;
+    const [, day = value, time, seconds = ':00', utc, hours, minutes = '00'] = DATE_TIME.exec(value) ?? [];
+    if (!isDay(day) || day < '0001') return undefined;
+    if (!utc && !hours) return day;
+    instant = `${day}T${time}${seconds}${utc ? 'Z' : `${hours}:${minutes}`}`; // the one form every engine reads
   }
-  const at = new Date(typeof value === 'string' ? value.replace(' ', 'T').replace(',', '.') : value);
+  const at = new Date(instant);
   if (Number.isNaN(at.getTime())) return undefined;
   let [year, month, date] = [at.getFullYear(), at.getMonth() + 1, at.getDate()];
   if (timeZone !== undefined) {
@@ -227,7 +224,9 @@ const weekdayOf = (n: number): number => (((n + 4) % DAYS_PER_WEEK) + DAYS_PER_W
  *   for (const bar of week.bars) draw(bar.item, { row: bar.lane, column: bar.column, span: bar.span });
  * ```
  */
-export function monthGrid<T>(items: readonly T[], options: MonthGridOptions<T>): MonthGrid<T> {
+export function monthGrid<T extends ItemDates>(items: readonly T[], options: MonthGridSettings & Partial<MonthGridOptions<T>>): MonthGrid<T>;
+export function monthGrid<T>(items: readonly T[], options: MonthGridOptions<T>): MonthGrid<T>;
+export function monthGrid<T>(items: readonly T[], options: MonthGridSettings & Partial<MonthGridOptions<T>>): MonthGrid<T> {
   const { month, weekStartsOn = 1, today = dayOf(Date.now()), maxLanes = DEFAULT_MAX_LANES, maxDays = Infinity } = options;
   const datesOf = options.datesOf ?? ((item: T) => item as ItemDates);
   if (!(maxLanes >= 0)) throw new RangeError(`maxLanes must be >= 0, got ${maxLanes}`);

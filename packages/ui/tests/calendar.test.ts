@@ -48,12 +48,15 @@ describe('days', () => {
     expect(dayOf('2026-12-22', 'America/Los_Angeles')).toBe('2026-12-22');
     expect(dayOf('2026-12-22 23:30:00+09:00', 'UTC')).toBe('2026-12-22');
     expect(dayOf('2026-12-22T00:30', 'America/Los_Angeles')).toBe('2026-12-22'); // no zone named: the day it says
+    // A zone of hours only (PostgreSQL's), a space before the zone, long fractions, lower case.
+    for (const text of ['2026-12-22 01:00:00+09', '2026-12-22T01:00:00 +0900', '2026-12-22 01:00:00.123456 +09:00', '2026-12-21t16:00:00z', '2026-12-21T16:00 Z'])
+      expect([dayOf(text, 'UTC'), dayOf(text, 'Asia/Tokyo')], text).toEqual(['2026-12-21', '2026-12-22']);
     const local = new Date(2026, 11, 22, 23, 59);
     expect([dayOf(local), dayOf(local.getTime())]).toEqual(['2026-12-22', '2026-12-22']);
   });
 
   it('dayOf gives no day for what is no date', () => {
-    for (const no of [null, undefined, '', 'soon', '5', 'item 12', '2026-02-30', '2026-04-31T10:00Z', '2026-12-22T99:99Z', NaN, new Date(NaN), new Date(-63_549_403_200_000), 9e15])
+    for (const no of [null, undefined, '', 'soon', '5', 'item 12', '2026-02-30', '2026-04-31T10:00Z', '2026-12-22T99:99Z', '2026-12-22T99:99', '2026-12-22T10:61', '2026-12-22T10:00+99:00', '0000-05-01', NaN, new Date(NaN), new Date(-63_549_403_200_000), 9e15])
       expect(dayOf(no as never, 'UTC'), String(no)).toBeUndefined();
     expect(dayOf(new Date('0044-03-15T00:00Z'), 'UTC')).toBe('0044-03-15');
   });
@@ -168,6 +171,8 @@ describe('monthGrid', () => {
   it('reads the dates through datesOf, and refuses what is no month', () => {
     const grid = monthGrid([{ due: '2026-12-22T23:30:00Z' }], { month: '2026-12', today: TODAY, datesOf: (t) => ({ start: dayOf(t.due, 'Asia/Tokyo') }) });
     expect(grid.weeks[3]!.bars).toMatchObject([{ column: 2, span: 1 }]);
+    const generic = <T extends ItemDates>(items: T[]) => monthGrid(items, { month: '2026-12' }); // as a component would
+    expect(generic([{ start: '2026-12-01' }]).weeks).toHaveLength(5);
     // @ts-expect-error items with no `start` of their own need `datesOf`
     expect(monthGrid([{ from: '2026-12-01' }], { month: '2026-12' }).leftOut.undated).toHaveLength(1);
     // @ts-expect-error nor is a `Date` a day
