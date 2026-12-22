@@ -127,9 +127,9 @@ export interface ItemKeys {
   /** The item with this key is gone for good. */
   forget: (key: string) => void;
   /** The item with the key `from` has the key `to` now: the provider gave it another id. */
-  rename: (from: string, to: string) => void;
+  rename?: (from: string, to: string) => void;
   /** What the host names now (its selection): whether a key was in it, asked later. */
-  remember: () => (key: string) => boolean;
+  remember?: () => (key: string) => boolean;
 }
 
 /** Build the mutation runner over a state holder and a provider. */
@@ -139,7 +139,7 @@ export function createMutations<T extends Record<string, any>>(
   set: (fn: (s: State<T>) => Partial<State<T>> | State<T>) => void,
   options: MutationOptions = {},
   /** How the host names items, when it keeps their names (a selection), and what to call when one is gone for good. */
-  { keyOf, forget, rename, remember }: ItemKeys = { keyOf: () => undefined, forget: () => {}, rename: () => {}, remember: () => () => false },
+  { keyOf, forget, rename = () => {}, remember = () => () => false }: ItemKeys = { keyOf: () => undefined, forget: () => {} },
 ): Mutations<T> {
   const {
     mode: defaultMode = 'pessimistic',
@@ -247,10 +247,13 @@ export function createMutations<T extends Record<string, any>>(
     const named = local && spec.kind === 'create' ? remember() : () => false;
     const deletedBefore = deletedKeys.length;
     const wasNamed = (key: string) => named(key) && !deletedKeys.includes(key, deletedBefore);
+    let made = false;
+    /** The key of the row this create made, as it is now (it may have been renamed), or as it was if the list shows another page. */
+    const madeKey = (): string | undefined => (spec.isOwn?.() ? keyNow(spec.itemId) : made ? noted.get(id)?.key : undefined);
     /** Take the local effect back; the item of a create that came to nothing leaves the selection too. */
     const takeBack = () => {
       overlays.delete(id);
-      const key = spec.isOwn?.() ? keyNow(spec.itemId) : undefined; // as it is now: it may have been renamed
+      const key = madeKey();
       spec.rollback();
       if (key !== undefined && !wasNamed(key)) forget(key);
     };
@@ -273,7 +276,7 @@ export function createMutations<T extends Record<string, any>>(
       try {
         const r = await spec.send();
         overlays.delete(id);
-        const from = local && spec.isOwn?.() ? keyNow(spec.itemId) : undefined;
+        const from = local ? madeKey() : undefined;
         spec.answer(r);
         const storedId = from === undefined ? spec.itemId : idOf(r as unknown as T);
         // Only for another id: with a key of its own, an answer may show a value that a later change replaces.
@@ -295,6 +298,7 @@ export function createMutations<T extends Record<string, any>>(
     if (local) {
       overlays.set(id, spec.overlay);
       edit(spec.overlay);
+      made = spec.isOwn?.() ?? false;
     }
     const key = spec.key ?? (spec.kind === 'create' ? keyOf(spec.itemId) : undefined);
     if (key !== undefined) noted.set(id, { itemId: spec.itemId, key });
@@ -326,7 +330,8 @@ export function createMutations<T extends Record<string, any>>(
     };
     start();
     // The open create that made the row this is asked of, if one did: undoing it takes this back too.
-    const madeBy = [...windows].reverse().find(([, w]) => w.itemId === spec.itemId && w.isOwn?.())?.[0];
+    // Another create is asked of no row.
+    const madeBy = spec.isOwn ? undefined : [...windows].reverse().find(([, w]) => w.itemId === spec.itemId && w.isOwn?.())?.[0];
     windows.set(id, {
       itemId: spec.itemId,
       ...(spec.isOwn ? { isOwn: spec.isOwn } : {}),

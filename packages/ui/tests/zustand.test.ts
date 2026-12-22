@@ -491,6 +491,40 @@ describe('createZustandStoreSlice: selection', () => {
       expect(await inner.getOne('2')).toEqual(old);
     });
 
+    it('a tick on a new row follows it, though the page now shows another item with that id', async () => {
+      for (const outcome of ['undone', 'refused', 'stored'] as const) {
+        const { provider, seen, state } = await make('undoable');
+        if (outcome === 'refused') provider.create = async () => { throw new Error('exists'); };
+        state().setPagination({ pageIndex: 0, pageSize: 1 });
+        await state().fetchData!();
+        const created = state().createItem!({ ...item, id: '2' }).catch(() => {});
+        state().toggleSelected('2');
+        state().setPagination({ pageIndex: 1, pageSize: 1 });
+        await state().fetchData!();
+        expect(state().items.map((x) => x.id)).toEqual(['2']);
+        if (outcome === 'undone') seen[0].undo();
+        else await state().flushMutations!();
+        await created;
+        expect(state().selection).toEqual(outcome === 'stored' ? ids('stored-1') : ids());
+      }
+    });
+
+    it('undoing a create leaves another create of the same id, with what was asked of it', async () => {
+      const { provider, seen, state } = await make('undoable');
+      const sent: string[] = [];
+      for (const kind of ['create', 'update', 'delete'] as const) {
+        const send = provider[kind] as (...args: unknown[]) => Promise<never>;
+        (provider as any)[kind] = (...args: unknown[]) => { sent.push(kind); return send(...args); };
+      }
+      void state().createItem!({ ...item, id: '9' });
+      void state().deleteItem!('9').catch(() => {});
+      void state().createItem!({ ...item, id: '9' });
+      void state().updateItem!('9', { name: 'Edited' }).catch(() => {});
+      seen[0].undo();
+      await state().flushMutations!().catch(() => {});
+      expect(sent).toEqual(['create', 'update']);
+    });
+
     it('undoing a create that made no row leaves what is asked of the row that was there', async () => {
       const { inner, provider, seen, state } = await make('undoable');
       provider.update = inner.update;
