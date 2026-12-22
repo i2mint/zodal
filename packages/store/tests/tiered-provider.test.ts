@@ -281,3 +281,24 @@ describe('batched list admission (#122)', () => {
     expect((await ranked.cached())[0]!.id).toBe('s2');
   });
 });
+
+describe('a write the cold tier refuses', () => {
+  const refused = () => Object.assign(new Error('no such title'), { status: 422 });
+  it('keeps the copy, its pin and the error, also when the item cannot be read again', async () => {
+    for (const readable of [true, false]) {
+      let failing = false;
+      const songs = createInMemoryProvider<Song>([{ id: 's1', title: 'One' } as Song]);
+      const cold: DataProvider<Song> = {
+        ...songs,
+        update: () => ((failing = !readable), Promise.reject(refused())),
+        getOne: (id) => (failing ? Promise.reject(Object.assign(new Error('down'), { status: 503 })) : songs.getOne(id)),
+      };
+      const residency = createInMemoryProvider<ResidencyRecord>([{ id: 's1', at: 0, pinned: true }]);
+      const tier = createTieredProvider<Song>({ hot: createInMemoryProvider<Song>([]), cold, residency });
+      await tier.getOne('s1');
+      await expect(tier.update('s1', { title: '' } as Partial<Song>)).rejects.toMatchObject({ status: 422 });
+      expect((await tier.cached()).map((s) => s.title)).toEqual(['One']);
+      expect(await residency.getOne('s1')).toMatchObject({ pinned: true });
+    }
+  });
+});
