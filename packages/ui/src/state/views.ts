@@ -336,7 +336,10 @@ export interface ViewStore {
   revert(): void;
   /** Write the changes into the active view. Refused for a system view, and when the stored view is stale. */
   save(): Promise<View>;
-  /** Save the draft as a new view, and show it. */
+  /**
+   * Save the draft as a new view, and show it; unless the view it rests on was rewritten meanwhile with
+   * a filter this version cannot read: then what was shown stays, as changes over "All".
+   */
   saveAs(name: string, options?: SaveAsOptions): Promise<View>;
   rename(id: string, name: string): Promise<View>;
   setPinned(id: string, pinned: boolean): Promise<View>;
