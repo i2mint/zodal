@@ -509,7 +509,7 @@ function scrubProviderErrors<P extends object>(provider: P, needles: readonly st
   const keep = needles ? undefined : isErrorType;
   const scrub = (thrown: unknown): unknown => {
     try {
-      return scrubThrown(thrown, { clean, keep });
+      return scrubThrown(thrown, { clean, keep, cleanKey: needles ? clean : undefined });
     } catch {
       return new Error(WITHHELD); // a value that defeats the scrub is not passed on
     }

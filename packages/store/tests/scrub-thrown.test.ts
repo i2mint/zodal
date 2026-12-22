@@ -1,10 +1,11 @@
 import { inspect } from 'node:util';
+import { runInNewContext } from 'node:vm';
 import { describe, it, expect, vi } from 'vitest';
 import { scrubThrown, TOO_DEEP } from '../src/scrub-thrown.js';
 
 const NEEDLE = 'made-up-needle-42';
 const clean = (text: string) => text.split(NEEDLE).join('[secret]');
-const scrub = (v: unknown, maxObjects?: number) => scrubThrown(v, { clean, maxObjects });
+const scrub = (v: unknown, maxObjects?: number) => scrubThrown(v, { clean, cleanKey: clean, maxObjects });
 class NotFoundLike extends Error {
   override name = 'NotFoundLike';
 }
@@ -369,11 +370,12 @@ describe('scrubThrown: values no own field shows (#195)', () => {
     const K = 20;
     const F = 200;
     let writes = 0;
-    const parent: any = new Error('parent');
-    for (let n = 0; n < F; n++) {
-      let v = NEEDLE;
-      Object.defineProperty(parent, `f${n}`, { get: () => v, set: (x) => { writes++; v = x; }, enumerable: true, configurable: true });
-    }
+    const defineProperty = (t: object, key: PropertyKey, d: PropertyDescriptor) => {
+      if (/^f\d/.test(String(key)) && d.value === '[secret]') writes++;
+      return Reflect.defineProperty(t, key, d);
+    };
+    const parent: any = new Proxy(new Error('parent'), { defineProperty });
+    for (let n = 0; n < F; n++) parent[`f${n}`] = NEEDLE;
     for (let k = 0; k < K; k++) {
       let chain = stuck(k);
       for (let n = 0; n < k; n++) chain = Object.defineProperty(new Error('link'), 'cause', { value: chain, writable: false });
@@ -384,6 +386,135 @@ describe('scrubThrown: values no own field shows (#195)', () => {
     let c = out[`child${K - 1}`];
     while (c.cause) c = c.cause;
     expect(c.detail).toBe(`d${K - 1} [secret]`);
+  });
+
+  it('a DOMException keeps its name and can be printed, alone or as a cause', () => {
+    const out = scrub(new DOMException(`m ${NEEDLE}`, 'AbortError')) as DOMException;
+    expect(out).toBeInstanceOf(DOMException);
+    expect([out.name, out.message, out.code]).toEqual(['AbortError', 'm [secret]', 20]);
+    expect(String(out)).toBe('AbortError: m [secret]');
+    expect(shown(out)).not.toContain(NEEDLE);
+    const outer = scrub(new Error('outer', { cause: new DOMException(NEEDLE, 'AbortError') })) as Error;
+    expect(shown(outer)).toContain('AbortError');
+    expect(shown(outer)).not.toContain(NEEDLE);
+  });
+
+  it('an error class made the old way (no `constructor` on its prototype) keeps its class and identity', () => {
+    function Legacy(this: any, m: string) { this.message = m; }
+    Legacy.prototype = Object.create(Error.prototype);
+    Legacy.prototype.isRetryable = () => true;
+    const e = new (Legacy as any)(`m ${NEEDLE}`);
+    const out = scrub(e) as any;
+    expect(out).toBe(e);
+    expect([out.message, out.isRetryable()]).toEqual(['m [secret]', true]);
+  });
+
+  it('never calls a setter: it could write a live object', () => {
+    const live = { url: `https://h/?k=${NEEDLE}` };
+    class Failed extends Error {
+      #request = live;
+      get url() { return this.#request.url; }
+      set url(u) { this.#request.url = u; }
+    }
+    expect((scrub(new Failed('x')) as Failed).url).toBe('https://h/?k=[secret]');
+    expect(live.url).toContain(NEEDLE);
+  });
+
+  it('leaves alone a clean object whose getter makes a new one at each read', () => {
+    class PathLike {
+      #path: string;
+      constructor(path: string) { this.#path = path; }
+      get name() { return this.#path.split('/').pop()!; }
+      get parent() { return new PathLike(this.#path.replace(/\/[^/]*$/, '')); }
+    }
+    const quiet = new PathLike('/a/b');
+    expect(through(quiet)).toBe(quiet);
+    const out = through(new PathLike(`/a/${NEEDLE}`));
+    expect(out.name).toBe('[secret]');
+    expect(shown(out)).not.toContain(NEEDLE);
+  });
+
+  it('files, blobs, and what is set on or added by a subclass of a platform class', async () => {
+    const file = through(new File(['bytes'], `${NEEDLE}.txt`, { type: 'text/plain' })) as File;
+    expect([file.name, file.type, await file.text()]).toEqual(['[secret].txt', 'text/plain', 'bytes']);
+    expect(through(Object.assign(new Blob(['x']), { token: NEEDLE })).token).toBe('[secret]');
+    const quiet = new File(['x'], 'a.txt');
+    expect(through(quiet)).toBe(quiet);
+    const auth = Symbol('auth');
+    for (const made of [new Headers(), new URL('https://h/')]) expect((through(Object.assign(made, { [auth]: NEEDLE })) as any)[auth]).toBe('[secret]');
+    class SignedUrl extends URL {
+      #signature = NEEDLE;
+      get signature() { return this.#signature; }
+    }
+    expect((through(new SignedUrl('https://h/')) as SignedUrl).signature).toBe('[secret]');
+    const form = new FormData();
+    form.append('f', new File(['x'], NEEDLE));
+    expect(through(form).get('f').name).toBe('[secret]');
+  });
+
+  it('a collection class of a library: nested values, and one whose iterator never ends', () => {
+    class Pairs {
+      #list: Iterable<[string, unknown]>;
+      constructor(list: Iterable<[string, unknown]>) { this.#list = list; }
+      get() { return undefined; }
+      append() {}
+      [Symbol.iterator]() { return this.#list[Symbol.iterator](); }
+    }
+    expect(through(new Pairs([['authorization', [NEEDLE]], ['b', 1]]))).toEqual({ authorization: ['[secret]'], b: 1 });
+    const quiet = new Pairs([['a', ['b']]]);
+    expect(through(quiet)).toBe(quiet);
+    const endless = { *[Symbol.iterator](): Generator<[string, string]> { for (;;) yield ['a', 'b']; } };
+    expect(through(new Pairs(endless))).toBe(TOO_DEEP);
+  });
+
+  it('keys: of an object, a symbol, an error; never an array\'s indexes', () => {
+    const out = through({ [NEEDLE]: 1, [`${NEEDLE} `]: 2, [Symbol(NEEDLE)]: 3 });
+    expect(out).toMatchObject({ '[secret]': 1, '[secret] ': 2 });
+    expect(shown(out)).not.toContain(NEEDLE);
+    const e = scrub(Object.assign(new NotFoundLike('m'), { [NEEDLE]: 1 })) as any;
+    expect(e).toBeInstanceOf(NotFoundLike);
+    expect([e['[secret]'], NEEDLE in e]).toEqual([1, false]);
+    const digits = scrubThrown({ list: [0, 1, 'x7'] }, { clean: (t) => t.replaceAll('1', '#').replaceAll('7', '#'), cleanKey: (t) => t.replaceAll('1', '#') });
+    expect(digits).toEqual({ list: [0, 1, 'x#'] });
+  });
+
+  it('a copied error has no functions that close over the original (a ZodError\'s own)', () => {
+    const e = Object.freeze(Object.assign(new NotFoundLike(`m ${NEEDLE}`), { format: () => NEEDLE, toString: () => NEEDLE }));
+    const out = scrub(e) as any;
+    expect(out.format).toBeUndefined();
+    expect(String(out)).toBe('NotFoundLike: m [secret]');
+  });
+
+  it('a copy can be printed though its class reads private state to do it', () => {
+    class Row {
+      #id = 1;
+      token = NEEDLE;
+      toJSON() { return { id: this.#id }; }
+      toString() { return `row ${this.#id}`; }
+      [inspect.custom]() { return `row ${this.#id}`; }
+    }
+    const out = through(new Row());
+    expect(out).toBeInstanceOf(Row);
+    expect(JSON.stringify(out)).toBe('{"token":"[secret]"}');
+    expect([String(out), shown(out).includes('[secret]')]).toEqual(['[object Object]', true]);
+  });
+
+  it('an error of another realm', () => {
+    const e = runInNewContext('class Mine extends TypeError {}; new Mine("m " + key)', { key: NEEDLE });
+    expect(e instanceof Error).toBe(false);
+    expect(scrub(e)).toBe(e);
+    expect(String(e)).toBe('TypeError: m [secret]');
+    const frozen = scrub(runInNewContext('Object.freeze(new TypeError("m " + key))', { key: NEEDLE }));
+    expect(String(frozen)).toBe('TypeError: m [secret]');
+  });
+
+  it('a Map or Set of another realm, and a static inherited by a class', () => {
+    const other = runInNewContext('({ map: new Map([["authorization", key]]), set: new Set([key]) })', { key: NEEDLE });
+    expect(through(other).map.get('authorization')).toBe('[secret]');
+    expect([...through(other).set]).toEqual(['[secret]']);
+    class Base { static token = NEEDLE; }
+    class Sub extends Base {}
+    expect(through(Sub)).toBe(TOO_DEEP);
   });
 
   it('refuses a budget that is not one', () => {
