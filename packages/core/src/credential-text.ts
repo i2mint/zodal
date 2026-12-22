@@ -19,6 +19,10 @@ const FLAG_VALUE = /^(?:true|false|yes|no|on|off|none|null|undefined)$/i;
 const MAX_TEXT = 20_000;
 /** A longer name is no name. */
 const MAX_NAME = 200;
+/** No text holds more credentials, or more settings with a secret name: looking for each takes time. */
+const MAX_FOUND = 100;
+/** A shorter query value of a URL that nothing says is secret is a number or a word (`?tokens=100`). */
+const SHORT_VALUE = 4;
 
 /** `https://`, `postgres://`, `jdbc:postgresql://`. */
 const URL_START = /^\s*(?:[a-z][a-z\d+.-]*:)+\/\//i;
@@ -38,7 +42,7 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
   if (text.length > MAX_TEXT || !(isSecret || text.includes('@') || text.includes('://'))) return [];
   const found = new Set<string>();
   const add = (value: string) => {
-    for (const v of [value, decoded(value), decoded(value.replaceAll('+', ' '))]) if (v && v !== text) found.add(v);
+    for (const v of [value, decoded(value), decoded(value.replaceAll('+', ' '))]) if (v && v !== text && found.size < MAX_FOUND) found.add(v);
   };
   const namesSecret = (name: string) => name.length <= MAX_NAME && (isSecretName(name) || SIGNATURE_NAME.test(name));
   const addUser = (user: string, password: string) => {
@@ -61,8 +65,8 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
       const at = part.indexOf('=');
       if (at <= 0) continue;
       const [name, value] = [decoded(part.slice(0, at)), part.slice(at + 1)];
-      // `?key=name` may be a column; `?key=AIza5...` is a key.
-      const isWord = FLAG_VALUE.test(value) || (/^key$/i.test(name) && /^[a-z_-]*$/i.test(value) && value.length < TOKEN_LENGTH);
+      // `?key=name` may be a column, or a path; `?key=AIza5...` is a key.
+      const isWord = FLAG_VALUE.test(value) || (!isSecret && value.length < SHORT_VALUE) || (/^key$/i.test(name) && /^[\w./-]*$/.test(value) && value.length < TOKEN_LENGTH);
       if ((namesSecret(name) && !isWord) || (isSecret && value.length >= TOKEN_LENGTH)) add(value);
     }
   }
@@ -70,13 +74,15 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
 
   for (const value of settingValues(text, namesSecret)) add(value);
   if (!URL_START.test(text)) {
-    // `me:password@host`, `jdbc:oracle:thin:me/password@host`
-    const info = text.slice(0, Math.max(text.lastIndexOf('@'), 0));
-    add(info.slice(info.indexOf(':') + 1 || info.length));
-    if (/^\s*jdbc:/i.test(text)) add(info.slice(info.lastIndexOf('/') + 1 || info.length));
+    // `me:password@host`, `me/password@host`, `jdbc:oracle:thin:me/password@host`
+    for (const end of new Set([text.lastIndexOf('@'), text.indexOf('@')])) {
+      const info = text.slice(0, Math.max(end, 0));
+      add(info.slice(info.indexOf(':') + 1 || info.length));
+      if (/^\s*jdbc:/i.test(text) || !info.includes(':')) add(info.slice(info.lastIndexOf('/') + 1 || info.length));
+    }
   }
-  // `Bearer sk-...`, whatever the scheme is called.
-  const [, scheme, credential] = /^\s*(\S+)\s+(\S+)\s*$/.exec(text) ?? [];
+  // `Bearer sk-...`, whatever the scheme is called, also as a whole header (`Authorization: Bearer sk-...`).
+  const [, scheme, credential] = /^\s*(?:[\w-]+:\s*)?(\S+)\s+(\S+)\s*$/.exec(text) ?? [];
   if (credential) {
     add(credential);
     if (/^basic$/i.test(scheme!)) {
@@ -99,7 +105,7 @@ function parseUrl(text: string): URL | undefined {
 
 /**
  * The user name and password before the host, in what follows `scheme://`. Two readings, when the
- * password holds a `/`, `#` or `@` that should have been escaped (`me:pa/ss@host`).
+ * password holds a `/`, `#`, `?` or `@` that should have been escaped (`me:pa/ss@host`).
  */
 function userInfos(rest: string, isSecret: boolean): { user: string; password: string }[] {
   const authority = rest.split(/[/?#]/, 1)[0]!;
@@ -107,7 +113,10 @@ function userInfos(rest: string, isSecret: boolean): { user: string; password: s
   // `host:80/me@home`, `h1:80,h2:80/me@home` and `[::1]:80/me@home` hold no password, though in a text that is secret the first may.
   const isHosts = authority.split(',').every((host) => /^(?:\[[^\]]*\]|[^:]*)(?::\d*)?$/.test(host));
   const maySpill = !isHosts || (isSecret && /^[^:[]*:\d/.test(authority));
-  if (maySpill) ends.add(rest.split('?', 1)[0]!.lastIndexOf('@'));
+  if (maySpill) {
+    const beforeQuery = rest.split('?', 1)[0]!.lastIndexOf('@');
+    ends.add(beforeQuery < 0 && isSecret ? rest.indexOf('@') : beforeQuery);
+  }
   return [...ends]
     .filter((end) => end >= 0)
     .map((end) => {
@@ -123,9 +132,11 @@ function userInfos(rest: string, isSecret: boolean): { user: string; password: s
  * two styles differ. A name of several words goes by its last one.
  */
 function* settingValues(text: string, namesSecret: (name: string) => boolean): Generator<string> {
-  for (let at = text.indexOf('='); at >= 0; at = text.indexOf('=', at + 1)) {
+  let looked = 0;
+  for (let at = text.indexOf('='); at >= 0 && looked < MAX_FOUND; at = text.indexOf('=', at + 1)) {
     const name = /([^\s;,&?="'{}]+)\s*$/.exec(text.slice(Math.max(0, at - MAX_NAME), at))?.[1];
     if (!name || !namesSecret(name)) continue;
+    looked += 1;
     const value = text.slice(at + 1).trimStart();
     if (FLAG_VALUE.test(value.split(/[\s;,&]/, 1)[0]!)) continue;
     const close = { '"': '"', "'": "'", '{': '}' }[value.charAt(0)];

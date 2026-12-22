@@ -305,6 +305,10 @@ describe('a { name, value } object is one header (#243)', () => {
   });
   it('goes by its name or its key; a record with other fields is no header', () => {
     for (const v of [{ name: 'token', value: 1 }, { key: 'x-token', value: 1, enabled: true }, { key: 'Authorization', name: 'auth header 1', value: 1 }]) expect(redact(v, []).value, JSON.stringify(v)).toBe(REDACTED);
+    // `redact` and `holdsSecretName` agree on one whose value is declared public.
+    expect(redact({ name: 'token', value: 'x' }, [], [['value']])).toEqual({ name: 'token', value: 'x' });
+    expect(holdsSecretName({ name: 'token', value: 'x' }, [['value']])).toBe(false);
+    expect(holdsSecretName({ name: 'token', value: 'x' })).toBe(true);
     for (const v of [{ name: 'a', value: 1 }, { name: 3, value: 1 }, { id: 1, name: 'Cookie', value: 3 }]) expect(redact(v, []), JSON.stringify(v)).toEqual(v);
   });
 });
@@ -316,6 +320,11 @@ describe('unmarkedSecrets (#243)', () => {
       expect([...unmarkedSecrets(v)], String(v)).toContain('pa55');
       expect([...unmarkedSecrets(v, { plainOnly: true })], String(v)).toContain('pa55');
     }
+  });
+  it('gives the password of a URL object of any length', () => {
+    const url = new URL(`https://me:p%40ss@h/?q=${'x'.repeat(21_000)}`);
+    expect([...unmarkedSecrets({ url })]).toEqual(expect.arrayContaining(['p%40ss', 'p@ss']));
+    expect(secretValues({ url }, [['url']])).toEqual(expect.arrayContaining(['p%40ss', 'p@ss']));
   });
   it('enters a class instance only when asked to', () => {
     class Client { token = 'pa55'; }
@@ -342,15 +351,15 @@ describe('credentials inside a text (#243)', () => {
       ['https://me:100%p%40ss@h', ['100%p@ss']],
       [`https://${TOKEN}@h/x`, [TOKEN]],
       [`https://${TOKEN}:x-oauth-basic@h/x`, ['x-oauth-basic', TOKEN]],
-      ['https://h/x?limit=10&api_key=a+b', ['a+b', 'a b']],
+      ['https://h/x?limit=10&api_key=a+bc', ['a+bc', 'a bc']],
       ['https://h/x?se=2026&sig=abc%3D', ['abc%3D', 'abc=']],
-      ['https://h/cb#access_token=abc', ['abc']],
+      ['https://h/cb#access_token=abcd', ['abcd']],
     ];
     for (const [text, found] of cases) expect(credentialsIn(text), text).toEqual(expect.arrayContaining(found));
     expect(credentialsIn('https://me:pa55@h/x')).toEqual(['pa55']);
   });
   it('an ordinary text or URL has none', () => {
-    for (const text of ['', 'a@b.c', 'password=x', 'https://h:8080/x@y?limit=1000', 'https://git@h/x', 'https://h/x?key=name&auth=true', 'http://[::1]:8080/a@b', 'mongodb://h1:27017,h2:27017/x?u=a@b', 'see https://me:pa55@h', 'Bearer x', '://', 'https://']) {
+    for (const text of ['', 'a@b.c', 'password=x', 'https://h:8080/x@y?limit=1000', 'https://git@h/x', 'https://h/x?key=name&auth=true', 'https://h/x?key=users/1.json&tokens=100', 'http://[::1]:8080/a@b', 'mongodb://h1:27017,h2:27017/x?u=a@b', 'see https://me:pa55@h', 'Bearer x', '://', 'https://']) {
       expect(credentialsIn(text), text).toEqual([]);
     }
   });
@@ -373,6 +382,10 @@ describe('credentials inside a text (#243)', () => {
       ['postgres://me:2024#pa55@h/x', ['2024#pa55']],
       ['SharedAccessSignature=sv=1&sig=pa55', ['pa55']],
       ['SSWS abc-1', ['abc-1']],
+      ['Authorization: Bearer pa55', ['pa55']],
+      ['postgres://me:pa?ss@h/x', ['pa?ss']],
+      ['me:pa55@h:5432/x?email=a@b', ['pa55']],
+      ['me/pa55@h:1521/x', ['pa55']],
       [`Basic ${btoa('me:p\u00c3\u00a4ss')}`, ['p\u00e4ss']],
       ['https://h/x?mode=on&ticket=0123456789abcdef', ['0123456789abcdef']],
     ];
@@ -384,12 +397,12 @@ describe('credentials inside a text (#243)', () => {
     expect(credentialsIn('no secret here: a = b', { isSecret: true })).toEqual([]);
   });
   it('ends soon, whatever the text', () => {
-    for (const n of [10_000, 200_000]) {
-      for (const part of ['a', 'A', 'a:', ' ', '=', "='", 'key=', 'key="', 'a;', ':1', '&a=b', '@', ',a', '%41', 'data.']) {
+    for (const n of [10_000, 20_000, 200_000]) {
+      for (const part of ['a', 'A', 'a:', ' ', '=', "='", 'key=', 'key="', 'a;', ':1', '&a=b', '@', ',a', '%41', 'data.', 'pwd=a%41 ', 'sig=a&', "pwd=''"]) {
         for (const start of ['', 'http://h?', 'http://me:']) {
           const text = (start + part.repeat(n)).slice(0, n - 2) + '=x';
           const from = performance.now();
-          credentialsIn(text, { isSecret: true });
+          scrubSecrets(text, credentialsIn(text, { isSecret: true }));
           expect(performance.now() - from, `${start}${part} x ${n}`).toBeLessThan(1000);
         }
       }

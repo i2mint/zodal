@@ -215,7 +215,7 @@ export function holdsSecretName(value: unknown, publicPaths: readonly SecretPath
     if (before.has(under)) return false;
     seen.set(node, before.add(under));
     if (Array.isArray(node) || node instanceof Set) return [...node].some((v, i) => below(v, depth + 1, childPaths(allow, i), true));
-    if (isSecretEntry(node) && holdsText(node.value)) return true;
+    if (isSecretEntry(node) && !childPaths(allow, 'value').some((p) => p.length === 0) && holdsText(node.value)) return true;
     const entries: [unknown, unknown][] = node instanceof Map ? [...node] : Object.entries(node);
     return entries.some(([k, v]) => {
       const names = typeof k === 'string' || typeof k === 'number' ? childPaths(allow, k) : [];
@@ -254,10 +254,22 @@ const isInstance = (node: object, name: string): boolean => {
   return typeof platformClass === 'function' && node instanceof platformClass;
 };
 
+const decodedOr = (text: string): string => {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
+};
+
 /** What a platform class keeps to itself, by name; `undefined` for any other object. */
 function platformEntries(node: object): [name: string, value: unknown][] | undefined {
   if (['Headers', 'URLSearchParams', 'FormData'].some((name) => isInstance(node, name))) return [...(node as Iterable<[string, unknown]>)];
-  if (isInstance(node, 'URL')) return [['href', (node as URL).href]];
+  if (isInstance(node, 'URL')) {
+    const { href, password } = node as URL;
+    // By itself too: a very long `href` is not searched.
+    return [['href', href], ['password', password], ['password', decodedOr(password)]];
+  }
   if (isInstance(node, 'Request')) return [['url', (node as Request).url], ['headers', (node as Request).headers]];
   return undefined;
 }
