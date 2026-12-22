@@ -1,12 +1,14 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   createSuggestionController,
+  fromContainsAllFilter,
   fromContainsFilter,
   matchOptions,
   optionRaw,
   resolveChoice,
   resolveDraft,
   splitTags,
+  toContainsAllFilter,
   toContainsFilter,
   type SuggestionState,
 } from '../src/tag-logic.js';
@@ -84,6 +86,31 @@ describe('the contains filter value', () => {
     expect(fromContainsFilter(['a'])).toEqual(['a']);
     expect(fromContainsFilter('a')).toEqual(['a']);
     expect(fromContainsFilter(undefined)).toEqual([]);
+  });
+});
+
+describe('the all-of filter value (#205)', () => {
+  const has = (field: string, value: unknown) => ({ field, operator: 'arrayContains', value });
+
+  it('writes one arrayContains per value, a single one bare, and nothing when empty', () => {
+    expect(toContainsAllFilter('tags', ['x', 2])).toEqual({ and: [has('tags', 'x'), has('tags', 2)] });
+    expect(toContainsAllFilter('tags', ['x'])).toEqual(has('tags', 'x'));
+    expect(toContainsAllFilter('tags', [])).toBeUndefined();
+  });
+
+  it('reads back what it wrote, an any-of value, a bare array or a single value', () => {
+    for (const values of [[], ['x'], ['x', 2]]) expect(fromContainsAllFilter('tags', toContainsAllFilter('tags', values))).toEqual(values);
+    expect(fromContainsAllFilter('tags', { field: 'tags', operator: 'arrayContainsAny', value: ['x', 'y'] })).toEqual(['x', 'y']);
+    expect(fromContainsAllFilter('tags', ['x', 'y'])).toEqual(['x', 'y']);
+    expect(fromContainsAllFilter('tags', 'x')).toEqual(['x']);
+    expect(fromContainsAllFilter('tags', null)).toEqual([]);
+  });
+
+  it("keeps only its own field's conditions, and leaves out what it could not write back as all-of", () => {
+    expect(fromContainsAllFilter('tags', { and: [has('other', 'z')] })).toEqual([]);
+    expect(fromContainsAllFilter('tags', has('other', 'z'))).toEqual([]);
+    const any = { field: 'tags', operator: 'arrayContainsAny', value: ['p', 'q'] };
+    expect(fromContainsAllFilter('tags', { and: [has('tags', 'x'), any, { not: has('tags', 'n') }, has('other', 'z'), null] })).toEqual(['x']);
   });
 });
 

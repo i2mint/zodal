@@ -143,7 +143,7 @@ export type {
 
 // Zustand adapter
 export { createZustandStoreSlice } from './state/zustand.js';
-export { createMutations } from './state/mutations.js';
+export { createMutations, DEFAULT_UNDO_SECONDS } from './state/mutations.js';
 export type {
   MutationMode,
   MutationKind,
@@ -226,6 +226,8 @@ export {
   suggestionToOption,
   toContainsFilter,
   fromContainsFilter,
+  toContainsAllFilter,
+  fromContainsAllFilter,
   createSuggestionController,
 } from './tag-logic.js';
 export type {

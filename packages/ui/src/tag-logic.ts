@@ -9,7 +9,7 @@
  * so every renderer means the same thing by a tag and by a `contains` filter (zodal#31).
  */
 
-import type { FilterCondition } from '@zodal/core';
+import type { FilterCondition, FilterExpression } from '@zodal/core';
 import { optionRaw, type VocabularyOption } from './generators/form-config.js';
 
 export { optionRaw };
@@ -40,6 +40,8 @@ export interface TagMessages {
   more: (n: number, labels: string) => string;
   /** The within-filter connective, said in words (OR within one field). */
   anyOf: string;
+  /** The connective of a filter that needs every chosen value (AND within one field). */
+  allOf: string;
 }
 
 export const DEFAULT_TAG_MESSAGES: TagMessages = {
@@ -56,6 +58,7 @@ export const DEFAULT_TAG_MESSAGES: TagMessages = {
   pressEnterToAdd: (draft) => `Press Enter to add “${draft}”`,
   more: (n, labels) => `${n} more: ${labels}`,
   anyOf: 'is any of',
+  allOf: 'has all of',
 };
 
 /** Tunables of the tag widgets; every widget factory takes a `Partial<TagSettings>`. */
@@ -225,6 +228,34 @@ export function fromContainsFilter(value: unknown): unknown[] {
   }
   return toValueList(value);
 }
+
+/**
+ * The value a chip filter emits when an item must have every chosen value (`containsAll`): one
+ * `arrayContains` per value under `and`, a single value as the bare condition, `undefined` when
+ * nothing is selected. Made only of operators every store adapter knows.
+ */
+export function toContainsAllFilter(field: string, values: readonly unknown[]): FilterExpression | undefined {
+  if (values.length === 0) return undefined;
+  const conditions = values.map((value): FilterCondition => ({ field, operator: 'arrayContains', value }));
+  return conditions.length === 1 ? conditions[0] : { and: conditions };
+}
+
+/**
+ * Read the selection of an all-of chip filter on `field` back: from what
+ * {@link toContainsAllFilter} emitted, or from anything {@link fromContainsFilter} reads (a field
+ * that was an any-of filter keeps its chips). Another field's condition is not this filter's, and
+ * in an `and`, which may hold other filters too, only this field's `arrayContains` count.
+ */
+export function fromContainsAllFilter(field: string, value: unknown): unknown[] {
+  const conditions = (value as { and?: unknown } | null | undefined)?.and;
+  if (Array.isArray(conditions)) {
+    return conditions.flatMap((c) => (isCondition(c) && c.field === field && c.operator === 'arrayContains' ? [c.value] : []));
+  }
+  return isCondition(value) && value.field !== field ? [] : fromContainsFilter(value);
+}
+
+const isCondition = (value: unknown): value is FilterCondition =>
+  value !== null && typeof value === 'object' && !Array.isArray(value) && 'operator' in value;
 
 // ============================================================================
 // Suggestion pacing

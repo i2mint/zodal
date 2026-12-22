@@ -28,6 +28,21 @@ describe('toFormConfig: literal choices (#56)', () => {
     expect(field(z.literal([2, 4]).meta({ editWidget: 'radio' })).type).toBe('radio');
   });
 
+  it('a field name or a string format never makes a closed choice free text or an upload (#204)', () => {
+    const named = (name: string, schema: z.ZodType) => toFormConfig(defineCollection(z.object({ [name]: schema })))[0]!;
+    for (const name of ['description', 'notes', 'email', 'media']) {
+      expect(named(name, z.enum(['short', 'long'])).type, name).toBe('select');
+      expect(named(name, z.enum(['short', 'long']).optional()).type, name).toBe('select');
+      expect(named(name, z.array(z.enum(['short', 'long']))).type, name).toBe('tags');
+      expect(named(name, z.string().meta({ choices: [{ value: 'a' }, { value: 'b' }] })).type, name).toBe('select');
+    }
+    expect(named('contact', z.email().meta({ choices: [{ value: 'a@example.org' }] })).type).toBe('select');
+    expect(named('description', z.enum(['short', 'long']).meta({ editWidget: 'radio' })).type).toBe('radio');
+    expect(named('description', z.string()).type).toBe('textarea');
+    expect(named('email', z.string()).type).toBe('email');
+    expect(named('media', z.string()).type).toBe('file');
+  });
+
   it('an array of literals stays a closed tags field', () => {
     const f = field(z.array(z.literal(['a', 'b'])));
     expect(f.type).toBe('tags');

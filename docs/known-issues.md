@@ -10,6 +10,14 @@
 
 **Change**: when the field or the filter value is a `Date`, `eq` `ne` `in` `notIn` and the comparisons compare instants, parsing a string on the other side (i2mint/zodal#171). A filter on two plain strings still compares them as strings. `arrayContains` and `arrayContainsAny` still compare Dates by identity. The Python evaluator reads ISO 8601 (with `T` or a space), not the other strings JavaScript's `Date` guesses at, nor years beyond 9999.
 
+## A closed choice is picked, whatever its name (behaviour change)
+
+**Change**: a field name (`description`, `notes`, `email`, `media`...) or a string format no longer gives a closed choice (an enum, literals, curated `choices`, or an array of them) a free-text widget or the `content` storage role (i2mint/zodal#204): `description: z.enum([...])` is a `select`. An `editWidget` or `storageRole` the author sets still wins.
+
+## The Undo window of `undoable` mutations is 10 s (behaviour change)
+
+**Change**: `createMutations` offers Undo for `DEFAULT_UNDO_SECONDS` (10, was 5), as the [undo-toast research](https://github.com/thorwhalen/undo-toast/blob/main/docs/research/undo-toast-standard.md) recommends for a deferred action (i2mint/zodal#146). Pass `undoSeconds` for another length, such as the user's own preference.
+
 ## Zod v4 Metadata Survival
 
 **Issue**: `.meta()` on a Zod schema returns a new instance. Wrapping with `.optional()`, `.nullable()`, `.refine()`, or `.transform()` creates yet another instance that doesn't carry the metadata.

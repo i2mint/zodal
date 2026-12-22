@@ -94,6 +94,25 @@ describe('undoable', () => {
       vi.useRealTimers();
     }
   });
+  it('offers Undo for ten seconds by default (#146)', async () => {
+    vi.useFakeTimers();
+    try {
+      const inner = createInMemoryProvider<Row>([{ id: '1', name: 'A' }]);
+      const del = vi.fn((id: string) => inner.delete(id));
+      const seen: MutationFeedback[] = [];
+      const h = harness({ ...inner, delete: del }, { mode: 'undoable', onFeedback: (f) => seen.push(f) });
+      await h.state.fetchData();
+      const done = h.state.deleteItem('1');
+      expect((seen[0] as any).seconds).toBe(10);
+      await vi.advanceTimersByTimeAsync(9_900);
+      expect(del).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(100);
+      await done;
+      expect(del).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('flush sends what is waiting', async () => {
     const inner = createInMemoryProvider<Row>([{ id: '1', name: 'A' }]);
     const h = harness(inner, { mode: 'undoable', undoSeconds: 60 });

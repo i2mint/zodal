@@ -4,7 +4,7 @@
  */
 
 import { describe, it, expect, afterEach } from 'vitest';
-import { createElement, act, type ComponentType } from 'react';
+import { createElement, act, useState, type ComponentType } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { z } from 'zod';
@@ -14,6 +14,7 @@ import {
   RendererRegistryProvider,
   SchemaField,
   SchemaForm,
+  focusFirstInvalid,
   resolveFormField,
   type ReactRendererRegistry,
 } from '../src/index.js';
@@ -155,14 +156,101 @@ describe('SchemaForm', () => {
         as: 'form',
       }),
     );
-    const alert = el.querySelector('[role="alert"]')!;
-    expect(alert.textContent).toBe('Required');
-    expect(el.querySelector('[data-field="name"]')!.getAttribute('aria-describedby')).toBe(alert.id);
+    const message = el.querySelector('.zodal-field-error')!;
+    expect(message.textContent).toBe('Required');
+    expect(el.querySelector('[role="alert"]')).toBeNull();
+    const group = el.querySelector('[data-field="name"]')!;
+    expect([group.getAttribute('role'), group.getAttribute('aria-label')]).toEqual(['group', 'Name']);
+    expect(group.getAttribute('aria-describedby')).toBe(message.id);
     const submit = new Event('submit', { bubbles: true, cancelable: true });
     act(() => {
       el.querySelector('form')!.dispatchEvent(submit);
     });
     expect(submit.defaultPrevented).toBe(true);
+  });
+
+  describe('a failed submit (#199)', () => {
+    type Errors = Partial<Record<string, string>>;
+    /** A host that validates on submit: `validate` gives the errors, now or later. */
+    function mountHost({ validate, around = false, initial = {} }: { validate: () => Errors | Promise<Errors>; around?: boolean; initial?: Errors }) {
+      let setErrors!: (e: Errors) => void;
+      const Host = () => {
+        const [errors, set] = useState<Errors>(initial);
+        const [value, setValue] = useState<Record<string, unknown>>({ name: '', size: 'm' });
+        setErrors = set;
+        const form = createElement(SchemaForm, {
+          collection, value, onChange: setValue, registry: makeRegistry(), fields: ['size', 'name'], errors, as: around ? 'div' : 'form',
+        });
+        const onSubmit = (e: { preventDefault(): void }) => {
+          e.preventDefault();
+          const found = validate();
+          if (found instanceof Promise) void found.then((x) => act(() => set(x)));
+          else set(found);
+        };
+        return createElement(around ? 'form' : 'div', { onSubmit }, createElement('button', { type: 'button' }), form);
+      };
+      const el = mount(createElement(Host));
+      const submit = () => act(async () => void el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+      const field = (name: string) => el.querySelector<HTMLElement>(`[name="${name}"]`)!;
+      return { el, submit, field, setErrors: (e: Errors) => act(() => setErrors(e)) };
+    }
+
+    it('focuses the first invalid control, for its own form and for one around it', async () => {
+      for (const around of [false, true]) {
+        const { submit, field } = mountHost({ around, validate: () => ({ name: 'Required' }) });
+        await submit();
+        expect(document.activeElement).toBe(field('name'));
+        (document.activeElement as HTMLElement).blur();
+        await submit(); // the same errors again
+        expect(document.activeElement).toBe(field('name'));
+      }
+    });
+
+    it('takes a control that says it is invalid over the first field with an error', () => {
+      const root = document.createElement('div');
+      root.innerHTML = '<div data-invalid><input id="a"></div><input id="b" aria-invalid="true" disabled><input id="c" aria-invalid="true">';
+      document.body.append(root);
+      expect(focusFirstInvalid(root)?.id).toBe('c');
+      root.querySelector('#c')!.remove();
+      expect(focusFirstInvalid(root)?.id).toBe('a');
+      root.replaceChildren();
+      expect(focusFirstInvalid(root)).toBeNull();
+    });
+
+    it('waits for errors that arrive later', async () => {
+      const { submit, field } = mountHost({ validate: async () => ({ name: 'Taken' }) });
+      await submit();
+      expect(document.activeElement).toBe(field('name'));
+    });
+
+    it('leaves the focus alone when errors come with no submit, or after a field has changed', async () => {
+      const { el, submit, field, setErrors } = mountHost({ validate: () => ({}) });
+      const button = el.querySelector('button')!;
+      button.focus();
+      setErrors({ name: 'Required' });
+      expect(document.activeElement).toBe(button);
+      setErrors({});
+      await submit(); // passes
+      const input = field('name') as HTMLInputElement;
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'x');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      setErrors({ name: 'Too short' });
+      expect(document.activeElement).toBe(button);
+    });
+
+    it('two forms of one schema share no message id, and fields get the prefix', () => {
+      const seen: unknown[] = [];
+      const registry = createRendererRegistry<ComponentType<any>>();
+      registry.register({ name: 'Probe', tester: () => 10, renderer: (p: { idPrefix?: string }) => (seen.push(p.idPrefix), null) });
+      const form = (idPrefix?: string) => createElement(SchemaForm, { key: idPrefix ?? '', collection, value: {}, onChange: () => {}, registry, fields: ['name'], errors: { name: 'x' }, idPrefix });
+      const el = mount(createElement('div', null, form('a-'), form()));
+      const ids = [...el.querySelectorAll('.zodal-field-error')].map((m) => m.id);
+      expect(new Set(ids).size).toBe(2);
+      expect(seen).toContain('a-');
+      expect(seen).toContain(undefined);
+    });
   });
 
   it('keeps only `fields`, in their order, and applies `adjust` and `errors`', () => {

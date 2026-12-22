@@ -15,8 +15,11 @@ import {
   createContext,
   createElement,
   useContext,
+  useEffect,
+  useId,
   useMemo,
   useRef,
+  useState,
   type ComponentType,
   type ReactElement,
   type ReactNode,
@@ -102,6 +105,8 @@ export interface SchemaFieldProps<V = unknown> {
   /** A validation message to show. */
   error?: string;
   onBlur?: () => void;
+  /** Put before the control's element id by a renderer set that takes one, so two forms on a page share no id. */
+  idPrefix?: string;
   /**
    * Drawn when the registry has nothing better than a catch-all for the field (no match, or
    * only renderers at `PRIORITY.FALLBACK` or below, like a read-only input). Default: the
@@ -145,6 +150,7 @@ export function SchemaField<V = unknown>({
   context,
   error,
   onBlur,
+  idPrefix,
   fallback,
 }: SchemaFieldProps<V>): ReactElement | null {
   const reg = useRendererRegistry(registry);
@@ -152,7 +158,7 @@ export function SchemaField<V = unknown>({
   const { affordance: resolved, Renderer } = resolveFormField(reg, config, affordance, context);
   const Component = fallback && onlyCatchAll(reg, resolved, fullContext) ? fallback : Renderer;
   if (!Component) return null;
-  const props: FieldRenderProps<FormFieldConfig, V> = {
+  const props: FieldRenderProps<FormFieldConfig, V> & { idPrefix?: string } = {
     field: { value, onChange, name: config.name, ...(onBlur ? { onBlur } : {}) },
     config,
     context: fullContext,
@@ -160,6 +166,7 @@ export function SchemaField<V = unknown>({
     disabled: config.disabled,
     required: config.required,
     ...(error !== undefined ? { error } : {}),
+    ...(idPrefix !== undefined ? { idPrefix } : {}),
   };
   return createElement(Component as ComponentType<FieldRenderProps<FormFieldConfig, V>>, props);
 }
@@ -167,6 +174,30 @@ export function SchemaField<V = unknown>({
 // ============================================================================
 // SchemaForm
 // ============================================================================
+
+const CONTROLS = ['input', 'select', 'textarea', '[tabindex]'];
+const INVALID = CONTROLS.map((c) => `${c}[aria-invalid="true"]`).join(', ');
+
+/** Focus the first of `controls` that takes it (a disabled or hidden one does not), and return it. */
+function focusFirst(controls: Iterable<HTMLElement>): HTMLElement | null {
+  for (const control of controls) {
+    control.focus();
+    const active = control.ownerDocument.activeElement;
+    if (active === control || control.contains(active)) return control; // a composite may hand focus to a child
+  }
+  return null;
+}
+
+/**
+ * Move focus to the first invalid control under `root` (`aria-invalid="true"`), or, where a
+ * renderer set marks none, to the first control of the first field drawn with an error. Returns
+ * the control focused, or `null`. `SchemaForm` calls it on a failed submit; call it yourself when
+ * the form is not submitted as a `<form>` (a Save button in a toolbar).
+ */
+export function focusFirstInvalid(root: ParentNode): HTMLElement | null {
+  const inErrorFields = CONTROLS.map((c) => `[data-invalid] ${c}`).join(', ');
+  return focusFirst(root.querySelectorAll<HTMLElement>(INVALID)) ?? focusFirst(root.querySelectorAll<HTMLElement>(inErrorFields));
+}
 
 /**
  * The form's field configs: `toFormConfig(collection, mode)` without hidden fields, in
@@ -213,9 +244,15 @@ export interface SchemaFormProps<T extends Record<string, unknown>> {
   context?: FormRenderContext;
   /** Validation messages by field name: passed to the renderer, and drawn under the field. */
   errors?: Partial<Record<string, string>>;
-  /** Draw each error under its field (`role="alert"`). Turn off for a renderer set that draws its own. Default true. */
+  /**
+   * Draw each error under its field. Turn off for a renderer set that draws its own. Default true.
+   * Messages are not live regions: a failed submit moves focus to the first invalid control, so one
+   * message is read, not all of them at once.
+   */
   drawErrors?: boolean;
   fallback?: ComponentType<FieldRenderProps<FormFieldConfig>>;
+  /** Passed to every field (see `SchemaFieldProps.idPrefix`): give each form of one schema on a page its own. */
+  idPrefix?: string;
   /** The element around the fields. Default `'div'`; with `'form'`, submitting (Enter) does not reload the page. */
   as?: string;
   className?: string;
@@ -225,6 +262,10 @@ export interface SchemaFormProps<T extends Record<string, unknown>> {
  * A whole form from a zodal collection: one `SchemaField` per field. A field added to the
  * schema appears with no change to the host. Each field sits in a wrapper carrying
  * `data-field="<name>"`, for styling and tests; labels are the renderers' own.
+ *
+ * When the form (this one, or one around it) is submitted and `errors` is then not empty, focus
+ * moves to the first invalid control ({@link focusFirstInvalid}). Errors that arrive later count
+ * for that submit until a field changes, so a check made while typing never takes the focus.
  */
 export function SchemaForm<T extends Record<string, unknown>>({
   collection,
@@ -238,6 +279,7 @@ export function SchemaForm<T extends Record<string, unknown>>({
   errors,
   drawErrors = true,
   fallback,
+  idPrefix,
   as = 'div',
   className,
 }: SchemaFormProps<T>): ReactElement {
@@ -246,19 +288,24 @@ export function SchemaForm<T extends Record<string, unknown>>({
   // The latest value, advanced by each change, so two changes in one tick compose.
   const latest = useRef(value);
   latest.current = value;
+  const errorIdBase = useId();
+  const hasErrors = configs.some((c) => errors?.[c.name]);
+  const { rootRef, settle } = useFocusOnFailedSubmit(hasErrors);
   const children = configs.map((base) => {
     const affordance = collection.fieldAffordances[base.name];
     if (!affordance) return null;
     const config = adjust ? adjust(base, value) : base;
     const error = errors?.[base.name];
-    const errorId = `zodal-field-error-${base.name}`;
+    const errorId = `${errorIdBase}-error-${base.name}`;
     return createElement(
       'div',
       {
         key: base.name,
         className: 'zodal-field',
         'data-field': base.name,
-        ...(error && drawErrors ? { 'aria-describedby': errorId } : {}),
+        ...(error ? { 'data-invalid': '' } : {}),
+        // A group, so that reaching the control reads the field's name and its message.
+        ...(error && drawErrors ? { role: 'group', 'aria-label': config.label, 'aria-describedby': errorId } : {}),
       },
       createElement(SchemaField, {
         config,
@@ -267,19 +314,48 @@ export function SchemaForm<T extends Record<string, unknown>>({
         onChange: (next: unknown) => {
           const whole = { ...latest.current, [base.name]: next } as T;
           latest.current = whole;
+          settle();
           onChange(whole, { name: base.name, value: next });
         },
         registry: reg,
         context,
         error,
+        idPrefix,
         fallback,
       }),
       error && drawErrors
-        ? createElement('p', { id: errorId, role: 'alert', className: 'zodal-field-error' }, error)
+        ? createElement('p', { id: errorId, className: 'zodal-field-error' }, error)
         : null,
     );
   });
   const formProps =
     as === 'form' ? { onSubmit: (event: { preventDefault(): void }) => event.preventDefault() } : {};
-  return createElement(as, { className: className ?? 'zodal-form', ...formProps }, children);
+  return createElement(as, { ref: rootRef, className: className ?? 'zodal-form', ...formProps }, children);
+}
+
+/**
+ * Focus the first invalid control once per submit that ends with errors. The listener is on the
+ * form element itself, so it works for `as="form"` and for a host's own `<form>` around the fields.
+ */
+function useFocusOnFailedSubmit(hasErrors: boolean) {
+  const rootRef = useRef<HTMLElement>(null);
+  const awaiting = useRef(false);
+  // Counted in state, so that a submit which changes nothing else (the same errors) is acted on too.
+  const [submits, setSubmits] = useState(0);
+  useEffect(() => {
+    const form = rootRef.current?.closest('form');
+    if (!form) return;
+    const onSubmit = (): void => {
+      awaiting.current = true;
+      setSubmits((n) => n + 1);
+    };
+    form.addEventListener('submit', onSubmit);
+    return () => form.removeEventListener('submit', onSubmit);
+  }, []);
+  useEffect(() => {
+    if (!awaiting.current || !hasErrors || !rootRef.current) return;
+    awaiting.current = false;
+    focusFirstInvalid(rootRef.current);
+  }, [submits, hasErrors]);
+  return { rootRef, settle: () => void (awaiting.current = false) };
 }
