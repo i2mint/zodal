@@ -533,7 +533,7 @@ export interface PaginationState {
  * The filter operators (Prisma-style), as a runtime list: the single source of the
  * {@link FilterOperator} type and of `FilterExpressionSchema`. Equality `eq` `ne`; comparison
  * `gt` `gte` `lt` `lte`; string `contains` `startsWith` `endsWith`; set `in` `notIn`; array
- * `arrayContains` `arrayContainsAny`; existence `isNull` `isNotNull`. The comparison operators
+ * `arrayContains` `arrayContainsAny` (a `Set` counts as one); existence `isNull` `isNotNull`. The comparison operators
  * never match a `null` or missing value.
  */
 export const FILTER_OPERATORS = [

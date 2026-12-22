@@ -28,6 +28,7 @@ from functools import cmp_to_key
 
 __all__ = ['apply_query', 'filter_to_function', 'matches_search', 'compare_sort_keys']
 
+_ARRAYS = (list, set, frozenset)  # what the array operators look into
 _MISSING = object()  # JavaScript's ``undefined``: an absent field
 _PREFIXED_INTEGER = re.compile(r'0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+')
 _DECIMAL = re.compile(r'[+-]?(Infinity|([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?)')
@@ -231,10 +232,10 @@ def _evaluate(operator, field_value, value):
     if operator == 'notIn':
         return not (isinstance(value, list) and _includes(value, field_value))
     if operator == 'arrayContains':
-        return isinstance(field_value, list) and _includes(field_value, value)
+        return isinstance(field_value, _ARRAYS) and _includes(field_value, value)
     if operator == 'arrayContainsAny':
         return (
-            isinstance(field_value, list)
+            isinstance(field_value, _ARRAYS)
             and isinstance(value, list)
             and any(_includes(field_value, v) for v in value)
         )

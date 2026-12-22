@@ -123,13 +123,11 @@ function evaluateCondition<T extends Record<string, any>>(
       case 'notIn':
         return Array.isArray(value) ? !listed(operand) : true;
 
-      // Array
+      // Array (or a Set: the value of a `z.set` field)
       case 'arrayContains':
-        return Array.isArray(fieldValue) ? fieldValue.includes(value) : false;
+        return holds(fieldValue, value);
       case 'arrayContainsAny':
-        return Array.isArray(fieldValue) && Array.isArray(value)
-          ? value.some((v) => fieldValue.includes(v))
-          : false;
+        return Array.isArray(value) && value.some((v) => holds(fieldValue, v));
 
       // Existence
       case 'isNull':
@@ -145,6 +143,10 @@ function evaluateCondition<T extends Record<string, any>>(
     }
   };
 }
+
+/** Is `value` one of the entries of this array or Set? */
+const holds = (entries: unknown, value: unknown): boolean =>
+  Array.isArray(entries) ? entries.includes(value) : entries instanceof Set && entries.has(value);
 
 const rankOf = (v: unknown): number => {
   switch (typeof v) {

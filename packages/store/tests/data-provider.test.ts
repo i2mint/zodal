@@ -148,6 +148,17 @@ describe('createInMemoryProvider - filtering', () => {
     expect(result.data).toHaveLength(3);
   });
 
+  it('filters by containment in a Set, the value of a z.set field (#209)', async () => {
+    const provider = createInMemoryProvider([
+      { id: '1', tags: new Set(['api', 'web']) },
+      { id: '2', tags: new Set(['web']) },
+    ]);
+    const ids = async (operator: 'arrayContains' | 'arrayContainsAny', value: unknown) =>
+      (await provider.getList({ filter: { field: 'tags', operator, value } })).data.map((r) => r.id);
+    expect(await ids('arrayContainsAny', ['api', 'x'])).toEqual(['1']);
+    expect(await ids('arrayContains', 'web')).toEqual(['1', '2']);
+  });
+
   it('combines multiple filters with AND', async () => {
     const provider = freshProvider();
     const result = await provider.getList({
