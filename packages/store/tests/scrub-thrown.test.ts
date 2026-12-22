@@ -759,6 +759,108 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
     }
   });
 
+  it('runs none of a class\'s methods while scrubbing, so none can go on for ever, start work or fail later', async () => {
+    let calls = 0;
+    class Session {
+      #id = 's1';
+      requests: Req[] = [];
+      url = `https://h/?k=${NEEDLE}`;
+      toJSON() {
+        calls++;
+        return { id: this.#id, open: this.requests.length };
+      }
+    }
+    class Req {
+      constructor(public path: string, public session: Session) {
+        session.requests.push(this);
+      }
+      toJSON() {
+        calls++;
+        return { path: this.path, session: this.session.toJSON() };
+      }
+    }
+    const session = new Session();
+    const reqs = Array.from({ length: 30 }, (_, i) => new Req(`/${i}`, session));
+    const out = scrub(Object.assign(new Error('failed'), { request: reqs[0] })) as any;
+    expect(calls).toBe(0);
+    expect(JSON.parse(JSON.stringify(out)).request).toEqual({ path: '/0', session: { url: 'https://h/?k=[secret]' } });
+
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    class Client {
+      #conn = 1;
+      key = NEEDLE;
+      async load() {
+        return this.#conn;
+      }
+      get ready() {
+        return this.load();
+      }
+      async toJSON() {
+        return this.#conn;
+      }
+    }
+    const client = (scrub({ client: new Client() }) as any).client;
+    expect(JSON.stringify(client)).toBe('{"key":"[secret]"}');
+    await new Promise((done) => setTimeout(done, 20));
+    process.off('unhandledRejection', unhandled);
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+
+  it('an accessor runs once, on the original, never on the copy', () => {
+    let opened = 0;
+    const pools = new WeakMap<object, object>();
+    class Client {
+      key = NEEDLE;
+      get pool() {
+        if (!pools.has(this)) pools.set(this, { id: ++opened });
+        return pools.get(this);
+      }
+    }
+    const live = new Client();
+    const { pool } = live;
+    const copy = (scrub({ live }) as any).live;
+    expect(copy).toBeInstanceOf(Client);
+    expect(copy.pool).toBe(pool);
+    expect(opened).toBe(1);
+  });
+
+  it('a method that is a field of the object itself is replaced: it would show the live original', () => {
+    class Client {
+      url = 'https://h/';
+      key = NEEDLE;
+      toJSON = () => ({ url: this.url });
+      [inspect.custom] = () => new Map([['key', this.key]]);
+    }
+    const live = new Client();
+    const copy = (scrub({ live }) as any).live;
+    live.url += NEEDLE;
+    expect(JSON.stringify(copy)).toBe('{"url":"https://h/","key":"[secret]"}');
+    expect(inspect(copy, { depth: null })).not.toContain(NEEDLE);
+  });
+
+  it('a text a method takes from outside the object is cleaned when it is shown', () => {
+    const tokens = { current: NEEDLE };
+    class Client {
+      key = NEEDLE;
+      toString() {
+        return `client ${tokens.current}`;
+      }
+    }
+    expect(String((scrub({ c: new Client() }) as any).c)).toBe('client [secret]');
+  });
+
+  it('direct fields of a function, and those under a symbol, wait until ordinary fields were read', () => {
+    const many = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [`f${i}`, { i }]));
+    const bySymbol = Object.fromEntries(Array.from({ length: 50 }, (_, i) => [Symbol(`s${i}`), { i }]));
+    const config = { a: { b: { c: 'useful' } } };
+    for (const first of [{ model: Object.assign(() => {}, many) }, { state: bySymbol }]) {
+      const e = Object.assign(new Error('clean'), first, { config });
+      expect((scrub(e, 20) as any).config).toBe(config);
+      expect(config).toEqual({ a: { b: { c: 'useful' } } });
+    }
+  });
+
   it('does not start a lazy promise', () => {
     let started = 0;
     class Lazy extends Promise<unknown> {
