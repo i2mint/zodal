@@ -79,6 +79,24 @@ grid.leftOut;                     // of all items, those `undated` or `invalid`;
 
 For a timestamp or a `Date`, `dayOf(value, timeZone)` gives its day, and `undefined` for what is no date (such an item is then `undated`; pass a text as it is to have it reported as `invalid`). Draw an `approximate` bar so that it differs by more than its colour.
 
+The same items as a list to read from today on, and as a file for a calendar app:
+
+```typescript
+import { agenda, toICalendar } from '@zodal/ui/logic';
+
+const list = agenda(events, { datesOf: (e) => ({ start: e.from, end: e.to }), maxDays: 60 });
+list.now;       // on today, the first to end first; those longer than maxDays are in list.longNow
+list.months;    // [{ month: '2027-01', items }, ...]: still to come, by the month each begins in
+list.earlier;   // over, the latest first
+list.leftOut;   // `undated` and `invalid` items
+
+const { text, leftOut } = toICalendar(events, {
+  eventOf: (e) => ({ uid: `${e.id}@example.org`, summary: e.title, start: e.from, end: e.to, url: e.link }),
+});
+```
+
+`text` is the content of the `.ics` file (all-day events). Keep each `uid` the same from one export to the next, and a second import updates the events rather than adding them again.
+
 ## What's Inside
 
 - **Generators** -- `toColumnDefs()`, `toFormConfig()`, `toFilterConfig()` (headless, framework-agnostic)
