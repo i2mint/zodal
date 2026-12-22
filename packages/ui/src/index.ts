@@ -247,4 +247,4 @@ export { toPrompt } from './prompt.js';
 export { toCode } from './codegen.js';
 export type { CodegenOptions, WriteResult } from './codegen.js';
 
-// Label families, the row swipe gesture and the calendar grid live on their own entry, '@zodal/ui/logic', and only there.
+// Label families, the row swipe gesture and the calendar (grid, agenda, `.ics`) live on their own entry, '@zodal/ui/logic', and only there.

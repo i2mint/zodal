@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   addDays,
   addMonths,
+  agenda,
   dayLabel,
   dayOf,
   daysBetween,
@@ -9,6 +10,7 @@ import {
   monthGrid,
   monthLabel,
   monthOf,
+  toICalendar,
   weekdayLabels,
   type ItemDates,
   type MonthGrid,
@@ -179,5 +181,109 @@ describe('monthGrid', () => {
     expect(monthGrid([{ start: new Date(0) }], { month: '2026-12' }).leftOut.invalid).toHaveLength(1);
     expect(() => monthGrid([], { month: '2026-13' })).toThrow(RangeError);
     expect(() => monthGrid([], { month: '2026-12', maxLanes: NaN })).toThrow(RangeError);
+  });
+});
+
+describe('agenda', () => {
+  const ids = (placed: readonly { item: Item }[]) => placed.map((p) => p.item.id);
+  const items = [
+    item('jan', '2027-01-05'),
+    item('over', '2026-12-01', '2026-12-21'),
+    item('last day', '2026-12-10', '2026-12-22'),
+    item('first day', '2026-12-22', '2026-12-30'),
+    item('season', '2026-06-01', '2027-06-01'),
+    item('no day'),
+    item('backwards', '2026-12-22', '2026-12-20'),
+    item('tomorrow, long', '2026-12-23', '2027-12-23'),
+    item('tomorrow', '2026-12-23'),
+    item('long over', '2026-01-01', '2026-12-21', { approximate: true }),
+    item('older', '2025-05-05'),
+    item('next year too', '2028-01-05'),
+  ];
+
+  it('earlier, on now, then by month: every item in one place', () => {
+    const list = agenda(items, { today: TODAY, maxDays: 60 });
+    expect(ids(list.earlier)).toEqual(['over', 'long over', 'older']);
+    expect(ids(list.now)).toEqual(['last day', 'first day']);
+    expect(ids(list.longNow)).toEqual(['season']);
+    expect(list.months.map((m) => [m.month, ids(m.items)])).toEqual([
+      ['2026-12', ['tomorrow', 'tomorrow, long']],
+      ['2027-01', ['jan']],
+      ['2028-01', ['next year too']],
+    ]);
+    expect([list.leftOut.undated, list.leftOut.invalid].map((x) => x.map((i) => i.id))).toEqual([['no day'], ['backwards']]);
+    expect(list.earlier[1]).toMatchObject({ start: '2026-01-01', end: '2026-12-21', approximate: true });
+  });
+
+  it('ties keep the order given; without `maxDays` nothing is long; no items, no months', () => {
+    const same = ['b', 'a', 'c'].map((id) => item(id, '2026-12-22'));
+    expect(ids(agenda(same, { today: TODAY }).now)).toEqual(['b', 'a', 'c']);
+    expect(ids(agenda(items, { today: TODAY }).now)).toContain('season');
+    expect(agenda([])).toMatchObject({ earlier: [], now: [], longNow: [], months: [], today: dayOf(Date.now()) });
+  });
+
+  it('`today` must be a day', () => {
+    expect(() => agenda(items, { today: 'today' })).toThrow(RangeError);
+  });
+});
+
+describe('toICalendar', () => {
+  const stamp = new Date('2026-12-22T10:20:30.456Z');
+  type Row = { id: string; title: string; from?: string; to?: string; guess?: boolean; note?: string; link?: string };
+  const file = (rows: Row[], more: object = {}) =>
+    toICalendar(rows, {
+      stamp,
+      eventOf: (r) => ({ uid: `${r.id}@example.org`, summary: r.title, start: r.from, end: r.to, approximate: r.guess, description: r.note, url: r.link }),
+      ...more,
+    });
+  /** The lines as a calendar app reads them: folded ones joined again. */
+  const read = (text: string) => text.replace(/\r\n /g, '').split('\r\n');
+
+  it('an all-day event, its end the day after the last', () => {
+    const { text, leftOut } = file([{ id: '1', title: 'Harvest', from: '2026-12-30', to: '2026-12-31', guess: true }, { id: '2', title: 'Later' }, { id: '3', title: 'Odd', from: '2026-02-30' }], { name: 'Farm' });
+    expect(text.split('\r\n')).toEqual([
+      'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//zodal//ui//EN', 'CALSCALE:GREGORIAN', 'X-WR-CALNAME:Farm',
+      'BEGIN:VEVENT', 'UID:1@example.org', 'DTSTAMP:20261222T102030Z', 'DTSTART;VALUE=DATE:20261230', 'DTEND;VALUE=DATE:20270101',
+      'SUMMARY:Harvest', 'STATUS:TENTATIVE', 'TRANSP:TRANSPARENT', 'END:VEVENT', 'END:VCALENDAR', '',
+    ]);
+    expect([leftOut.undated.map((r) => r.id), leftOut.invalid.map((r) => r.id)]).toEqual([['2'], ['3']]);
+  });
+
+  it('no text of an item can add a line of its own', () => {
+    const nasty = 'a\r\nEND:VEVENT\rATTENDEE:x\nSTATUS:X \\ ; , \u0000\u000b\u0085y\u2028z';
+    const { text } = file([{ id: nasty, title: nasty, from: TODAY, note: nasty, link: `https://example.org/${nasty}` }], { name: nasty, prodId: nasty });
+    expect(text).not.toMatch(/[\u0085\u2028]/);
+    const names = read(text).filter(Boolean).map((line) => /^[A-Z-]+/.exec(line)?.[0]);
+    expect(names).toEqual(['BEGIN', 'VERSION', 'PRODID', 'CALSCALE', 'X-WR-CALNAME', 'BEGIN', 'UID', 'DTSTAMP', 'DTSTART', 'DTEND', 'SUMMARY', 'DESCRIPTION', 'URL', 'STATUS', 'TRANSP', 'END', 'END']);
+    expect(read(text)).toContain('SUMMARY:a\\nEND:VEVENT\\nATTENDEE:x\\nSTATUS:X \\\\ \\; \\, \\ny\\nz');
+  });
+
+  it('a long line is folded at 75 bytes, never inside a character', () => {
+    const title = `${'é'.repeat(50)}${'🌾'.repeat(40)}${'x'.repeat(200)}`;
+    const { text } = file([{ id: '1', title, from: TODAY }]);
+    const bytes = text.split('\r\n').map((line) => new TextEncoder().encode(line).length);
+    expect(Math.max(...bytes)).toBeLessThanOrEqual(75);
+    expect(Math.max(...bytes)).toBeGreaterThan(70);
+    expect(text).not.toMatch(/[\ud800-\udbff]\r\n/);
+    expect(read(text)).toContain(`SUMMARY:${title}`);
+  });
+
+  it('untyped rows: a missing title or a number does not lose the file, a missing uid is named', () => {
+    const rows = [{ id: '1', title: null, from: TODAY, note: 5, link: new URL('https://example.org/x') }, { id: '2', title: 'Odd end', from: TODAY, to: 0 }];
+    const { text, leftOut } = file(rows as never);
+    expect(read(text)).toEqual(expect.arrayContaining(['UID:1@example.org', 'DESCRIPTION:5', 'URL:https://example.org/x']));
+    expect(text).not.toMatch(/SUMMARY|null/);
+    expect(leftOut.invalid).toHaveLength(1);
+    expect(() => toICalendar([{ t: 'Fair' }], { eventOf: (r) => ({ uid: '', summary: r.t, start: TODAY }) })).toThrow(/"Fair" \(2026-12-22\) has no uid/);
+  });
+
+  it('what is no part of an address is encoded, and an address of spaces is none', () => {
+    const { text } = file([{ id: '1', title: 'A', from: TODAY, link: 'https://example.org/a\\nb "c"?q=1,2;3' }, { id: '2', title: 'B', from: TODAY, link: '  ' }]);
+    expect(read(text).filter((l) => l.startsWith('URL'))).toEqual(['URL:https://example.org/a%5Cnb%20%22c%22?q=1,2;3']);
+  });
+
+  it('an end that means "for ever" has no day after it', () => {
+    const { text } = file([{ id: '1', title: 'Open', from: TODAY, to: '9999-12-31' }, { id: '2', title: 'Last', from: '9999-12-31' }]);
+    expect(read(text).filter((line) => /^DT(START|END)/.test(line))).toEqual(['DTSTART;VALUE=DATE:20261222', 'DTEND;VALUE=DATE:99991231', 'DTSTART;VALUE=DATE:99991231']);
   });
 });

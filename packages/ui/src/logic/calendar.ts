@@ -1,10 +1,11 @@
 /**
- * Calendar logic (i2mint/zodal#192): dated items laid out in the week rows of a month.
+ * Calendar logic (i2mint/zodal#192): dated items laid out in the week rows of a month, or grouped as an agenda.
  *
  * `monthGrid(items, { month, datesOf })` places each item in the weeks it touches, as a bar with a
  * lane (its row in the week), clipped at the week's edges, and says what is not drawn: bars past
  * `maxLanes` (per day, for a "+n"), and items with no day, longer than `maxDays`, or with dates that
- * cannot be read. Pure data for any renderer: no DOM, no date library, no dependency.
+ * cannot be read. `agenda(items, { datesOf })` groups the same items as a list: what is over, what is on
+ * today, then month by month. Pure data for any renderer: no DOM, no date library, no dependency.
  *
  * A day is a `YYYY-MM-DD` string and a month a `YYYY-MM` string, with no time and no zone, so nothing
  * shifts by a day. Ends are inclusive: `{ start: '2026-12-24', end: '2026-12-26' }` is three days.
@@ -207,6 +208,15 @@ export function weekdayLabels(
   return Array.from({ length: DAYS_PER_WEEK }, (_, i) => labelOf(addDays(sunday, weekStartsOn + i), locale, { weekday: style }));
 }
 
+/** An item's days as they were read, or why it has none. */
+export function placeItem<T>(item: T, datesOf: (item: T) => ItemDates): PlacedItem<T> | 'undated' | 'invalid' {
+  const { start, end, approximate = false } = datesOf(item);
+  if (start == null || start === '') return 'undated';
+  const last = end == null || end === '' ? start : end;
+  return isDay(start) && isDay(last) && last >= start ? { item, start, end: last, approximate } : 'invalid';
+}
+const ownDates = (item: unknown): ItemDates => item as ItemDates;
+
 /** 1970-01-01 was a Thursday. */
 const weekdayOf = (n: number): number => (((n + 4) % DAYS_PER_WEEK) + DAYS_PER_WEEK) % DAYS_PER_WEEK;
 
@@ -228,7 +238,7 @@ export function monthGrid<T extends ItemDates>(items: readonly T[], options: Mon
 export function monthGrid<T>(items: readonly T[], options: MonthGridOptions<T>): MonthGrid<T>;
 export function monthGrid<T>(items: readonly T[], options: MonthGridSettings & Partial<MonthGridOptions<T>>): MonthGrid<T> {
   const { month, weekStartsOn = 1, today = dayOf(Date.now()), maxLanes = DEFAULT_MAX_LANES, maxDays = Infinity } = options;
-  const datesOf = options.datesOf ?? ((item: T) => item as ItemDates);
+  const datesOf = options.datesOf ?? ownDates;
   if (!(maxLanes >= 0)) throw new RangeError(`maxLanes must be >= 0, got ${maxLanes}`);
   const first = numberOrThrow(`${month}-01`);
   const next = shiftMonth(first, 1);
@@ -239,19 +249,13 @@ export function monthGrid<T>(items: readonly T[], options: MonthGridSettings & P
   const leftOut: MonthGrid<T>['leftOut'] = { undated: [], long: [], invalid: [] };
   const placed: { of: PlacedItem<T>; start: number; end: number }[] = [];
   for (const item of items) {
-    const { start, end, approximate = false } = datesOf(item);
-    if (start == null || start === '') {
-      leftOut.undated.push(item);
+    const of = placeItem(item, datesOf);
+    if (typeof of === 'string') {
+      leftOut[of].push(item);
       continue;
     }
-    const from = dayNumber(start);
-    const to = end == null || end === '' ? from : dayNumber(end);
-    if (from === undefined || to === undefined || to < from) {
-      leftOut.invalid.push(item);
-      continue;
-    }
+    const [from, to] = [numberOrThrow(of.start), numberOrThrow(of.end)];
     if (from > gridEnd || to < gridStart) continue;
-    const of: PlacedItem<T> = { item, start, end: end || start, approximate };
     if (to - from + 1 > maxDays) leftOut.long.push(of);
     else placed.push({ of, start: from, end: to });
   }
@@ -284,4 +288,68 @@ export function monthGrid<T>(items: readonly T[], options: MonthGridSettings & P
     return { days, bars };
   });
   return { month, weeks, leftOut };
+}
+
+export interface AgendaSettings {
+  /** The day the list is read on. Default: today in the browser's time zone. */
+  today?: Day;
+  /** What is on today and lasts longer than this many days (a season, an open window) goes in `longNow`. Default: none. */
+  maxDays?: number;
+}
+
+export interface AgendaOptions<T> extends AgendaSettings {
+  /** When an item takes place. Needed unless the items themselves have `start`, `end` and `approximate`. */
+  datesOf: (item: T) => ItemDates;
+}
+
+/** The items as a list to read from today on. Every item is in exactly one place. */
+export interface Agenda<T> {
+  today: Day;
+  /** Over before today, the latest to end first: show it folded. */
+  earlier: PlacedItem<T>[];
+  /** On today, the first to end first. */
+  now: PlacedItem<T>[];
+  /** On today, but longer than `maxDays`, the first to end first: show it folded. */
+  longNow: PlacedItem<T>[];
+  /** Still to come, by the month each begins in. Only months that have one. */
+  months: { month: Month; items: PlacedItem<T>[] }[];
+  /** Items with no `start`, and those whose dates are no days or end before they start. */
+  leftOut: { undated: T[]; invalid: T[] };
+}
+
+/**
+ * Group the items as an agenda: earlier, on now, then by month. Items that tie keep the order of `items`.
+ *
+ * @example
+ * ```typescript
+ * const list = agenda(events, { datesOf: (e) => ({ start: e.from, end: e.to }), maxDays: 60 });
+ * for (const { month, items } of list.months) section(monthLabel(month), items);
+ * ```
+ */
+export function agenda<T extends ItemDates>(items: readonly T[], options?: AgendaSettings & Partial<AgendaOptions<T>>): Agenda<T>;
+export function agenda<T>(items: readonly T[], options: AgendaOptions<T>): Agenda<T>;
+export function agenda<T>(items: readonly T[], options: AgendaSettings & Partial<AgendaOptions<T>> = {}): Agenda<T> {
+  const { today = dayOf(Date.now())!, maxDays = Infinity, datesOf = ownDates } = options;
+  numberOrThrow(today);
+  const list: Agenda<T> = { today, earlier: [], now: [], longNow: [], months: [], leftOut: { undated: [], invalid: [] } };
+  const coming: PlacedItem<T>[] = [];
+  for (const item of items) {
+    const of = placeItem(item, datesOf);
+    if (typeof of === 'string') list.leftOut[of].push(item);
+    else if (of.end < today) list.earlier.push(of);
+    else if (of.start > today) coming.push(of);
+    else (daysBetween(of.start, of.end) + 1 > maxDays ? list.longNow : list.now).push(of);
+  }
+  // Days of this form sort as text does.
+  const order = (a: Day, b: Day) => (a < b ? -1 : a > b ? 1 : 0);
+  list.earlier.sort((a, b) => order(b.end, a.end) || order(b.start, a.start));
+  for (const on of [list.now, list.longNow]) on.sort((a, b) => order(a.end, b.end) || order(a.start, b.start));
+  coming.sort((a, b) => order(a.start, b.start) || order(a.end, b.end));
+  for (const of of coming) {
+    const month = monthOf(of.start);
+    const last = list.months[list.months.length - 1];
+    if (last?.month === month) last.items.push(of);
+    else list.months.push({ month, items: [of] });
+  }
+  return list;
 }
