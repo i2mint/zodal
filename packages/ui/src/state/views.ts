@@ -92,20 +92,24 @@ export interface ViewStoreProvider {
   /** Conditional writes (`capabilities.versioned`): used, when present, to make a write atomic. */
   getVersioned?(id: string): Promise<{ item: unknown; version: string | number }>;
   updateIfVersion?(id: string, patch: Partial<StoredView>, expected: string | number): Promise<unknown>;
+  deleteIfVersion?(id: string, expected: string | number): Promise<unknown>;
 }
 
-/** A write refused because the stored view changed (or was deleted) since this store read it. */
+/** A write or a delete refused because the stored view changed (or was deleted) since this store read it. */
 export class StaleViewError extends Error {
   constructor(
     readonly viewId: string,
     readonly expected: number,
-    /** The stored version now, or `undefined` when the view was deleted. */
+    /** The stored version now, or `undefined` when the view was deleted, or is one this version cannot read. */
     readonly actual: number | undefined,
+    readonly unreadable = false,
   ) {
     super(
-      actual === undefined
+      unreadable
+        ? `view '${viewId}' was changed since it was read, into one this version cannot read`
+        : actual === undefined
         ? `view '${viewId}' was deleted since it was read`
-        : `view '${viewId}' changed since it was read (version ${expected}, now ${actual}): your changes are kept over the new version; save again`,
+        : `view '${viewId}' changed since it was read (version ${expected}, now ${actual}): nothing was written, and unsaved changes are kept over the new version; try again`,
     );
     this.name = 'StaleViewError';
   }
@@ -341,11 +345,13 @@ export interface ViewStore {
   rename(id: string, name: string): Promise<View>;
   setPinned(id: string, pinned: boolean): Promise<View>;
   /**
-   * Delete a stored view; views made over it keep how they look (re-based onto its base). Refused when
-   * a view resting on it holds parts this version cannot read, in its own record or the removed one, or
+   * Delete a stored view; views made over it, also those made elsewhere since the last read, keep how
+   * they look: re-based onto its base, and named in `rebased`. Reads the views again first, and is
+   * refused (`StaleViewError`, the new version now shown) when this one changed since it was read;
+   * one already deleted elsewhere is no error. Also refused when a view resting on it holds parts this version cannot read, in its own record or the removed one, or
    * when the removed one clears a part this version does not know: it could not keep how it looks.
    */
-  remove(id: string): Promise<void>;
+  remove(id: string): Promise<{ rebased: string[] }>;
   /** Which layer set each part of the draft (`'default'`, a view id, `'changes'`). */
   provenance(): Partial<Record<ViewPart, string>>;
   /** The active view and its changes, for the URL; a personal view is inlined over a view others can read. */
@@ -667,6 +673,9 @@ export function createViewStore(
     }
   };
 
+  const staleNow = (id: string, expected: number, now: Awaited<ReturnType<typeof storedVersion>>) =>
+    new StaleViewError(id, expected, now.version, now.raw !== undefined && now.version === undefined);
+
   /** The whole membership shown over the active view: the replaced parts and anything else the changes narrow. */
   const coverNow = (): { id: string; overlay: ViewOverlay } => {
     const overlay = emptyViewOverlay();
@@ -716,7 +725,7 @@ export function createViewStore(
       const now = await storedVersion(id);
       if (now.version !== rec.version) {
         reload(id, now.raw);
-        throw new StaleViewError(id, rec.version, now.version);
+        throw staleNow(id, rec.version, now);
       }
       // What a newer version wrote in the record just read, and this one cannot read, goes back as it was.
       const foreign = now.raw ? foreignIn(now.raw) : undefined;
@@ -728,7 +737,7 @@ export function createViewStore(
         if (!isWriteConflict(e) && !isNotFound(e)) throw e;
         const after = await storedVersion(id);
         reload(id, after.raw);
-        throw new StaleViewError(id, rec.version, after.version);
+        throw staleNow(id, rec.version, after);
       }
       stored.set(id, next);
       // Only the parts written back as they were: one the new overlay sets or clears is no longer set aside.
@@ -794,10 +803,12 @@ export function createViewStore(
             noteSetAside(p.data, read);
           }
         }
-        // A write made here since the read started stands: the read may predate it.
+        // A write made here since the read started stands, the read may predate it; unless it read a
+        // later version, someone else's over mine.
         for (const [id, at] of touched) {
           if (at <= since) continue;
           const mine = prior.get(id);
+          if (mine && (stored.get(id)?.version ?? 0) > mine.version) continue;
           if (mine) stored.set(id, mine);
           else stored.delete(id);
           const aside = priorSetAside.get(id);
@@ -864,6 +875,18 @@ export function createViewStore(
     keepShownIfUnreadable(shownNow);
     emit();
     return viewOrThrow(viewId);
+  };
+
+  const refresh = async (): Promise<ViewStoreState> => {
+    if (hydrating && !hydrated) await hydrating.catch(() => undefined); // a first read in flight: let it apply a pending link
+    hydrating = null;
+    await hydrate();
+    // The unsaved changes stay changes over the active view's new version: never what it looked
+    // like before (a later Save would undo someone else's change without a conflict).
+    if (!byId.has(activeId)) activeId = ALL_VIEW_ID; // deleted elsewhere: the changes apply over "All"
+    changes = changesFor(activeId, applyViewOverlay(viewOrThrow(activeId), changes), changes);
+    emit();
+    return state;
   };
 
   return {
@@ -938,17 +961,7 @@ export function createViewStore(
       const now = { draft: state.draft, activeId, chosen: chosenIn(activeId, changes) };
       return serial('\u0000saveAs', () => saveAsNow(name, options, now));
     },
-    async refresh() {
-      if (hydrating && !hydrated) await hydrating.catch(() => undefined); // a first read in flight: let it apply a pending link
-      hydrating = null;
-      await hydrate();
-      // The unsaved changes stay changes over the active view's new version: never what it looked
-      // like before (a later Save would undo someone else's change without a conflict).
-      if (!byId.has(activeId)) activeId = ALL_VIEW_ID; // deleted elsewhere: the changes apply over "All"
-      changes = changesFor(activeId, applyViewOverlay(viewOrThrow(activeId), changes), changes);
-      emit();
-      return state;
-    },
+    refresh,
     async rename(id, name) {
       await write(id, () => ({ name }));
       emit();
@@ -960,7 +973,23 @@ export function createViewStore(
       return viewOrThrow(id);
     },
     async remove(id) {
-      const rec = storedOrThrow(id, 'remove');
+      storedOrThrow(id, 'remove');
+      await queues.get(id); // a write of this store still running is no one else's
+      const seen = storedOrThrow(id, 'remove').version;
+      const wasActive = activeId === id;
+      const showAll = () => {
+        activeId = ALL_VIEW_ID;
+        changes = emptyViewOverlay();
+        emit();
+      };
+      await refresh();
+      const rec = stored.get(id);
+      if (!rec && !unreadableIds.has(id)) {
+        // Already deleted elsewhere: whoever did it re-based the views over it.
+        if (wasActive && activeId === ALL_VIEW_ID) showAll();
+        return { rebased: [] };
+      }
+      if (!rec || rec.version !== seen) throw new StaleViewError(id, seen, rec?.version, !rec);
       const children = [...stored.values()].filter((s) => s.base === id);
       // A child's look includes what this version cannot read (in its record or this one): re-basing it would lose that.
       // So does what it does not show thanks to this one, which clears a part this version does not know and the base sets.
@@ -980,16 +1009,31 @@ export function createViewStore(
         const look = resolve(child.id).view;
         await write(child.id, () => ({ base: rec.base ?? null, overlay: overlayOver(rec.base, look, chosenIn(child.id), child.id) }));
       }
-      await serial(id, () => Promise.resolve(provider.delete(id)));
+      await serial(id, async () => {
+        const now = await storedVersion(id);
+        if (!now.raw) return; // deleted elsewhere meanwhile
+        const stale = (actual: Awaited<ReturnType<typeof storedVersion>>) => {
+          reload(id, actual.raw);
+          return staleNow(id, rec.version, actual);
+        };
+        if (now.version !== rec.version) throw stale(now);
+        try {
+          if (now.opaque !== undefined && provider.deleteIfVersion) await provider.deleteIfVersion(id, now.opaque);
+          else await provider.delete(id);
+        } catch (e) {
+          if (isNotFound(e)) return;
+          if (!isWriteConflict(e)) throw e;
+          const after = await storedVersion(id);
+          if (after.raw) throw stale(after);
+        }
+      });
       stored.delete(id);
       setAside.delete(id);
       touch(id);
       reindex();
-      if (activeId === id) {
-        activeId = ALL_VIEW_ID;
-        changes = emptyViewOverlay();
-      }
-      emit();
+      if (activeId === id) showAll();
+      else emit();
+      return { rebased: children.map((c) => c.id) };
     },
     provenance() {
       const { provenance } = resolve(activeId);

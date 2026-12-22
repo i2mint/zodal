@@ -141,6 +141,99 @@ describe('lifecycle: no autosave', () => {
     expect({ membership: after.membership, ordering: after.ordering }).toEqual({ membership: mine.membership, ordering: mine.ordering });
     expect(((await storage.getOne('mine')) as StoredView).base).toBeNull(); // cleared in storage, not left dangling
   });
+
+  const team = (): StoredView => ({ id: 'team', name: 'Team', scope: 'shared', version: 1, overlay: { values: { ordering: byPlays }, unset: [] } });
+  for (const [name, wrap] of [['conditional writes', (p: ReturnType<typeof memory>) => p], ['read then write', plain]] as const) {
+    it(`remove refuses a view someone else changed since it was read, shows it, and goes through when asked again (${name})`, async () => {
+      const storage = memory([team()]);
+      const { remove, ...views } = createViewStore(songs, wrap(storage));
+      await views.hydrate();
+      await storage.update('team', { version: 2, name: 'Team (theirs)' });
+      await expect(remove('team')).rejects.toMatchObject({ name: 'StaleViewError', expected: 1, actual: 2 });
+      expect(views.get().views.find((v) => v.id === 'team')).toMatchObject({ name: 'Team (theirs)', version: 2 });
+      expect(await remove('team')).toEqual({ rebased: [] });
+      await expect(storage.getOne('team')).rejects.toThrow();
+    });
+
+    it(`a change that lands between the last check and the delete (${name})`, async () => {
+      const storage = memory([team()]);
+      const views = createViewStore(songs, wrap(storage));
+      await views.hydrate();
+      const list = storage.getList;
+      storage.getList = async (params) => {
+        const answer = await list(params);
+        await storage.update('team', { version: 2 });
+        return answer;
+      };
+      await expect(views.remove('team')).rejects.toMatchObject({ name: 'StaleViewError', actual: 2 });
+      expect(await storage.getOne('team')).toMatchObject({ version: 2 });
+    });
+
+    it(`one already deleted elsewhere is removed without an error (${name})`, async () => {
+      const storage = memory([team()]);
+      const views = createViewStore(songs, wrap(storage));
+      await views.hydrate();
+      views.select('team');
+      views.edit({ membership: jazzRule });
+      await storage.delete('team');
+      expect(await views.remove('team')).toEqual({ rebased: [] });
+      expect(views.get()).toMatchObject({ activeId: ALL_VIEW_ID, modified: false });
+    });
+  }
+
+  it('remove re-bases, and names, a view someone else made over it since the last read', async () => {
+    const storage = memory([team()]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    await storage.create({ id: 'theirs', name: 'Theirs', scope: 'personal', version: 1, base: 'team', overlay: { values: { 'presentation.mode': 'grid' }, unset: [] } });
+    expect(await views.remove('team')).toEqual({ rebased: ['theirs'] });
+    expect(await storage.getOne('theirs')).toMatchObject({ base: null, overlay: { values: { ordering: byPlays, 'presentation.mode': 'grid' } } });
+  });
+
+  it('with conditional writes, a change that lands during the delete itself is kept', async () => {
+    const storage = memory([team()]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    const remove = storage.deleteIfVersion!;
+    storage.deleteIfVersion = async (id, expected) => {
+      await storage.update('team', { version: 2 });
+      return remove(id, expected);
+    };
+    await expect(views.remove('team')).rejects.toMatchObject({ name: 'StaleViewError', expected: 1, actual: 2 });
+    expect(views.get().views.find((v) => v.id === 'team')).toMatchObject({ version: 2 });
+  });
+
+  it('remove right after a rename of the same view is not a conflict with itself', async () => {
+    const storage = memory([team()]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    const renamed = views.rename('team', 'Ours');
+    await expect(views.remove('team')).resolves.toEqual({ rebased: [] });
+    await renamed;
+  });
+
+  it('remove refuses one a newer version rewrote into what this one cannot read, and says so', async () => {
+    const storage = memory([team()]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    await storage.update('team', { version: 2, scope: 'everyone' as never });
+    await expect(views.remove('team')).rejects.toThrow(/cannot read/);
+    expect(await storage.getOne('team')).toMatchObject({ version: 2 });
+  });
+
+  it('refresh takes a later version than the one written here while it was reading', async () => {
+    const storage = memory([team()]);
+    const views = createViewStore(songs, storage);
+    await views.hydrate();
+    const list = storage.getList;
+    storage.getList = async (params) => {
+      await views.rename('team', 'Ours'); // version 2, since the read started
+      await storage.update('team', { name: 'Theirs', version: 3 });
+      return list(params);
+    };
+    await views.refresh();
+    expect(views.get().views.find((v) => v.id === 'team')).toMatchObject({ name: 'Theirs', version: 3 });
+  });
 });
 
 describe('overlays and provenance', () => {
