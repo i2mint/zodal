@@ -403,8 +403,11 @@ export function createMutations<T extends Record<string, any>>(
   /** The list with the outcome of a mutation the provider has carried out. */
   function withStored(items: T[], belongs: (item: T) => boolean, kind: MutationKind, itemId: string, answer: unknown): T[] {
     if (kind === 'delete') return items.filter((x) => idOf(x) !== itemId);
+    if (!answer || typeof answer !== 'object') return items; // a provider that answers nothing: the list as read
     const item = answer as T;
-    const at = indexOf(items, idOf(item));
+    // An update may change the id: the list may have the item under the old one, or already the new.
+    const old = kind === 'update' ? indexOf(items, itemId) : -1;
+    const at = old === -1 ? indexOf(items, idOf(item)) : old;
     if (at === -1) return kind === 'create' && belongs(item) ? [...items, item] : items;
     return items.map((x, i) => (i === at ? item : x));
   }

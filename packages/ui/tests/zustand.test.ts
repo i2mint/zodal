@@ -674,11 +674,11 @@ describe('createZustandStoreSlice: the list, its views and the mutations togethe
     const held = new Promise<void>((done) => (open = done));
     return { held, open };
   };
-  const make = async (mode: 'optimistic' | 'undoable' | 'pessimistic' = 'optimistic') => {
+  const make = async (mode: 'optimistic' | 'undoable' | 'pessimistic' = 'optimistic', options: { evaluate?: (items: readonly TestItem[]) => readonly TestItem[] } = {}) => {
     const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
     const seen: any[] = [];
     let state: any;
-    const slice = createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { mode, undoSeconds: 60, onFeedback: (f) => seen.push(f) });
+    const slice = createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { mode, undoSeconds: 60, onFeedback: (f) => seen.push(f), ...options });
     state = slice((fn) => { state = { ...state, ...fn(state) }; }, () => state);
     await state.fetchData();
     return { provider, seen, state: () => state as ReturnType<typeof slice>, shown: () => state.items.map((x: TestItem) => x.id) as string[] };
@@ -695,6 +695,12 @@ describe('createZustandStoreSlice: the list, its views and the mutations togethe
     expect(state().selection).toMatchObject({ query: { filter: active, search: 'Alp' } });
     state().setGlobalFilter('');
     await state().fetchData!({ filter: active, search: 'Gam' });
+    state().selectAllMatching();
+    expect(state().selection).toMatchObject({ query: { search: 'Gam' } });
+    state().setGlobalFilter('Alp'); // the store's own search goes first
+    state().selectAllMatching();
+    expect(state().selection).toMatchObject({ query: { search: 'Alp' } });
+    state().setGlobalFilter('');
     state().selectAllMatching();
     expect((await resolveSelectionIds(provider, state().selection)).ids).toEqual(['3']);
   });
@@ -762,6 +768,43 @@ describe('createZustandStoreSlice: the list, its views and the mutations togethe
       await fetched;
       expect(shown()).toEqual(expected);
       expect(state().totalCount).toBe(total);
+    }
+  });
+
+  it('whether a new item matches is for the `evaluate` option to say, and one that cannot say adds nothing', async () => {
+    const cases = [
+      [(items: readonly TestItem[]) => items, ['1', '2', '3', '9']],
+      [() => [], ['1', '2', '3']],
+      [() => { throw new Error('unknown operator'); }, ['1', '2', '3']],
+    ] as const;
+    for (const [evaluate, expected] of cases) {
+      const { provider, state, shown } = await make('pessimistic', { evaluate });
+      const { getList } = provider;
+      const slow = deferred();
+      provider.getList = async (p) => { const answer = await getList(p); await slow.held; return answer; };
+      const fetched = state().fetchData!();
+      await state().createItem!({ id: '9', name: 'New', status: 'active', priority: 1 });
+      slow.open();
+      await fetched;
+      expect(shown()).toEqual(expected);
+      expect(state().error).toBe(null);
+    }
+  });
+
+  it('an update stored meanwhile may change the id, or be answered with nothing', async () => {
+    for (const answers of [true, false]) {
+      const { provider, state, shown } = await make('pessimistic');
+      const { getList } = provider;
+      const slow = deferred();
+      provider.getList = async (p) => { const answer = await getList(p); await slow.held; return answer; };
+      provider.update = (async (id: string, data: Partial<TestItem>) =>
+        answers ? { ...sampleData.find((x) => x.id === id)!, ...data } : undefined) as typeof provider.update;
+      const fetched = state().fetchData!();
+      await Promise.resolve(state().updateItem!('2', { id: '20' })).catch(() => {});
+      slow.open();
+      await fetched;
+      expect(shown()).toEqual(['1', answers ? '20' : '2', '3']);
+      expect(state().error).toBe(null);
     }
   });
 
