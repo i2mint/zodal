@@ -162,7 +162,9 @@ export function createMutations<T extends Record<string, any>>(
   /** Unsettled mutations' list transforms, in call order (re-applied after a refetch). */
   const overlays = new Map<string, (items: T[]) => T[]>();
   /** Undoable mutations in their window: release (send now) or cancel (undo). */
-  const windows = new Map<string, { release: () => void; cancel: () => void; hold: (on: boolean) => void; itemId: string }>();
+  const windows = new Map<string, { release: () => void; cancel: () => void; hold: (on: boolean) => void; itemId: string; isOwn?: () => boolean; madeBy?: string }>();
+  /** The keys of deleted items, in order: a create open then no longer takes one for another item's. */
+  const deletedKeys: string[] = [];
 
   const feedback = (f: MutationFeedback) => {
     try {
@@ -242,7 +244,9 @@ export function createMutations<T extends Record<string, any>>(
     const local = mode !== 'pessimistic';
     // A key the host named before the create is another item's, which has the id too: shown or not,
     // or being deleted. It stays as it is.
-    const wasNamed = local && spec.kind === 'create' ? remember() : () => false;
+    const named = local && spec.kind === 'create' ? remember() : () => false;
+    const deletedBefore = deletedKeys.length;
+    const wasNamed = (key: string) => named(key) && !deletedKeys.includes(key, deletedBefore);
     /** Take the local effect back; the item of a create that came to nothing leaves the selection too. */
     const takeBack = () => {
       overlays.delete(id);
@@ -271,12 +275,14 @@ export function createMutations<T extends Record<string, any>>(
         overlays.delete(id);
         const from = local && spec.isOwn?.() ? keyNow(spec.itemId) : undefined;
         spec.answer(r);
-        const to = from === undefined ? undefined : keyOf(idOf(r as unknown as T));
-        if (from !== undefined && to !== undefined && from !== to) {
-          if (!wasNamed(from)) rename(from, to);
-          for (const n of noted.values()) if (n.itemId === spec.itemId) n.key = to;
+        const storedId = from === undefined ? spec.itemId : idOf(r as unknown as T);
+        // Only for another id: with a key of its own, an answer may show a value that a later change replaces.
+        const to = storedId === spec.itemId ? undefined : keyOf(storedId);
+        if (from !== undefined && to !== undefined && from !== to && !wasNamed(from)) rename(from, to);
+        if (spec.key !== undefined) {
+          forget(spec.key);
+          deletedKeys.push(spec.key);
         }
-        if (spec.key !== undefined) forget(spec.key);
         settle(id);
         feedback({ kind: 'committed', mutation: mutation('pending') });
         return r;
@@ -319,8 +325,12 @@ export function createMutations<T extends Record<string, any>>(
       windows.delete(id);
     };
     start();
+    // The open create that made the row this is asked of, if one did: undoing it takes this back too.
+    const madeBy = [...windows].reverse().find(([, w]) => w.itemId === spec.itemId && w.isOwn?.())?.[0];
     windows.set(id, {
       itemId: spec.itemId,
+      ...(spec.isOwn ? { isOwn: spec.isOwn } : {}),
+      ...(madeBy !== undefined ? { madeBy } : {}),
       hold: (flag) => {
         const on = Boolean(flag);
         if (on === held) return;
@@ -350,16 +360,13 @@ export function createMutations<T extends Record<string, any>>(
     const undo = (): boolean => {
       const w = windows.get(id);
       if (!w) return false; // already sent: too late to undo
-      const since = [...windows].slice([...windows.keys()].indexOf(id) + 1);
       w.cancel();
       takeBack();
       settle(id);
       feedback({ kind: 'undone', mutation: mutation('scheduled') });
-      // Undoing a create also drops what was scheduled on the item it created; not what was before,
-      // on another item that had its id, nor what is on one that was there (the create made no row).
-      if (spec.isOwn?.()) {
-        for (const [mid, other] of since) if (other.itemId === spec.itemId) cancelScheduled(mid);
-      }
+      // Undoing a create also drops what was scheduled on the item it made; not what was asked of
+      // another item that had its id.
+      for (const [mid, other] of [...windows]) if (other.madeBy === id) cancelScheduled(mid);
       return true;
     };
     feedback({ kind: 'scheduled', mutation: mutation('scheduled'), seconds, undo, hold });

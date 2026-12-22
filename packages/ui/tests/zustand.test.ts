@@ -422,6 +422,75 @@ describe('createZustandStoreSlice: selection', () => {
       expect(cleared.state().selection).toEqual(ids());
     });
 
+    it('with a key that is not the id, an answer that keeps the id moves no tick', async () => {
+      const inner = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+      const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), inner, { mode: 'undoable', undoSeconds: 60, key: (x) => x.name }));
+      const state = () => store.getState();
+      await state().fetchData!();
+      void state().createItem!({ ...item, id: '9', name: 'X' });
+      void state().updateItem!('9', { name: 'Y' });
+      state().toggleSelected('Y');
+      await state().flushMutations!();
+      expect(state().items.at(-1)).toMatchObject({ id: '9', name: 'Y' });
+      expect(state().selection).toEqual(ids('Y'));
+    });
+
+    it('a delete asked again forgets its own item, not a create that had its id meanwhile', async () => {
+      const { inner, provider, state, select } = await make('optimistic');
+      select('1');
+      provider.delete = async () => { throw new Error('offline'); };
+      await state().deleteItem!('1').catch(() => {});
+      provider.delete = inner.delete;
+      state().setPagination({ pageIndex: 1, pageSize: 1 });
+      await state().fetchData!();
+      await state().createItem!({ ...item, id: '1' });
+      select('1', 'stored-1');
+      await state().deleteItem!('1');
+      expect(state().selection).toEqual(ids('stored-1'));
+    });
+
+    it('a tick made after the old item with that id is gone is the new one\'s', async () => {
+      for (const isStored of [true, false]) {
+        const { provider, state, select } = await make('optimistic');
+        select('1');
+        const create = provider.create;
+        let answer!: () => void;
+        const held = new Promise<void>((done) => (answer = done));
+        provider.create = async (data) => { await held; if (!isStored) throw new Error('refused'); return create(data); };
+        const removed = state().deleteItem!('1');
+        const created = state().createItem!({ ...item, id: '1' }).catch(() => {});
+        await removed;
+        expect(state().selection).toEqual(ids());
+        select('1');
+        answer();
+        await created;
+        expect(state().selection).toEqual(isStored ? ids('stored-1') : ids());
+      }
+    });
+
+    it('a create under an id in the list, stored under another, is a row of its own', async () => {
+      const { state } = await make('optimistic');
+      const before = state().items;
+      await state().createItem!({ ...item, id: '1' });
+      expect(state().items.map((x) => x.id)).toEqual([...before.map((x) => x.id), 'stored-1']);
+      expect(state().items[0]).toEqual(before[0]);
+    });
+
+    it('an edit asked of a created row is dropped with it, though the page now shows another item with that id', async () => {
+      const { inner, provider, seen, state } = await make('undoable');
+      provider.update = inner.update;
+      const old = await inner.getOne('2');
+      state().setPagination({ pageIndex: 0, pageSize: 1 });
+      await state().fetchData!();
+      void state().createItem!({ ...item, id: '2' });
+      void state().updateItem!('2', { name: 'Edited' });
+      state().setPagination({ pageIndex: 1, pageSize: 1 });
+      await state().fetchData!();
+      seen[0].undo();
+      await state().flushMutations!();
+      expect(await inner.getOne('2')).toEqual(old);
+    });
+
     it('undoing a create that made no row leaves what is asked of the row that was there', async () => {
       const { inner, provider, seen, state } = await make('undoable');
       provider.update = inner.update;
