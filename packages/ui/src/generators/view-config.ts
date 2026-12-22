@@ -1,5 +1,6 @@
 /**
- * Collection View Generator: the whole collection drawn as a list, a grid (gallery) or a kanban board.
+ * Collection View Generator: the whole collection drawn as a list, a grid (gallery), a kanban
+ * board or a calendar.
  *
  * `toViewConfig(collection, mode)` reads what `defineCollection` already declares (the
  * `labelField`, field affordances, `groupBy`, `selectable`, CRUD flags and operations) and
@@ -18,12 +19,13 @@
  * `groupItems(items, config.group, { collapsedGroups, expandedGroups })` is the matching pure
  * helper that buckets items into the ordered groups a renderer draws.
  *
- * `ViewConfig` is a union discriminated on `kind` (`'list' | 'grid' | 'kanban'`), so a later kind
- * with its own required config (a kanban's group field, a calendar's date field) is additive.
+ * `ViewConfig` is a union discriminated on `kind` (`'list' | 'grid' | 'kanban' | 'calendar'`), so a
+ * later kind with its own required config (a kanban's group field, a calendar's dates) is additive.
  */
 
 import { z } from 'zod';
 import type {
+  CalendarConfig,
   CollectionDefinition,
   GroupByConfig,
   OperationConfirmation,
@@ -31,7 +33,7 @@ import type {
   ResolvedFieldAffordance,
   ViewMode,
 } from '@zodal/core';
-import { getFieldChoices, getZodBaseType, unwrapZodSchema } from '@zodal/core';
+import { getFieldChoices, getStringFormat, getZodBaseType, unwrapZodSchema } from '@zodal/core';
 import { fieldOptions, type VocabularyOption } from './form-config.js';
 
 // ============================================================================
@@ -39,10 +41,10 @@ import { fieldOptions, type VocabularyOption } from './form-config.js';
 // ============================================================================
 
 /** The collection layouts `toViewConfig` describes. `'table'` is `toColumnDefs`. */
-export type ItemViewMode = Extract<ViewMode, 'list' | 'grid' | 'kanban'>;
+export type ItemViewMode = Extract<ViewMode, 'list' | 'grid' | 'kanban' | 'calendar'>;
 
 /** The item-view modes, in declaration order. */
-export const ITEM_VIEW_MODES: readonly ItemViewMode[] = ['list', 'grid', 'kanban'];
+export const ITEM_VIEW_MODES: readonly ItemViewMode[] = ['list', 'grid', 'kanban', 'calendar'];
 
 /** Is this view one `toViewConfig` describes? Narrows `CollectionState.activeView`. */
 export function isItemViewMode(view: unknown): view is ItemViewMode {
@@ -174,8 +176,24 @@ export interface KanbanViewConfig extends BaseViewConfig {
   movable: boolean;
 }
 
+/** The fields that say when an item takes place (`null`: the collection has none). */
+export type ViewDateFields = Required<CalendarConfig>;
+
+/**
+ * The collection on a calendar: a month grid, or an agenda list. `datesFrom(view.dates)` of
+ * `@zodal/ui/logic` reads an item's days for `monthGrid`, `agenda` and `toICalendar`. Dates are the
+ * only grouping a calendar has.
+ */
+export interface CalendarViewConfig extends BaseViewConfig {
+  kind: 'calendar';
+  group: null;
+  dates: ViewDateFields;
+  /** Can an item be moved to another day? False when a date field is not editable. */
+  movable: boolean;
+}
+
 /** A collection view, discriminated on `kind`. */
-export type ViewConfig = ListViewConfig | GridViewConfig | KanbanViewConfig;
+export type ViewConfig = ListViewConfig | GridViewConfig | KanbanViewConfig | CalendarViewConfig;
 
 /** Per-mode caps on how many fields an item shows. */
 export interface ViewModeLimits {
@@ -190,6 +208,7 @@ export const VIEW_MODE_LIMITS: Readonly<Record<ItemViewMode, ViewModeLimits>> = 
   list: { maxBadges: 3, maxSecondary: 3 },
   grid: { maxBadges: 3, maxSecondary: 2 },
   kanban: { maxBadges: 2, maxSecondary: 1 },
+  calendar: { maxBadges: 2, maxSecondary: 1 },
 };
 
 export interface ViewConfigOptions extends Partial<ViewModeLimits> {
@@ -205,6 +224,8 @@ export interface ViewConfigOptions extends Partial<ViewModeLimits> {
   /** How to group by a multi-valued field. Default: `'duplicate'`; `'primary'` for a kanban,
    *  where one card should be one card on the board. */
   multiValue?: MultiValueGrouping;
+  /** A calendar's date fields. Default: the collection's `calendar`. */
+  dates?: CalendarConfig;
 }
 
 // ============================================================================
@@ -222,9 +243,10 @@ const UNSHOWABLE_TYPES = new Set(['object', 'record', 'map', 'function', 'custom
 const MULTI_VALUED_TYPES = new Set(['array', 'set']);
 
 /**
- * Describe the collection drawn as a list, a grid or a kanban board. A kanban needs a group
- * field (its columns): without one (no `groupBy` declared or passed) it throws, so check
- * `isItemViewMode(activeView)` and a group before rendering a collection that offers one.
+ * Describe the collection drawn as a list, a grid, a kanban board or a calendar. A kanban needs a
+ * group field (its columns) and a calendar a date field: without one (no `groupBy` or `calendar`
+ * declared, nor `groupBy` or `dates` passed) it throws, so check `isItemViewMode(activeView)` and
+ * what it needs before rendering a collection that offers one. `rankViews` finds both.
  *
  * @example
  * ```typescript
@@ -236,7 +258,7 @@ const MULTI_VALUED_TYPES = new Set(['array', 'set']);
  * ```
  *
  * @param collection - the collection definition
- * @param mode - `'list'` or `'grid'` (for `'table'` use `toColumnDefs`); becomes `config.kind`
+ * @param mode - `'list'`, `'grid'`, `'kanban'` or `'calendar'` (for `'table'` use `toColumnDefs`); becomes `config.kind`
  * @param options - explicit roles, grouping and caps, overriding what is inferred
  */
 export function toViewConfig<T extends z.ZodObject<any>, M extends ItemViewMode>(
@@ -250,21 +272,22 @@ export function toViewConfig<T extends z.ZodObject<any>, M extends ItemViewMode>
   }
   const shape = collection.schema.shape as Record<string, z.ZodType>;
   const fa = collection.fieldAffordances;
-  const known = (key: string, role: string): string => {
-    if (!(key in shape)) {
-      throw new Error(`toViewConfig: ${role} field '${key}' is not a field of the collection (fields: ${Object.keys(shape).join(', ')})`);
-    }
-    return key;
-  };
+  const known = knownIn(collection);
   const limits = { ...VIEW_MODE_LIMITS[mode], ...pickDefined(options, ['maxBadges', 'maxSecondary']) };
 
-  const group = resolveGroup(collection, mode === 'kanban' ? { ...options, multiValue: options.multiValue ?? 'primary' } : options, known);
+  const dates = mode === 'calendar' ? resolveDates(collection, options.dates, known) : null;
+  const group = dates ? null : resolveGroup(collection, mode === 'kanban' ? { ...options, multiValue: options.multiValue ?? 'primary' } : options, known);
   if (mode === 'kanban' && !group) {
     throw new Error(
       `toViewConfig: a kanban needs a group field (its columns); declare affordances.groupBy or pass { groupBy: '<field>' }`,
     );
   }
-  const roles = resolveRoles(collection, options.fields ?? {}, { known, limits, groupField: group?.field });
+  const roles = resolveRoles(collection, options.fields ?? {}, {
+    known,
+    limits,
+    // Drawn by the view itself: a group's header, an item's place on the calendar.
+    placing: dates ? [dates.start, dates.end, dates.approximate] : [group?.field],
+  });
 
   const fc = (k: string) => fieldConfig(k, fa[k], shape[k]);
   const config: BaseViewConfig & { kind: ItemViewMode } = {
@@ -281,6 +304,10 @@ export function toViewConfig<T extends z.ZodObject<any>, M extends ItemViewMode>
     operations: resolveOperations(collection),
   };
   if (mode === 'kanban') (config as KanbanViewConfig).movable = fa[group!.field].editable !== false && Boolean(collection.affordances.update);
+  if (dates) {
+    const movable = Boolean(collection.affordances.update) && [dates.start, dates.end].every((k) => k === null || fa[k].editable !== false);
+    Object.assign(config, { dates, movable } satisfies Partial<CalendarViewConfig>);
+  }
   return config as Extract<ViewConfig, { kind: M }>;
 }
 
@@ -306,7 +333,7 @@ export function initialView(collection: CollectionDefinition<any>): ViewMode {
 // ============================================================================
 
 /** Every view mode, in the order `rankViews` breaks ties. */
-export const VIEW_MODES: readonly ViewMode[] = ['table', 'list', 'grid', 'kanban'];
+export const VIEW_MODES: readonly ViewMode[] = ['table', 'list', 'grid', 'kanban', 'calendar'];
 
 /**
  * Something a view wants that the collection does not give it. A `blocking` gap makes the view
@@ -330,7 +357,7 @@ export interface ViewAssessment {
   reasons: string[];
   /** Why it does not, or fits less well. */
   gaps: ViewGap[];
-  /** Options to pass to `toViewConfig` for this view (a kanban's inferred `groupBy`). */
+  /** Options to pass to `toViewConfig` for this view (a kanban's inferred `groupBy`, a calendar's `dates`). */
   options?: ViewConfigOptions;
 }
 
@@ -428,12 +455,50 @@ const kanbanTester: ViewTester = (collection) => {
   };
 };
 
+/** Dates of the record, not of what it is about. */
+const RECORD_DATE = /(^|_)(created|updated|modified|deleted|archived|synced|imported|indexed|seen|accessed|viewed)(_|$)/;
+const START_DATE = /(^|_)(start|starts|begin|begins|from)(_|$)/;
+const END_DATE = /(^|_)(end|ends|finish|finishes|until|to|through)(_|$)/;
+
+const calendarTester: ViewTester = (collection) => {
+  if (collection.affordances.calendar) {
+    try {
+      const { start, end } = resolveDates(collection, undefined, knownIn(collection));
+      return { score: VIEW_FIT.strong, reasons: [`'${start}' ${end ? `and '${end}' give` : 'gives'} each item its days`], gaps: [] };
+    } catch (error) {
+      return { score: VIEW_FIT.none, reasons: [], gaps: [{ code: 'dateField', reason: (error as Error).message, blocking: true }] };
+    }
+  }
+  const words = (key: string) => key.replace(/([a-z\d])([A-Z])/g, '$1_$2').toLowerCase();
+  const shape = collection.schema.shape as Record<string, z.ZodType>;
+  const candidates = collection
+    .getVisibleFields()
+    .filter((k) => showable(collection.fieldAffordances[k]) && isDateField(shape[k]) && !RECORD_DATE.test(words(k)));
+  const named = candidates.find((k) => START_DATE.test(words(k)));
+  const start = named ?? candidates.find((k) => !END_DATE.test(words(k)));
+  if (!start) {
+    return {
+      score: VIEW_FIT.none,
+      reasons: [],
+      gaps: [{ code: 'dateField', reason: 'no date field to place items by; declare affordances.calendar', blocking: true }],
+    };
+  }
+  const end = named && candidates.find((k) => k !== start && END_DATE.test(words(k)));
+  return {
+    score: VIEW_FIT.good,
+    reasons: [`'${start}' ${end ? `and '${end}' give` : 'gives'} each item its days (calendar is not declared)`],
+    gaps: [],
+    options: { dates: { start, ...(end ? { end } : {}) } },
+  };
+};
+
 /** The built-in testers, one per view mode. `rankViews` merges its `testers` over these. */
 export const DEFAULT_VIEW_TESTERS: Readonly<Record<ViewMode, ViewTester>> = {
   table: tableTester,
   list: listTester,
   grid: gridTester,
   kanban: kanbanTester,
+  calendar: calendarTester,
 };
 
 export interface RankViewsOptions {
@@ -446,8 +511,8 @@ export interface RankViewsOptions {
  * Which views this collection's schema can offer, ranked by fit, each with the reasons it fits and
  * the gaps that degrade or block it. The order is a fit heuristic, not a recommendation: a table
  * always fits as a fallback, so it ranks below any view the schema gives a reason for. Unlike `availableViews` (the declared views), this reads the
- * schema: a kanban needs a groupable field with a closed vocabulary, a grid prefers a picture
- * field. Ranked applicable first, then by score, then declared views first, then `VIEW_MODES`
+ * schema: a kanban needs a groupable field with a closed vocabulary, a calendar a date field, a grid
+ * prefers a picture field. Ranked applicable first, then by score, then declared views first, then `VIEW_MODES`
  * order.
  *
  * @example
@@ -645,6 +710,41 @@ function groupValues(raw: unknown, group: ViewGroupConfig): string[] {
 
 type Known = (key: string, role: string) => string;
 
+/** A key as it is, when the collection has that field. */
+const knownIn = (collection: CollectionDefinition<any>): Known => (key, role) => {
+  const shape = collection.schema.shape as Record<string, z.ZodType>;
+  if (!Object.prototype.hasOwnProperty.call(shape, key)) {
+    throw new Error(`toViewConfig: ${role} field '${key}' is not a field of the collection (fields: ${Object.keys(shape).join(', ')})`);
+  }
+  return key;
+};
+
+/** A field declared to hold a day or an instant: a date, or a string in an ISO format. */
+const isDateField = (schema: z.ZodType): boolean =>
+  getZodBaseType(schema) === 'date' || ['date', 'datetime'].includes(getStringFormat(schema) ?? '');
+/** Zod types whose values `dayOf` can read: a plain string may hold ISO dates, a number a timestamp. */
+const DAY_TYPES = new Set(['date', 'string', 'number', 'int']);
+
+function resolveDates(collection: CollectionDefinition<any>, passed: CalendarConfig | undefined, known: Known): ViewDateFields {
+  const config = passed ?? collection.affordances.calendar;
+  if (!config) {
+    throw new Error("toViewConfig: a calendar needs a date field; declare affordances.calendar or pass { dates: { start: '<field>' } }");
+  }
+  const shape = collection.schema.shape as Record<string, z.ZodType>;
+  const field = <K extends string | null | undefined>(key: K, role: string, types: ReadonlySet<string>, wants: string): K => {
+    if (typeof key !== 'string') return key;
+    const type = getZodBaseType(shape[known(key, role)]);
+    if (!types.has(type)) throw new Error(`toViewConfig: ${role} field '${key}' holds no ${wants} (it is of type '${type}')`);
+    return key;
+  };
+  if (typeof config.start !== 'string') throw new Error('toViewConfig: calendar.start must name a field');
+  return {
+    start: field(config.start, 'calendar.start', DAY_TYPES, 'date'),
+    end: field(config.end, 'calendar.end', DAY_TYPES, 'date') ?? null,
+    approximate: field(config.approximate, 'calendar.approximate', BADGE_TYPES, 'yes or no') ?? null,
+  };
+}
+
 function pickDefined<O extends object, K extends keyof O>(o: O, keys: K[]): Partial<Pick<O, K>> {
   const out: Partial<Pick<O, K>> = {};
   for (const k of keys) if (o[k] !== undefined) out[k] = o[k];
@@ -681,7 +781,7 @@ function isBadgeField(fa: ResolvedFieldAffordance): boolean {
 function resolveRoles(
   collection: CollectionDefinition<any>,
   explicit: NonNullable<ViewConfigOptions['fields']>,
-  { known, limits, groupField }: { known: Known; limits: ViewModeLimits; groupField?: string },
+  { known, limits, placing }: { known: Known; limits: ViewModeLimits; placing: readonly (string | null | undefined)[] },
 ): { label: string | null; image: string | null; badges: string[]; secondary: string[] } {
   const fa = collection.fieldAffordances;
   const shape = collection.schema.shape as Record<string, z.ZodType>;
@@ -697,10 +797,10 @@ function resolveRoles(
       : (collection.getVisibleFields().find((k) => k !== label && showable(fa[k]) && isImageField(k, fa[k])) ?? null);
 
   // Explicit badges and secondary fields are taken as given; inferred ones come from the
-  // visible fields, minus those shown in another role (explicit ones included), the group field
-  // (its value is the group's header), the id, content fields and other picture fields.
+  // visible fields, minus those shown in another role (explicit ones included), those that
+  // place the item (the group field, a calendar's dates), the id, content fields and other picture fields.
   const taken = new Set(
-    [label, image, groupField, collection.idField, ...(explicit.badges ?? []), ...(explicit.secondary ?? [])]
+    [label, image, ...placing, collection.idField, ...(explicit.badges ?? []), ...(explicit.secondary ?? [])]
       .filter((k): k is string => !!k),
   );
   const rest = collection

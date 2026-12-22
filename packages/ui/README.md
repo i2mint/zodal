@@ -79,6 +79,17 @@ grid.leftOut;                     // of all items, those `undated` or `invalid`;
 
 For a timestamp or a `Date`, `dayOf(value, timeZone)` gives its day, and `undefined` for what is no date (such an item is then `undated`; pass a text as it is to have it reported as `invalid`). Draw an `approximate` bar so that it differs by more than its colour.
 
+A collection that declares its date fields gives them to the calendar, with the fields each item shows:
+
+```typescript
+import { toViewConfig } from '@zodal/ui';
+import { datesFrom, monthGrid } from '@zodal/ui/logic';
+
+const events = defineCollection(EventSchema, { affordances: { views: ['list', 'calendar'], calendar: { start: 'from', end: 'to' } } });
+const view = toViewConfig(events, 'calendar'); // { kind: 'calendar', dates: { start: 'from', end: 'to', approximate: null }, fields, operations, movable, ... }
+monthGrid(items, { month: '2026-12', datesOf: datesFrom(view.dates) }); // a `Date` made from a day alone: datesFrom(view.dates, { timeZone: 'UTC' })
+```
+
 The same items as a list to read from today on, and as a file for a calendar app:
 
 ```typescript
@@ -100,8 +111,8 @@ const { text, leftOut } = toICalendar(events, {
 ## What's Inside
 
 - **Generators** -- `toColumnDefs()`, `toFormConfig()`, `toFilterConfig()` (headless, framework-agnostic)
-- **Collection views** -- `toViewConfig(collection, 'list' | 'grid' | 'kanban')`: the collection as a list, a grid (gallery) or a kanban board (which needs a group field: its columns; `groupItems(..., { includeEmpty: true })` draws empty columns and `moveToGroup()` turns a drop into an update): the fields each item shows by role (label, image, badges, secondary text), the group field with its collapse policy (`groupBy.collapsible`, `defaultState`) and the policy for a multi-valued group field, and the item / selection / collection operations; `groupItems()` buckets items into the ordered groups to draw. The view showing is `CollectionState.activeView`, one field, so selection, sort and filters survive a list/grid switch
-- **Which views fit** -- `rankViews(collection)`: the views the schema can offer, ranked by fit, each with `reasons`, `gaps` (`{ code, reason, blocking }`: a kanban with no enum or boolean group field is blocked, a grid with no picture field is text only) and the `toViewConfig` options it needs; testers are injectable per view
+- **Collection views** -- `toViewConfig(collection, 'list' | 'grid' | 'kanban' | 'calendar')`: the collection as a list, a grid (gallery), a calendar (which needs a date field: `affordances.calendar`) or a kanban board (which needs a group field: its columns; `groupItems(..., { includeEmpty: true })` draws empty columns and `moveToGroup()` turns a drop into an update): the fields each item shows by role (label, image, badges, secondary text), the group field with its collapse policy (`groupBy.collapsible`, `defaultState`) and the policy for a multi-valued group field, and the item / selection / collection operations; `groupItems()` buckets items into the ordered groups to draw. The view showing is `CollectionState.activeView`, one field, so selection, sort and filters survive a list/grid switch
+- **Which views fit** -- `rankViews(collection)`: the views the schema can offer, ranked by fit, each with `reasons`, `gaps` (`{ code, reason, blocking }`: a kanban with no enum or boolean group field is blocked, and so is a calendar with no date field, a grid with no picture field is text only) and the `toViewConfig` options it needs; testers are injectable per view
 - **Options forms** -- `toOptionsFormConfig(schema, { secretPaths })`: a form for a settings-like object that is not a collection record (provider options, connection settings): no record name heuristics, secrets as password fields, nested objects as fieldsets, functions and `z.custom` values marked "supplied in code"
 - **Field input history and sticky fields** -- `FormFieldConfig.sticky` (keeps its value into the next item: inferred false for free text, true otherwise) and `FormFieldConfig.history` (`{ max, scope }`, from the opt-in `history` affordance); `recordUse(fields, values, { history })` when the form is used, `startNewItem(fields, () => form.getValues(), { history })` when it starts over (records cleared text first, then reads the values again; returns the next `values` with the form's fields only, the `reset` patch, and `previous` for an Undo); `RendererContext.history` is where a renderer finds the store (`createFieldHistory` from `@zodal/store`; the types live in `@zodal/core`). For renderer packages: `pickHistoryEntry`, `historyLine`, `relativeTime`, `HISTORY_FILTER_THRESHOLD`, `HISTORY_UNDO_MS`. See `docs/research/field-input-history.md`
 - **State** -- `createCollectionStore()` (pure functions) + 5 composable slices

@@ -208,6 +208,37 @@ export function weekdayLabels(
   return Array.from({ length: DAYS_PER_WEEK }, (_, i) => labelOf(addDays(sunday, weekStartsOn + i), locale, { weekday: style }));
 }
 
+/** Which fields of an item say when it takes place. */
+export interface DateFields {
+  /** The field with its first day. */
+  start: string;
+  /** The field with its last day, inclusive. */
+  end?: string | null;
+  /** A field that is `true` when the days are a guess. */
+  approximate?: string | null;
+}
+
+/**
+ * A `datesOf` that reads fields of the item: `datesFrom(toViewConfig(events, 'calendar').dates)`.
+ * A `Date`, a timestamp or an ISO date-time counts as the day it falls on in `timeZone` (default: the
+ * browser's). A value that is no date is given as text, so that the item is listed as invalid.
+ *
+ * A `Date` made from a day alone (`new Date('2026-12-24')`, or a driver's `DATE` column) is midnight
+ * UTC, which is the day before in the Americas: pass `'UTC'` for such a field.
+ */
+export function datesFrom(fields: DateFields, { timeZone }: { timeZone?: string } = {}): (item: unknown) => ItemDates {
+  const read = (item: unknown, field: string | null | undefined): Day | null => {
+    const value = field ? (item as Record<string, unknown> | null | undefined)?.[field] : undefined;
+    if (value === undefined || value === null || value === '') return null;
+    return dayOf(value as Date | number | string, timeZone) ?? String(value);
+  };
+  return (item) => ({
+    start: read(item, fields.start),
+    end: read(item, fields.end),
+    approximate: fields.approximate ? (item as Record<string, unknown> | null | undefined)?.[fields.approximate] === true : false,
+  });
+}
+
 /** An item's days as they were read, or why it has none. */
 export function placeItem<T>(item: T, datesOf: (item: T) => ItemDates): PlacedItem<T> | 'undated' | 'invalid' {
   const { start, end, approximate = false } = datesOf(item);

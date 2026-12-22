@@ -22,7 +22,7 @@ describe('rankViews', () => {
     expect(ranked[0]).toMatchObject({ view: 'kanban', applicable: true, score: VIEW_FIT.strong, gaps: [] });
     expect(ranked[0].reasons[0]).toContain("'status'");
     expect(row(ranked, 'grid').gaps.map((g) => g.code)).toEqual(['imageField']);
-    expect(ranked.every((r) => r.applicable)).toBe(true);
+    expect(views(ranked.filter((r) => !r.applicable))).toEqual(['calendar']); // no date field
   });
 
   it('suggests the groupBy a kanban needs when none is declared, usable with toViewConfig', () => {
@@ -38,7 +38,7 @@ describe('rankViews', () => {
     const kanban = row(ranked, 'kanban');
     expect(kanban.applicable).toBe(false);
     expect(kanban.gaps).toEqual([expect.objectContaining({ code: 'groupField', blocking: true })]);
-    expect(ranked.at(-1)!.view).toBe('kanban');
+    expect(views(ranked.slice(-2))).toEqual(['kanban', 'calendar']); // both blocked
   });
 
   it('degrades, not blocks, a kanban over an open vocabulary', () => {
@@ -59,14 +59,14 @@ describe('rankViews', () => {
     const ranked = rankViews(notes);
     expect(ranked.filter((r) => r.declared).map((r) => r.view)).toEqual(['grid']);
     // A text-only grid ties with the table (both fallbacks): being declared puts the grid first.
-    // Both follow the list, which has a label; the blocked kanban comes last.
-    expect(views(ranked)).toEqual(['list', 'grid', 'table', 'kanban']);
+    // Both follow the list, which has a label; the blocked kanban and calendar come last.
+    expect(views(ranked)).toEqual(['list', 'grid', 'table', 'kanban', 'calendar']);
   });
 
   it('takes testers by injection: override one, add or drop views', () => {
     const notes = defineCollection(Note);
     const ranked = rankViews(notes, {
-      testers: { table: () => ({ score: 10, reasons: ['house rule'], gaps: [] }), kanban: undefined },
+      testers: { table: () => ({ score: 10, reasons: ['house rule'], gaps: [] }), kanban: undefined, calendar: undefined },
     });
     expect(views(ranked)).toEqual(['table', 'list', 'grid']);
     for (const { view, options } of ranked) if (isItemViewMode(view)) expect(() => toViewConfig(notes, view, options)).not.toThrow();
@@ -100,6 +100,42 @@ describe('rankViews', () => {
 
   it('merges partial testers over the defaults', () => {
     const ranked = rankViews(defineCollection(Note), { testers: { table: () => ({ score: 10, reasons: [], gaps: [] }) } });
-    expect(views(ranked)).toEqual(['table', 'list', 'grid', 'kanban']);
+    expect(views(ranked)).toEqual(['table', 'list', 'grid', 'kanban', 'calendar']);
+  });
+
+  describe('a calendar (#192)', () => {
+    const base = { id: z.string(), title: z.string() };
+    const calendar = (shape: z.ZodRawShape, affordances: object = {}) => {
+      const collection = defineCollection(z.object({ ...base, ...shape }), { affordances } as never);
+      return { collection, found: row(rankViews(collection), 'calendar') };
+    };
+
+    it('is suggested for the date fields it finds, usable with toViewConfig', () => {
+      const day = z.iso.date();
+      const cases: [z.ZodRawShape, object][] = [
+        [{ startsOn: day, endsOn: day.optional() }, { start: 'startsOn', end: 'endsOn' }],
+        [{ until: z.date(), from: z.date() }, { start: 'from', end: 'until' }],
+        [{ createdAt: z.date(), dueDate: z.iso.datetime() }, { start: 'dueDate' }],
+        [{ endDate: day, date: day }, { start: 'date' }], // no named start: which one ends what is a guess
+      ];
+      for (const [shape, dates] of cases) {
+        const { collection, found } = calendar(shape);
+        expect(found).toMatchObject({ applicable: true, score: VIEW_FIT.good, options: { dates } });
+        expect(found.options).toEqual({ dates });
+        expect(() => toViewConfig(collection, 'calendar')).toThrow(/needs a date field/);
+        expect(toViewConfig(collection, 'calendar', found.options).dates).toMatchObject(dates);
+      }
+    });
+
+    it('is blocked with no date to place items by, and when the declaration is wrong', () => {
+      expect(calendar({ createdAt: z.date(), note: z.string() }).found).toMatchObject({ applicable: false, gaps: [{ code: 'dateField', blocking: true }] });
+      const { found } = calendar({ day: z.iso.date() }, { calendar: { start: 'dya' } });
+      expect(found.applicable).toBe(false);
+      expect(found.gaps[0].reason).toContain("'dya' is not a field");
+    });
+
+    it('is a strong fit when declared', () => {
+      expect(calendar({ day: z.string() }, { calendar: { start: 'day' } }).found).toMatchObject({ applicable: true, score: VIEW_FIT.strong, gaps: [] });
+    });
   });
 });

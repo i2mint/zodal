@@ -121,7 +121,7 @@ describe('toViewConfig: fields by role', () => {
     expect(() => toViewConfig(instruments(), 'table' as never)).toThrow(/toColumnDefs/);
     expect(isItemViewMode('grid')).toBe(true);
     expect(isItemViewMode('kanban')).toBe(true);
-    expect(isItemViewMode('calendar')).toBe(false);
+    expect(isItemViewMode('timeline')).toBe(false);
   });
 
   it('returns plain, serializable data', () => {
@@ -379,5 +379,47 @@ describe('kanban (#42)', () => {
     const Level = z.object({ id: z.string(), name: z.string(), level: z.union([z.literal(1), z.literal(2)]) });
     const view = toViewConfig(defineCollection(Level, { affordances: { groupBy: { defaultField: 'level' } } } as never), 'kanban');
     expect(moveToGroup({ id: 'a', level: 1 }, view.group, '1', '2')).toEqual({ level: 2 });
+  });
+});
+
+describe('calendar (#192)', () => {
+  const Event = z.object({
+    id: z.string(),
+    title: z.string(),
+    from: z.iso.date(),
+    to: z.iso.date().nullable(),
+    isGuess: z.boolean(),
+    kind: z.enum(['fair', 'talk']),
+    place: z.string(),
+  });
+  const make = (calendar: unknown, extra: object = {}) => defineCollection(Event, { affordances: { update: true, calendar, groupBy: { defaultField: 'kind' }, ...extra } } as never);
+
+  it('names the date fields, shows the others by role, and does not group', () => {
+    const view = toViewConfig(make({ start: 'from', end: 'to', approximate: 'isGuess' }), 'calendar');
+    expect(view).toMatchObject({ kind: 'calendar', group: null, movable: true, dates: { start: 'from', end: 'to', approximate: 'isGuess' }, fields: { label: { name: 'title' } } });
+    expect([...view.fields.badges, ...view.fields.secondary].map((f) => f.name)).toEqual(['kind', 'place']);
+    expect(JSON.parse(JSON.stringify(view))).toEqual(view);
+    expect(toViewConfig(make({ start: 'from' }), 'calendar').dates).toEqual({ start: 'from', end: null, approximate: null });
+    expect(toViewConfig(make({ start: 'from' }), 'calendar', { dates: { start: 'to' } }).dates.start).toBe('to');
+  });
+
+  it('items move only where both date fields may be edited', () => {
+    const fixed = defineCollection(Event, { affordances: { update: true, calendar: { start: 'from', end: 'to' } }, fields: { to: { editable: false } } } as never);
+    expect(toViewConfig(fixed, 'calendar').movable).toBe(false);
+    expect(toViewConfig(make({ start: 'from' }, { update: false }), 'calendar').movable).toBe(false);
+  });
+
+  it('says what is wrong with a declaration', () => {
+    expect(() => toViewConfig(make(undefined), 'calendar')).toThrow(/declare affordances.calendar or pass/);
+    expect(() => toViewConfig(make({ start: 'form' }), 'calendar')).toThrow(/calendar.start field 'form' is not a field/);
+    expect(() => toViewConfig(make({ start: 'isGuess' }), 'calendar')).toThrow(/holds no date/);
+    expect(() => toViewConfig(make({ start: 'from', approximate: 'place' }), 'calendar')).toThrow(/holds no yes or no/);
+  });
+
+  it('the store switches to it when it is offered', () => {
+    const events = make({ start: 'from' }, { views: ['list', 'calendar'] });
+    const store = createCollectionStore(events);
+    expect(store.actions.setActiveView(store.initialState, 'calendar').activeView).toBe('calendar');
+    expect(isItemViewMode('calendar')).toBe(true);
   });
 });

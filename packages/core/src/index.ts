@@ -19,6 +19,7 @@ export type {
   SearchConfig,
   MultiSortConfig,
   GroupByConfig,
+  CalendarConfig,
   FilterPreset,
   ViewMode,
   CollectionAffordances,

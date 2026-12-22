@@ -278,6 +278,16 @@ export interface MultiSortConfig {
   maxColumns?: number;
 }
 
+/** Which fields say when an item takes place, for a calendar view. */
+export interface CalendarConfig {
+  /** The field with its first (or only) day: a date, or an ISO date or date-time string. */
+  start: string;
+  /** The field with its last day, inclusive. None: an item lasts one day. */
+  end?: string | null;
+  /** A boolean field: the days are a guess, to be drawn so that it shows. */
+  approximate?: string | null;
+}
+
 export interface GroupByConfig {
   defaultField?: string;
   collapsible?: boolean;
@@ -291,7 +301,7 @@ export interface FilterPreset {
   icon?: string;
 }
 
-export type ViewMode = 'table' | 'grid' | 'list' | 'kanban';
+export type ViewMode = 'table' | 'grid' | 'list' | 'kanban' | 'calendar';
 
 /**
  * Declares what operations the collection as a whole supports.
@@ -344,6 +354,8 @@ export interface CollectionAffordances {
   groupBy?: boolean | GroupByConfig;
 
   // --- Views ---
+  /** When an item takes place: what a `'calendar'` view needs. */
+  calendar?: CalendarConfig;
   defaultView?: ViewMode;
   views?: ViewMode[];
   savedViews?: boolean;

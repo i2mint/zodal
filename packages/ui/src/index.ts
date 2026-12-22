@@ -33,7 +33,7 @@ export { toFilterConfig } from './generators/filter-config.js';
 export { quantilesOf } from './stats.js';
 export type { FilterFieldConfig, FilterConfigOptions } from './generators/filter-config.js';
 
-// Collection view generator (list / grid / kanban, grouped and collapsible) and view ranking
+// Collection view generator (list / grid / kanban / calendar, grouped and collapsible) and view ranking
 export {
   toViewConfig,
   groupItems,
@@ -55,6 +55,8 @@ export type {
   ListViewConfig,
   GridViewConfig,
   KanbanViewConfig,
+  CalendarViewConfig,
+  ViewDateFields,
   ViewConfigOptions,
   ViewGap,
   ViewAssessment,
