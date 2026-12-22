@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { defineCollection } from '@zodal/core';
-import { createInMemoryProvider } from '@zodal/store';
+import { createInMemoryProvider, resolveSelectionIds } from '@zodal/store';
 import { createZustandStoreSlice } from '../src/state/zustand.js';
 
 const TestSchema = z.object({
@@ -663,5 +663,112 @@ describe('createZustandStoreSlice: selection', () => {
     expect(store.getState().rowSelection).toEqual({ '1': true });
     await store.getState().createItem!({ id: '9', name: 'Zed', status: 'active', priority: 1 });
     expect(store.getState().rowSelection['9']).toBeUndefined();
+  });
+});
+
+describe('createZustandStoreSlice: the list, its views and the mutations together', () => {
+  const active = { field: 'status', operator: 'eq' as const, value: 'active' };
+  const inactive = { ...active, value: 'inactive' };
+  const deferred = () => {
+    let open!: () => void;
+    const held = new Promise<void>((done) => (open = done));
+    return { held, open };
+  };
+  const make = async (mode: 'optimistic' | 'undoable' | 'pessimistic' = 'optimistic') => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const seen: any[] = [];
+    let state: any;
+    const slice = createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { mode, undoSeconds: 60, onFeedback: (f) => seen.push(f) });
+    state = slice((fn) => { state = { ...state, ...fn(state) }; }, () => state);
+    await state.fetchData();
+    return { provider, seen, state: () => state as ReturnType<typeof slice>, shown: () => state.items.map((x: TestItem) => x.id) as string[] };
+  };
+
+  it('"all matching" keeps to the filter the list was fetched with', async () => {
+    const { provider, state } = await make();
+    await state().fetchData!({ filter: active });
+    state().selectAllMatching();
+    expect(state().selection).toMatchObject({ kind: 'query', query: { filter: active } });
+    expect((await resolveSelectionIds(provider, state().selection)).ids).toEqual(['1', '3']);
+    state().setGlobalFilter('Alp');
+    state().selectAllMatching();
+    expect(state().selection).toMatchObject({ query: { filter: active, search: 'Alp' } });
+  });
+
+  it('shows the answer to the newest fetch, whichever comes last, and an older failure says nothing', async () => {
+    for (const isRefused of [false, true]) {
+      const { provider, state, shown } = await make();
+      const { getList } = provider;
+      const slow = deferred();
+      provider.getList = async (params) => {
+        if (params.filter === active) {
+          await slow.held;
+          if (isRefused) throw new Error('offline');
+        }
+        return getList(params);
+      };
+      const older = state().fetchData!({ filter: active });
+      const newer = state().fetchData!({ filter: inactive });
+      await newer;
+      expect(state().loading).toBe(false);
+      slow.open();
+      await older;
+      expect(shown()).toEqual(['2']);
+      expect(state()).toMatchObject({ totalCount: 1, loading: false, error: null });
+    }
+  });
+
+  it('what was stored while a fetch was under way is in the list it gives', async () => {
+    for (const mode of ['optimistic', 'pessimistic'] as const) {
+      const { provider, state, shown } = await make(mode);
+      const { getList } = provider;
+      const slow = deferred();
+      provider.getList = async (params) => { const answer = await getList(params); await slow.held; return answer; };
+      const fetched = state().fetchData!();
+      await state().deleteItem!('1');
+      await state().updateItem!('2', { name: 'Edited' });
+      await state().createItem!({ id: '9', name: 'New', status: 'active', priority: 1 });
+      slow.open();
+      await fetched;
+      expect(shown()).toEqual(['2', '3', '9']);
+      expect(state().items[0]).toMatchObject({ name: 'Edited' });
+      expect(state().totalCount).toBe(3);
+      provider.getList = getList;
+      await provider.delete('9'); // by someone else: a later fetch shows what the provider says
+      await state().fetchData!();
+      expect(shown()).toEqual(['2', '3']);
+    }
+  });
+
+  it('a delete taken back in another view puts nothing in it, and is there again in its own', async () => {
+    const { seen, state, shown } = await make('undoable');
+    await state().fetchData!({ filter: active });
+    void state().deleteItem!('1');
+    await state().fetchData!({ filter: inactive });
+    seen[0].undo();
+    expect(shown()).toEqual(['2']);
+    expect(state().totalCount).toBe(1);
+
+    await state().fetchData!({ filter: active });
+    void state().deleteItem!('1');
+    await state().fetchData!({ filter: inactive });
+    await state().fetchData!({ filter: active });
+    expect(shown()).toEqual(['3']);
+    seen.at(-1).undo();
+    expect(shown()).toEqual(['1', '3']);
+  });
+
+  it('reset takes scheduled changes off the screen, newest first', async () => {
+    const { provider, state, shown } = await make('undoable');
+    void state().deleteItem!('1');
+    void state().createItem!({ id: '9', name: 'New', status: 'active', priority: 1 });
+    void state().updateItem!('2', { name: 'One' });
+    void state().updateItem!('2', { name: 'Two' });
+    state().reset();
+    expect(shown()).toEqual(['1', '2', '3']);
+    expect(state().items[1]).toMatchObject({ name: 'Beta' });
+    expect(state()).toMatchObject({ totalCount: 3, pending: {} });
+    await state().flushMutations!();
+    expect((await provider.getList({})).data).toEqual(sampleData);
   });
 });
