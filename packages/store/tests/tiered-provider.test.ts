@@ -150,6 +150,19 @@ describe('createTieredProvider', () => {
     expect((await tier.getOne('s0')).title).toBe('New');
   });
 
+  it('while the cache cannot be read: an item gone from the remote store is dropped, and one never admitted stays out', async () => {
+    const { cold, hot } = setup([...songs(1), { id: 'secret', title: 'S' }]);
+    let broken = false;
+    const flaky: DataProvider<Song> = { ...hot, getOne: (id) => (broken ? Promise.reject(new Error('IDB closed')) : hot.getOne(id)) };
+    const tier = createTieredProvider<Song>({ cold, hot: flaky, onCacheError: () => {}, admit: (s) => s.id !== 'secret' });
+    await tier.getOne('s0');
+    broken = true;
+    await tier.update('secret', { title: 'S2' });
+    await cold.delete('s0');
+    await expect(tier.getOne('s0')).rejects.toThrow(/not found/i);
+    expect((await hot.getList({})).data).toEqual([]);
+  });
+
   it('writes through: created items are cached only after the cold tier accepts them', async () => {
     const { cold, hot, tier } = setup([]);
     const created = await tier.create({ id: 'n', title: 'New' });

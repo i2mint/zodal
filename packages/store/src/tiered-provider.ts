@@ -309,11 +309,14 @@ export function createTieredProvider<T extends Record<string, any>>(
   function refresh(items: T[]): Promise<void> {
     return cacheJob(async () => {
       const cachedOnes: T[] = [];
+      const unknown: string[] = [];
       for (const item of items) {
         const copy = await cachedCopy(idOf(item));
-        // Unknown: written too, for a copy left as it was would be served in place of the new item.
-        if (copy === 'unknown' || copy.item !== undefined) cachedOnes.push(item);
+        if (copy === 'unknown') unknown.push(idOf(item));
+        else if (copy.item !== undefined) cachedOnes.push(item);
       }
+      // Whether they are cached is not known: a copy left as it was would be served in place of the new item.
+      if (unknown.length) await forget(unknown);
       await store(cachedOnes, { touchThem: false });
     });
   }
@@ -354,7 +357,7 @@ export function createTieredProvider<T extends Record<string, any>>(
       try {
         item = await cold.getOne(id);
       } catch (error) {
-        if (isNotFound(error) && cachedItem !== undefined) {
+        if (isNotFound(error) && (copy === 'unknown' || cachedItem !== undefined)) {
           await cacheJob(() => forget([id])); // deleted remotely: drop the copy
         } else if (cachedItem !== undefined && fallbackOn(error)) {
           onFallback({ op: 'getOne', id, error });

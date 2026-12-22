@@ -87,6 +87,13 @@ describe('content write options through composites', () => {
     const p = createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider([{ id: '1' }]), contentProvider: blobs as never, contentFields: ['body'] });
     await expect(p.setContent!('1', 'body', 'new', { ifAbsent: true })).rejects.toThrow('503');
     expect(setContent.calls).toBe(0);
+
+    // `setContent` writes the field of the record, which such a store's `headContent` does not look at.
+    const real = createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider([{ id: '1' }]), contentProvider: createInMemoryBlobProvider([{ id: '1' }] as never), contentFields: ['body'] });
+    expect(await real.headContent!('1', 'body')).toBeNull();
+    await real.setContent!('1', 'body', 'first', { ifAbsent: true });
+    await real.setContent!('1', 'body', 'second', { ifAbsent: true });
+    expect(await real.getContent!('1', 'body')).toBe('first');
   });
   it('content-only deletes and dispose drop content', async () => {
     const p = createInMemoryBlobProvider([]);

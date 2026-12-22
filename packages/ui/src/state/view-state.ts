@@ -358,7 +358,8 @@ export function createViewStateStore(
 
 /** Parse a stored record, dropping only the saved views that do not parse (not the whole record). */
 function parseStored(raw: unknown, defaults: ViewState): ViewState {
-  const record = { ...(raw as object), id: defaults.id } as { savedViews?: unknown };
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return defaults;
+  const record = { ...raw, id: defaults.id } as { savedViews?: unknown };
   const savedViews = Array.isArray(record.savedViews)
     ? record.savedViews.filter((v) => SavedViewSchema.safeParse(v).success)
     : record.savedViews;
@@ -369,7 +370,14 @@ function parseStored(raw: unknown, defaults: ViewState): ViewState {
     const field = schema.safeParse(({ ...record, savedViews } as Record<string, unknown>)[name]);
     return field.success && field.data !== undefined ? [[name, field.data]] : [];
   });
-  return ViewStateSchema.parse({ ...defaults, ...Object.fromEntries(fields) });
+  const kept = Object.fromEntries(fields);
+  // The active saved view no longer shows as it was saved, and one group cannot be both open and closed.
+  delete kept.activeSavedView;
+  if (!('collapsedGroups' in kept) || !('expandedGroups' in kept)) {
+    delete kept.collapsedGroups;
+    delete kept.expandedGroups;
+  }
+  return ViewStateSchema.parse({ ...defaults, ...kept });
 }
 
 /** The view fields of a state or a saved view: what a saved view snapshots. */

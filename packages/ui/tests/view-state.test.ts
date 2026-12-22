@@ -92,6 +92,17 @@ describe('createViewStateStore', () => {
     view.set({ globalFilter: 'x' });
     await flush();
     expect(half.rows.get('things')).toMatchObject({ viewMode: 'grid', sorting: [], savedViews: [{ id: 'v', name: 'V' }] }); // one bad field costs that field
+
+    const off = memory({ things: { id: 'things', viewMode: 7, savedViews: [{ id: 'v', name: 'V', viewMode: 'grid' }], activeSavedView: 'v' } });
+    const left = createViewStateStore(grouped(), off, { key: 'things' });
+    const opened = await left.hydrate();
+    expect(opened.savedViews).toMatchObject([{ id: 'v' }]);
+    expect(opened.activeSavedView).toBeUndefined(); // it does not show as it was saved
+    for (const none of [null, [], 'x']) {
+      const store = createViewStateStore(grouped(), { ...memory(), getOne: async () => none } as never, { key: 'things' });
+      const fresh = createViewStateStore(grouped(), memory(), { key: 'things' });
+      expect(await store.hydrate()).toEqual(await fresh.hydrate());
+    }
     const bad = memory({ things: { id: 'things', collapsedGroups: 'nope' } });
     expect(await createViewStateStore(grouped(), bad, { key: 'things' }).hydrate()).toMatchObject({ viewMode: 'list', collapsedGroups: [] });
   });
