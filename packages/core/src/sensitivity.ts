@@ -4,13 +4,14 @@
  * hold secrets is `schema-secrets.ts`.
  *
  * Also published as `@zodal/core/sensitivity`, for code that must not load Zod: neither this module
- * nor `value-paths.ts`, the only one it imports, does.
+ * nor what it imports (`value-paths.ts`, `credential-text.ts`) does.
  *
  * {@link redact} never writes into the caller's value: it copies what it walks,
  * and a value it cannot copy safely on the way to a secret (a class instance, a
  * Map, a Set) is replaced whole.
  */
 
+import { findCredentials } from './credential-text.js';
 import { MAX_DEPTH, childrenOf, valuesAt, type SecretPath } from './value-paths.js';
 
 export type { SecretPath } from './value-paths.js';
@@ -29,7 +30,8 @@ export type { SecretPath } from './value-paths.js';
 //    storageKey, publicKey...); unknown vendors fail closed (supabaseKey, hmacKey).
 // 5. `...token` is secret unless it is a pagination cursor or an LLM token count.
 // 6. Otherwise the last words must name a secret (password, clientSecret,
-//    databaseUrl, basicAuth...), or the whole key is a short secret word.
+//    databaseUrl, basicAuth...), or the whole key is a short secret word. `Headers` lowercases its
+//    names, so the usual `...Key` and `...Token` are known in one word too (`apikey`, `x-authtoken`).
 const FLAG_PREFIX = new Set(['with', 'use', 'uses', 'is', 'has', 'enable', 'enabled', 'require', 'requires', 'allow', 'should', 'can', 'include', 'needs']);
 const FORMAT_SUFFIX = new Set(['pem', 'json', 'header', 'headers', 'base', 'b64', 'base64', 'value', 'string', 'der', 'hex', 'raw', 'data', 'text', 'env']);
 const NON_SECRET_KEY_QUALIFIER = new Set([
@@ -58,6 +60,8 @@ const SECRET_ENDING = new RegExp(
       '(?:database|db|pg|redis|mongo|mongodb|postgres|postgresql|mysql|amqp|connection|jdbc|sas|webhook|presigned|signed) ?(?:url|uri)',
       'authorization', 'bearer', 'jwt', 'otp', 'cookie', 'auth',
       'service ?account',
+      '(?:api|app|access|account|auth|client|consumer|encryption|license|master|private|secret|service|service ?role|session|shared|signing|subscription)keys?',
+      '(?:access|api|auth|bearer|bot|client|csrf|id|jwt|refresh|secret|security|session|user|xsrf)tokens?',
     ].join('|') +
     ')$',
 );
@@ -121,10 +125,21 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
 
 /**
+ * The name and value of an object that is one header or setting in a list of them:
+ * `{ name: 'Authorization', value }`, or with `key` for `name`. Only its own fields count.
+ */
+export function nameValueOf(node: object): [name: string, value: unknown] | undefined {
+  if (!Object.hasOwn(node, 'value')) return undefined;
+  const { name, key, value } = node as Record<string, unknown>;
+  if (Object.hasOwn(node, 'name') && typeof name === 'string') return [name, value];
+  return Object.hasOwn(node, 'key') && typeof key === 'string' ? [key, value] : undefined;
+}
+
+/**
  * A copy of `value` with every value at a secret path replaced by
  * {@link REDACTED}, and every key that looks like a secret replaced too (the
- * runtime keys of records and loose objects, and `[name, value]` header pairs,
- * are checked by name). Never writes into `value`. Objects that cannot be copied
+ * runtime keys of records and loose objects, `[name, value]` header pairs and
+ * `{ name, value }` objects are checked by name). Never writes into `value`. Objects that cannot be copied
  * safely (class instances, Maps, Sets, `Headers`, null-prototype objects) are
  * replaced whole, except `Date`s; an object met twice (shared or circular) is
  * replaced by the marker the second time.
@@ -152,9 +167,11 @@ function redactNode(
   }
   if (isPlainObject(node)) {
     const out: Record<string, unknown> = {};
+    const named = nameValueOf(node);
+    const isNamedSecret = named !== undefined && isSecretName(named[0]);
     for (const [k, v] of Object.entries(node)) {
       const allowed = childPaths(allow, k).some((p) => p.length === 0);
-      out[k] = isSecretName(k) && !allowed && v !== undefined
+      out[k] = (isSecretName(k) || (isNamedSecret && k === 'value')) && !allowed && v !== undefined
         ? REDACTED
         : redactNode(v, childPaths(paths, k), depth + 1, seen, childPaths(allow, k));
     }
@@ -174,7 +191,8 @@ function childPaths(paths: readonly SecretPath[], k: string | number): SecretPat
 
 /**
  * Does `value` hold a non-empty text or a number under a name that reads as a secret, at any depth?
- * A name is a key of an object or a `Map`, or the first of a `[name, value]` pair in a list.
+ * A name is a key of an object or a `Map`, the first of a `[name, value]` pair in a list, or that
+ * of a `{ name, value }` object.
  * `publicPaths` are names declared public, as in {@link redact}.
  *
  * For plain data, such as a schema's default. Not looked at: what a class keeps to itself (a
@@ -195,6 +213,8 @@ export function holdsSecretName(value: unknown, publicPaths: readonly SecretPath
     if (before.has(under)) return false;
     seen.set(node, before.add(under));
     if (Array.isArray(node) || node instanceof Set) return [...node].some((v, i) => below(v, depth + 1, childPaths(allow, i), true));
+    const named = nameValueOf(node);
+    if (named && isSecret(named[0], named[1], [])) return true;
     const entries: [unknown, unknown][] = node instanceof Map ? [...node] : Object.entries(node);
     return entries.some(([k, v]) => {
       const names = typeof k === 'string' || typeof k === 'number' ? childPaths(allow, k) : [];
@@ -215,36 +235,42 @@ function holdsText(value: unknown): boolean {
   return [...found].some((s) => s.length > 0);
 }
 
-/** Every primitive at a secret path in `value` (strings and numbers, any length; Map and Set contents too): used to scrub text. */
+/**
+ * Every primitive at a secret path in `value` (strings and numbers, any length; Map and Set contents too),
+ * and the credentials written inside a text there ({@link credentialsIn}): used to scrub text.
+ */
 export function secretValues(value: unknown, paths: readonly SecretPath[]): string[] {
   const found = new Set<string>();
   for (const p of paths) for (const v of valuesAt(value, p)) collectPrimitives(v, found, 0, new WeakSet());
   return [...found].filter((s) => s.length > 0);
 }
 
-/** The values in an object, with those that a `Map`, a `Headers`, a `URLSearchParams` or a `URL` keeps to itself. */
+/**
+ * The credentials written in a text, each as written and decoded: the password of a URL, a user name
+ * there that is as long as a token, and the query values with a secret name. When the text is itself
+ * secret (`isSecret`) also a user name with no password, any long query value, the secrets of a
+ * connection string (`Server=h;Password=p`), and what follows `Bearer`.
+ */
+export const credentialsIn = (text: string, { isSecret = false }: { isSecret?: boolean } = {}): string[] =>
+  findCredentials(text, { isSecretName, isSecret });
+
+/** The values in an object, with those that a `Map` or a platform class (`Headers`, `URL`, `FormData`, `Request`...) keeps to itself. */
 function contentsOf(node: object): unknown[] {
   const own = [...childrenOf(node)];
   if (node instanceof Map) return [...own, ...node.keys(), ...node.values()];
   if (typeof Headers === 'function' && node instanceof Headers) return [...own, ...node.values()];
   if (typeof URLSearchParams === 'function' && node instanceof URLSearchParams) return [...own, ...node.values()];
-  if (typeof URL === 'function' && node instanceof URL) return [...own, node.href, node.password, decoded(node.password)];
+  if (typeof FormData === 'function' && node instanceof FormData) return [...own, ...node.values()];
+  if (typeof URL === 'function' && node instanceof URL) return [...own, node.href];
+  if (typeof Request === 'function' && node instanceof Request) return [...own, node.url, node.headers];
   return own;
-}
-
-/** A URL keeps its password percent-encoded; a client may report it decoded. */
-function decoded(text: string): string {
-  try {
-    return decodeURIComponent(text);
-  } catch {
-    return text; // a stray `%`
-  }
 }
 
 function collectPrimitives(node: unknown, into: Set<string>, depth: number, seen: WeakSet<object>): void {
   if (depth > MAX_DEPTH) return;
   if (typeof node === 'string' || typeof node === 'number' || typeof node === 'bigint') {
     into.add(String(node));
+    if (typeof node === 'string') for (const v of credentialsIn(node, { isSecret: true })) into.add(v);
     return;
   }
   if (node && typeof node === 'object') {

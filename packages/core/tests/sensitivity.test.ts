@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { readFileSync } from 'node:fs';
-import { isSecretName, holdsSecretName, redact, secretValues, scrubSecrets, REDACTED } from '../src/sensitivity.js';
+import { isSecretName, holdsSecretName, nameValueOf, credentialsIn, redact, secretValues, scrubSecrets, REDACTED } from '../src/sensitivity.js';
 import { inspectSecrets, secretPaths, SchemaIntrospectionError, hasDefault } from '../src/schema-secrets.js';
 
 const secret = z.string().meta({ sensitivity: 'secret' });
@@ -71,7 +71,7 @@ describe('redact / secretValues / scrubSecrets', () => {
 
   it('collects secret strings and scrubs them from text', () => {
     const vals = secretValues(value, paths);
-    expect(vals.sort()).toEqual(['AKIA1234', 'Bearer zzz', 'tok-1', 'tok-2']);
+    expect(vals.sort()).toEqual(['AKIA1234', 'Bearer zzz', 'tok-1', 'tok-2', 'zzz']);
     expect(scrubSecrets('bad key AKIA1234 for tok-1', vals)).toBe(`bad key ${REDACTED} for ${REDACTED}`);
   });
 
@@ -177,7 +177,7 @@ describe('names a dependent could not rely on (#202)', () => {
       }
     };
     visit('sensitivity.ts');
-    expect([...seen]).toEqual(['sensitivity.ts', 'value-paths.ts']);
+    expect([...seen]).toEqual(['sensitivity.ts', 'credential-text.ts', 'value-paths.ts']);
   });
 
   it('scrubs a value as URLSearchParams writes it', () => {
@@ -279,4 +279,82 @@ it('a name with a very long run of separators is read in no time', () => {
   const started = performance.now();
   isSecretName(`use${':'.repeat(100_000)}b`);
   expect(performance.now() - started).toBeLessThan(1000);
+});
+
+describe('names in one word, as a Headers gives them (#243)', () => {
+  it('the usual ones are secret', () => {
+    for (const k of ['apikey', 'x-apikey', 'accesstoken', 'x-authtoken', 'refreshtoken', 'secretkey', 'clientsecret', 'servicerolekey', 'accesskeyid']) {
+      expect(isSecretName(k), k).toBe(true);
+    }
+    for (const k of [...new Headers({ apiKey: 'x', accessToken: 'y' }).keys()]) expect(isSecretName(k), k).toBe(true);
+  });
+  it('words that only end alike are not', () => {
+    for (const k of ['monkey', 'turkey', 'hotkey', 'publickey', 'sortkey', 'primarykey', 'pagetoken', 'maxtokens', 'keyboard', 'broken', 'hasapikey']) {
+      expect(isSecretName(k), k).toBe(false);
+    }
+  });
+});
+
+describe('a { name, value } object is one header (#243)', () => {
+  it('its value is hidden when its name is secret, and only then', () => {
+    expect(redact([{ name: 'Authorization', value: 'x' }, { key: 'token', value: 'y' }, { name: 'Accept', value: 'json' }], []))
+      .toEqual([{ name: 'Authorization', value: REDACTED }, { key: REDACTED, value: REDACTED }, { name: 'Accept', value: 'json' }]);
+    expect(holdsSecretName([{ name: 'Authorization', value: 'x' }])).toBe(true);
+    expect(holdsSecretName([{ name: 'Accept', value: 'json' }, { name: 'token' }, { name: 'token', value: '' }])).toBe(false);
+  });
+  it('reads own fields only', () => {
+    expect(nameValueOf({ name: 'a', value: 1 })).toEqual(['a', 1]);
+    expect(nameValueOf({ key: 'a', value: 1 })).toEqual(['a', 1]);
+    expect(nameValueOf({ name: 'a' })).toBeUndefined();
+    expect(nameValueOf({ name: 3, value: 1 })).toBeUndefined();
+    expect(nameValueOf(Object.create({ name: 'a', value: 1 }))).toBeUndefined();
+  });
+});
+
+describe('credentialsIn (#243)', () => {
+  const TOKEN = 'ghp_0123456789abcdef';
+  it('in any text: the password of a URL, a user name as long as a token, a query value with a secret name', () => {
+    const cases: [string, string[]][] = [
+      ['https://me:pa55@h/x', ['pa55']],
+      ['postgres://me:p%40ss@h:5432/x', ['p%40ss', 'p@ss']],
+      ['mongodb://me:pa55@h1:27017,h2:27017/x', ['pa55']],
+      ['jdbc:postgresql://h/x?user=me&password=pa55', ['pa55']],
+      ['postgres://me:pa/ss#1@h/x', ['pa/ss#1']],
+      [`https://${TOKEN}@h/x`, [TOKEN]],
+      [`https://${TOKEN}:x-oauth-basic@h/x`, ['x-oauth-basic', TOKEN]],
+      ['https://h/x?limit=10&api_key=a+b', ['a+b', 'a b']],
+      ['https://h/x?se=2026&sig=abc%3D', ['abc%3D', 'abc=']],
+      ['https://h/cb#access_token=abc', ['abc']],
+    ];
+    for (const [text, found] of cases) expect(credentialsIn(text), text).toEqual(found);
+  });
+  it('an ordinary text or URL has none', () => {
+    for (const text of ['', 'a@b.c', 'password=x', 'https://h:8080/x@y?limit=1000', 'https://git@h/x', 'see https://me:pa55@h', 'Bearer x', '://', 'https://']) {
+      expect(credentialsIn(text), text).toEqual([]);
+    }
+  });
+  it('in a text that is itself secret, also a connection string, a scheme, a short user name and long query values', () => {
+    const cases: [string, string[]][] = [
+      ['Bearer sk-1', ['sk-1']],
+      [`Basic ${btoa('me:pa55')}`, [btoa('me:pa55'), 'me:pa55', 'pa55']],
+      ['Token token=abc', ['abc']],
+      ['Server=h;User Id=me;Password="p;w";Encrypt=true', ['p;w']],
+      ["host=h user=me password='p w'", ['p w']],
+      ["Server=h;Password=it's;Database=d", ["it's"]],
+      ['AccountName=n;AccountKey=abc==;EndpointSuffix=s', ['abc==']],
+      ['https://me@h', ['me']],
+      ['https://h/x?mode=on&ticket=12345678', ['12345678']],
+    ];
+    for (const [text, found] of cases) expect(credentialsIn(text, { isSecret: true }), text).toEqual(expect.arrayContaining(found));
+    expect(credentialsIn('https://h/x?mode=on', { isSecret: true })).toEqual([]);
+    expect(credentialsIn('correct horse battery', { isSecret: true })).toEqual([]);
+  });
+  it('takes a time that grows with the length of the text, whatever is in it', () => {
+    const n = 200_000;
+    for (const text of ['a'.repeat(n), 'a:'.repeat(n), ' '.repeat(n), '='.repeat(n), "='".repeat(n), 'a;'.repeat(n) + '=', `http://${':1'.repeat(n)}`, `http://h?${'a=b&'.repeat(n)}`, `Bearer ${' '.repeat(n)}`]) {
+      const from = performance.now();
+      credentialsIn(text, { isSecret: true });
+      expect(performance.now() - from, text.slice(0, 12)).toBeLessThan(2000);
+    }
+  });
 });

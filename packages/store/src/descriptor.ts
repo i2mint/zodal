@@ -17,7 +17,9 @@
  * **Secrets.** Options that hold credentials are found by
  * {@link secretOptionPaths}: fields marked `.meta({ sensitivity: 'secret' })`, and
  * fields whose names look like secrets (`apiKey`, `password`, `token`...), at
- * any depth. Every display, log, share link or code export of options goes
+ * any depth. Creation and errors also mind those no schema declares: under a
+ * secret-looking name in a record or a list of headers, and the credentials
+ * written in a URL. Every display, log, share link or code export of options goes
  * through {@link redactOptions}; validation and creation errors are scrubbed of
  * secret values before they are thrown.
  *
@@ -37,6 +39,8 @@
 import { z, type ZodType } from 'zod';
 import {
   isSecretName,
+  credentialsIn,
+  nameValueOf,
   secretPaths,
   inspectSecrets,
   redact,
@@ -47,7 +51,7 @@ import {
   type SecretPath,
 } from '@zodal/core';
 import type { DataProvider } from './data-provider.js';
-import { scrubThrown } from './scrub-thrown.js';
+import { PAIR_CLASSES, isInstance, scrubThrown } from './scrub-thrown.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { createInMemoryProvider } from './in-memory.js';
 import { createBifurcatedProvider } from './bifurcated-provider.js';
@@ -362,12 +366,16 @@ function snapshot<V>(value: V, depth = 0, seen = new WeakSet<object>()): V {
   return value;
 }
 
+/** Errors whose message is known to hold no option value: `bifurcatedDescriptor` puts its own here. */
+const vouched = new WeakSet<Error>();
+
 /**
  * What to say about an error thrown while validating or creating: its message
  * only when the options hold no secret values (so nothing can be echoed,
  * encoded or not), else just its type.
  */
 function safeErrorText(err: unknown, hasSecrets: boolean): string {
+  if (err instanceof Error && vouched.has(err)) return err.message;
   // Not even the error's name: a custom name can be built from a value.
   if (hasSecrets) return 'an error (message withheld: these options contain secrets)';
   return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
@@ -391,39 +399,48 @@ function hasSecretsIn(descriptor: ProviderDescriptor, options: unknown): boolean
   }
   return paths.some((p) => valuesAtPath(options, p).some((v) => v !== undefined && v !== null && v !== ''))
     || secretValues(options, paths).length > 0
-    || hasSecretNamedKey(options);
+    || holdsUnmarkedSecret(options);
 }
 
-/** The named values of an object, a `Map`, a `Headers` or a list: a `[name, value]` pair is one (HTTP header tuples). */
+/** Is this a `Headers`, `URLSearchParams` or `FormData`? */
+const isPairs = (value: object): value is Iterable<[string, unknown]> => [...PAIR_CLASSES].some((name) => isInstance(value, name));
+
+/** The named values of an object, a collection or a list: a `[name, value]` pair is one (HTTP header tuples), so is a `{ name, value }`. */
 function namedEntries(value: object): [unknown, unknown][] {
   if (value instanceof Map) return [...value.entries()];
   if (Array.isArray(value)) {
     const items = value.map((v, i): [unknown, unknown] => [i, v]);
     return value.length === 2 && typeof value[0] === 'string' ? [[value[0], value[1]], ...items] : items;
   }
-  if (typeof Headers === 'function' && value instanceof Headers) return [...value.entries(), ...Object.entries(value)];
-  return Object.entries(value);
+  if (value instanceof Set) return [...value].map((v, i) => [i, v]);
+  if (isPairs(value)) return [...value, ...Object.entries(value)];
+  if (isInstance(value, 'URL')) return [['href', (value as URL).href], ...Object.entries(value)];
+  if (isInstance(value, 'Request')) return [['url', (value as Request).url], ['headers', (value as Request).headers], ...Object.entries(value)];
+  const named = nameValueOf(value);
+  return named ? [named, ...Object.entries(value)] : Object.entries(value);
 }
 
 /**
- * The values under a secret-named key anywhere in `value` (record keys, loose-object extras, header pairs).
- * With `plainOnly`, class instances other than a `Map` or a `Headers` are not entered: options may hold a live client.
+ * The secrets no schema declares, anywhere in `value`: what is under a secret-named key (record keys,
+ * loose-object extras, header pairs), and the credentials written in a URL. With `plainOnly`, class
+ * instances other than collections and those of the fetch API are not entered: options may hold a live client.
  */
-function* secretNamedValues(value: unknown, plainOnly: boolean, depth = 0, seen = new WeakSet<object>()): Generator<unknown> {
+function* unmarkedSecrets(value: unknown, plainOnly: boolean, depth = 0, seen = new WeakSet<object>()): Generator<unknown> {
+  if (typeof value === 'string') yield* credentialsIn(value);
   if (value === null || typeof value !== 'object' || depth > 32 || seen.has(value)) return;
   seen.add(value);
-  const isPlain = Array.isArray(value) || value instanceof Map || [Object.prototype, null].includes(Object.getPrototypeOf(value))
-    || (typeof Headers === 'function' && value instanceof Headers);
+  const isPlain = Array.isArray(value) || value instanceof Map || value instanceof Set || [Object.prototype, null].includes(Object.getPrototypeOf(value))
+    || isPairs(value) || isInstance(value, 'URL') || isInstance(value, 'Request');
   if (plainOnly && !isPlain) return;
   for (const [k, v] of namedEntries(value)) {
     if (typeof k === 'string' && isSecretName(k)) yield v;
-    yield* secretNamedValues(v, plainOnly, depth + 1, seen);
+    yield* unmarkedSecrets(v, plainOnly, depth + 1, seen);
   }
 }
 
-/** Is there a value under a secret-named key? Not core's `holdsSecretName`, which also walks class instances. */
-function hasSecretNamedKey(options: unknown): boolean {
-  for (const v of secretNamedValues(options, true)) if (v !== undefined && v !== null && v !== '' && v !== false) return true;
+/** Is there a secret that no schema declares? Not core's `holdsSecretName`, which also walks class instances. */
+function holdsUnmarkedSecret(options: unknown): boolean {
+  for (const v of unmarkedSecrets(options, true)) if (v !== undefined && v !== null && v !== '' && v !== false) return true;
   return false;
 }
 
@@ -466,10 +483,10 @@ async function createSafely<O, T extends Record<string, any>>(
 /** Shorter values are not looked for in messages: they would shred ordinary text, and are no credential. */
 const MIN_SCRUBBED_LENGTH = 4;
 
-/** The secret option values to look for in a provider's errors: at secret paths, and under secret-looking keys. */
+/** The secret option values to look for in a provider's errors: at secret paths, and those no schema declares. */
 function secretNeedles(descriptor: ProviderDescriptor, options: unknown): string[] {
   const found = new Set(secretValues(options, secretOptionPaths(descriptor, options)));
-  for (const v of secretNamedValues(options, false)) for (const x of secretValues({ v }, [['v']])) found.add(x);
+  for (const v of unmarkedSecrets(options, false)) for (const x of secretValues({ v }, [['v']])) found.add(x);
   return [...found].filter((v) => v.length >= MIN_SCRUBBED_LENGTH);
 }
 
@@ -504,7 +521,7 @@ const WITHHELD = 'message withheld: the provider options contain secrets';
  * object holding a secret is copied, so live state the provider keeps is never written. With
  * no `needles` (they could not be determined), the text is withheld instead. A wrapper object, not a Proxy, so frozen providers work and
  * method identity is stable. A method returning the provider returns the wrapper, and
- * a returned function (an unsubscribe) is wrapped too.
+ * a returned function (an unsubscribe) is wrapped too, as is a provider this one holds (`trashed`).
  */
 function scrubProviderErrors<P extends object>(provider: P, needles: readonly string[] | undefined): P {
   const clean = (text: string): string => {
@@ -547,6 +564,14 @@ function scrubProviderErrors<P extends object>(provider: P, needles: readonly st
       }
     };
 
+  const held = new WeakMap<object, object>();
+  /** A provider that this one holds, wrapped once; any other value as it is. */
+  const wrapHeld = (value: unknown): unknown => {
+    if (value === null || typeof value !== 'object' || typeof (value as Partial<DataProvider<unknown>>).getList !== 'function') return value;
+    if (!held.has(value)) held.set(value, scrubProviderErrors(value, needles));
+    return held.get(value);
+  };
+
   const keys = new Set<string>();
   for (let o: any = provider; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
     for (const k of Object.getOwnPropertyNames(o)) if (k !== 'constructor') keys.add(k);
@@ -565,7 +590,7 @@ function scrubProviderErrors<P extends object>(provider: P, needles: readonly st
         enumerable: true,
         get() {
           try {
-            return (provider as any)[key];
+            return wrapHeld((provider as any)[key]);
           } catch (err) {
             throw scrub(err);
           }
@@ -699,9 +724,15 @@ export function bifurcatedDescriptor(
         // Already parsed by the union: create directly (a second parse would re-run transforms).
         return createSafely(d, choice.options as any, hasSecretsIn(d, choice.options));
       };
-      const metadataProvider = await build('metadata', metadata);
-      const contentProvider = await build('content', content);
-      return createBifurcatedProvider({ metadataProvider, contentProvider, contentFields, idField, listStrategy, detailStrategy });
+      try {
+        const metadataProvider = await build('metadata', metadata);
+        const contentProvider = await build('content', content);
+        return createBifurcatedProvider({ metadataProvider, contentProvider, contentFields, idField, listStrategy, detailStrategy });
+      } catch (err) {
+        // Written here or by `createBifurcatedProvider`, or already scrubbed of the child's secrets.
+        if (err instanceof Error) vouched.add(err);
+        throw err;
+      }
     },
   });
 }
