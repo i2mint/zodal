@@ -298,8 +298,8 @@ describe('scrubThrown: values no own field shows (#195)', () => {
       toJSON() { return { url: this.#url }; }
     }
     const call = through(new Call(`https://h/?k=${NEEDLE}`));
-    expect(call).toEqual({ method: 'GET', url: 'https://h/?k=[secret]' });
-    expect(JSON.stringify(call)).toContain('[secret]'); // the class\'s toJSON would throw on a copy
+    expect([call.url, { ...call }]).toEqual(['https://h/?k=[secret]', { method: 'GET' }]); // shown when asked for, as before
+    expect(JSON.stringify(call)).toBe('{"method":"GET"}'); // the class\'s toJSON would throw on a copy
 
     class HttpError extends Error {
       #url: string;
@@ -655,5 +655,121 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
     const out = data(carry(new Pairs()));
     expect(out['set-cookie']).toEqual(['a=1', 'b=[secret]']);
     expect(inspect(out)).toContain('[secret]');
+  });
+
+  it('a class\'s toJSON and inspect.custom are kept where they work on the copy: they break cycles and leave things out', async () => {
+    const { inspect } = await import('node:util');
+    class Item {
+      kids: Item[] = [];
+      parent?: Item;
+      constructor(public url: string) {}
+      add(kid: Item) { kid.parent = this; this.kids.push(kid); return this; }
+      toJSON() { return { url: this.url, kids: this.kids }; }
+    }
+    class Login {
+      user = 'u';
+      key = NEEDLE;
+      refreshToken = 'another-credential';
+      toJSON() { return { user: this.user }; }
+      [Symbol.for('nodejs.util.inspect.custom')]() { return `Login<${this.user}>`; }
+    }
+    const out = scrub(Object.assign(new Error('x'), { item: new Item(`https://h/${NEEDLE}`).add(new Item('b')), login: new Login() })) as any;
+    expect(JSON.parse(JSON.stringify(out))).toEqual({ item: { url: 'https://h/[secret]', kids: [{ url: 'b', kids: [] }] }, login: { user: 'u' } });
+    expect(inspect(out.login)).toBe('Login<u>');
+    class ApiError extends Error {
+      code = 'E1';
+      toJSON() { return { message: this.message, code: this.code }; }
+    }
+    expect(JSON.stringify(scrub(Object.freeze(new ApiError(`bad ${NEEDLE}`))))).toBe('{"message":"bad [secret]","code":"E1"}');
+  });
+
+  it('a hook that fails on the copy or shows the text gives way to a standard one, which ends on a cycle', () => {
+    class Job {
+      #id = 7;
+      self = this;
+      size = 1n;
+      constructor(public url: string) {}
+      toJSON() { return { id: this.#id }; }
+      get [Symbol.toPrimitive]() { const id = this.#id; return () => String(id); }
+    }
+    class Failure extends Error {
+      #why = 'w';
+      code = 'E1';
+      toJSON() { return { why: this.#why }; }
+    }
+    const original = { key: NEEDLE };
+    const closing = Object.assign(new (class Shut { a = NEEDLE; toJSON?: () => unknown; })(), { toJSON: () => ({ original }) });
+    const out = scrub(Object.assign(new Error('x'), { job: new Job(NEEDLE), failure: Object.freeze(new Failure(NEEDLE)), closing })) as any;
+    expect(JSON.parse(JSON.stringify(out))).toEqual({
+      job: { size: '1', url: '[secret]' },
+      failure: { name: 'Error', message: '[secret]', code: 'E1' },
+      closing: { a: '[secret]' },
+    });
+    expect(() => `${out.job}`).not.toThrow();
+  });
+
+  it('an accessor that shows nothing on a copy: its value is kept, not the class', () => {
+    const secret = new WeakMap<object, number>();
+    class Reply {
+      tag = NEEDLE;
+      constructor() { secret.set(this, 404); }
+      get status() { return secret.get(this); }
+    }
+    expect(data(carry(new Reply())).status).toBe(404);
+  });
+
+  it('what is reached through a symbol or a function first, and by an ordinary field too, counts as ordinary', () => {
+    class Req {
+      #url = `https://h/?k=${NEEDLE}`;
+      get url() { return this.#url; }
+    }
+    const req = new Req();
+    const out = scrub(Object.assign(new Error('x'), { [Symbol('state')]: req, fn: Object.assign(() => 1, { req }), ctx: { request: req } })) as any;
+    expect(out.ctx.request.url).toBe('https://h/?k=[secret]');
+  });
+
+  it('what only a function leads to does not use up the budget, nor change a clean error past it', () => {
+    const registry = Array.from({ length: 50 }, (_, i) => ({ i }));
+    const make = (message: string) => Object.assign(new Error(message), { model: Object.assign(function model() {}, { deep: { registry } }), config: { a: { b: { c: 'useful' } } } });
+    const clear = make('x');
+    const { model } = clear;
+    const same = scrubThrown(clear, { clean, maxObjects: 20 }) as any;
+    expect([same.model === model, same.config.a.b.c]).toEqual([true, 'useful']);
+    // In a value that holds a secret, what was not read may hold it too.
+    expect((scrubThrown(make(NEEDLE), { clean, maxObjects: 20 }) as any).model).toBe(TOO_DEEP);
+  });
+
+  it('takes time in proportion to the size: one refill per round, names numbered once', () => {
+    const N = 400;
+    const define = vi.spyOn(Object, 'defineProperty');
+    try {
+      scrub({ errors: Array.from({ length: N }, (_, n) => Object.freeze(new Error(`${n} ${NEEDLE}`))) });
+      expect(define.mock.calls.length).toBeLessThan(20 * N); // one refill per error would be over N²
+    } finally {
+      define.mockRestore();
+    }
+    const has = vi.spyOn(Map.prototype, 'has');
+    try {
+      const out = scrubThrown({ m: new Map(Array.from({ length: N }, (_, n) => [`k${n}`, n])) }, { clean: () => 'withheld' }) as any;
+      expect(has.mock.calls.length).toBeLessThan(40 * N);
+      expect([...out.m.keys()].slice(0, 3)).toEqual(['withheld', 'withheld (2)', 'withheld (3)']);
+      expect(out.m.size).toBe(N);
+    } finally {
+      has.mockRestore();
+    }
+  });
+
+  it('does not start a lazy promise', () => {
+    let started = 0;
+    class Lazy extends Promise<unknown> {
+      override then(...args: any[]): any { started++; return super.then(...args); }
+    }
+    const query = new Lazy(() => {});
+    class Failed extends Error {
+      #query = query;
+      get query() { return this.#query; }
+    }
+    scrub(new Failed(NEEDLE));
+    expect(started).toBe(0);
   });
 });

@@ -10,26 +10,31 @@
  *
  * How, in three passes, so nothing live is damaged:
  *
- * 1. **Read** every reachable object, nearest first.
+ * 1. **Read** every reachable object, nearest first; last, what only functions and fields under a
+ *    symbol (a class's internals) lead to.
  * 2. **Mark** the objects that hold a string `clean` changes, and every object that leads to one
  *    (cycles included): only those are rebuilt; the rest come back as they were.
  * 3. **Rebuild.** An error keeps its identity: its own fields are redefined (never assigned, which
- *    could run a setter that writes live state). When that cannot be done (frozen, a read-only
+ *    could run a setter that writes live state). When that cannot be done (frozen, sealed, a read-only
  *    field) or leaves the text behind (in private state an accessor shows, in a prototype it was
  *    made from), it is copied: a real `Error` of the same class, or of the first class past such a
  *    prototype. Any other object is copied, never written: it may be live state the provider uses.
  *
  * **A copy** has the fields that were read as its own, and keeps the class, with these limits. It
- * has none of the class's private state, so the methods a logger calls (`toJSON`, `toString`,
- * Node's `inspect.custom`) are replaced by standard ones, and an error's own functions, which may
- * close over the original (a `ZodError`'s `format`), are left out. When an accessor or a collection
- * class still shows the text on the copy, or throws there (private state), an object that is no
- * error becomes a plain object of the values read; a `Request` or `Response` always does. A
- * subclass of `Array`, `Map`, `Set` or a platform class becomes that class.
+ * has none of the class's private state, so each method a logger calls (`toJSON`, `toString`,
+ * `Symbol.toPrimitive`, Node's `inspect.custom`) is tried on the finished copy, and replaced by a
+ * standard one when it throws or shows the text. The standard `toJSON` shows every enumerable field,
+ * so also one the class's own left out. An error's own functions, which may close over the original
+ * (a `ZodError`'s `format`), are left out. When an accessor or a collection class still shows the
+ * text on the copy, or throws or shows nothing there (private state), an object that is no error
+ * becomes a plain object of the values read, those of accessors non-enumerable; a `Request` or
+ * `Response` always does, with all of them listed. A subclass of `Array`, `Map`, `Set` or a platform
+ * class becomes that class.
  *
  * **Reading runs the accessors a class defines**, which may do anything: so not those of live
  * input or output (an emitter: a socket, a stream, a database client), of a function, of what only
- * a field under a symbol leads to (a class's internals), nor one whose name starts with `_`.
+ * a field under a symbol leads to (a class's internals), nor one whose name starts with `_`. A
+ * promise an accessor returns is marked as handled, so its rejection is not reported again.
  *
  * **Withheld** ({@link TOO_DEEP} in the rebuilt parent), since nobody knows what they hold: an
  * object left unread past `maxObjects`, one that cannot be inspected (a revoked Proxy), a DOM node
@@ -37,10 +42,10 @@
  * fields hold a secret. So a value with nothing to scrub comes back as it was unless it holds one
  * of the first three.
  *
- * **Not looked at**, passed on in a value with nothing to scrub: past {@link MAX_FRESH} in a row,
- * the objects an accessor makes anew at each read (`path.parent.parent...`); a DOM node that only a
- * class's internals lead to; what only a function leads to, past `maxObjects`. In a value that is
- * rebuilt, their holders lose them. **Never looked at**: the content of buffers, typed arrays and
+ * **Not looked at**, passed on in a value with nothing to scrub, and withheld in any other: past
+ * {@link MAX_FRESH} in a row, the objects an accessor makes anew at each read
+ * (`path.parent.parent...`); a DOM node that only functions or a class's internals lead to; what a
+ * function leads to and no ordinary field does, past `maxObjects`. **Never looked at**: the content of buffers, typed arrays and
  * blobs, `Date`, `RegExp`, `Promise`, iterators, the weak collections, a boxed string of another
  * realm, a symbol that is itself a value, the accessors named above, and private state that no
  * field, accessor or entry shows (also when a method, such as `toJSON`, shows it).
@@ -88,10 +93,65 @@ const INSPECT = Symbol.for('nodejs.util.inspect.custom');
 /** Methods that printing an object calls. */
 const HOOKS = new Set<PropertyKey>(['toString', 'toJSON', 'valueOf', INSPECT, Symbol.toPrimitive]);
 
-/** A `toJSON` that says what JSON would show without one. */
-function showFields(this: object): object {
-  return { ...this };
+/** The ones tried on a finished copy. */
+const TRIED_HOOKS = ['toJSON', 'toString', INSPECT, Symbol.toPrimitive] as const;
+
+/** Values checked in what the `toJSON` methods of the copies return, over all of them; past it they are replaced. */
+const MAX_HOOK_VALUES = 100_000;
+
+/** How an object is reached, when not by ordinary fields alone. */
+const BY_FUNCTION = 1;
+/** Through a field under a symbol: the internals of a class. */
+const INTERNAL = 2;
+
+/** What JSON shows of the fields of `root`: all of them, or, when they lead back to themselves, each object once. */
+function jsonOf(root: object, first: object = {}): unknown {
+  let cyclic = false;
+  const build = (once: boolean): unknown => {
+    const open = new Set<object>();
+    const done = new Map<object, unknown>();
+    const show = (v: any): unknown => {
+      if (typeof v === 'function') return undefined;
+      if (typeof v === 'bigint') return String(v);
+      if (v === null || typeof v !== 'object' || v instanceof String || v instanceof Number || v instanceof Boolean) return v;
+      if (open.has(v)) {
+        cyclic = true;
+        return undefined;
+      }
+      if (done.has(v)) return once ? undefined : done.get(v);
+      open.add(v);
+      let out: unknown;
+      try {
+        const own = v !== root && typeof v.toJSON === 'function' && v.toJSON !== showFields && v.toJSON !== showErrorFields;
+        const shown = own ? v.toJSON('') : v;
+        if (shown !== v) out = show(shown);
+        else if (Array.isArray(v)) out = v.map(show);
+        else out = Object.fromEntries(Object.entries(v === root ? { ...first, ...v } : v).map(([key, field]) => [key, show(field)]));
+      } catch {
+        out = undefined; // its own `toJSON` fails
+      }
+      open.delete(v);
+      done.set(v, out);
+      return out;
+    };
+    return show(root);
+  };
+  const all = build(false);
+  return cyclic ? build(true) : all;
 }
+
+/** A `toJSON` that says what JSON would show without one. */
+function showFields(this: object): unknown {
+  return jsonOf(this);
+}
+
+/** The same for an error, whose name and message are no enumerable fields. */
+function showErrorFields(this: Error): unknown {
+  return jsonOf(this, { name: this.name, message: this.message });
+}
+
+/** Node's `inspect`, where there is one. */
+const nodeInspect = (): ((value: unknown) => string) | undefined => (globalThis as any).process?.getBuiltinModule?.('node:util')?.inspect;
 
 /** The `Symbol.toStringTag` an accessor of a class gives `o`, which would throw on a copy without its private state. */
 const tagOf = (o: object): string | undefined => {
@@ -147,8 +207,10 @@ interface Read {
   parents: Map<object, Slot[]>;
   /** How many fresh objects lead to it, one from another. */
   fresh: number;
-  /** Reached through a field under a symbol: the internals of a class. */
-  internal: boolean;
+  /** Reached only through a function ({@link BY_FUNCTION}), a class's internals ({@link INTERNAL}), or both; 0: by ordinary fields. */
+  via: number;
+  /** Its fields were read. */
+  read: boolean;
   /** An `'atom'`'s content: does it hold a secret, and a cleaned copy (without its entries and fields). */
   atom?: Atom;
   /** It cannot be read (a Proxy whose trap throws): withheld where it is referenced. */
@@ -293,6 +355,18 @@ function readString(text: string, clean: (text: string) => string): Atom {
   return { dirty: out !== text, copy: () => new String(out) };
 }
 
+/** `name`, or the first of `name (2)`, `name (3)`... that is not taken. Goes on from the last number it gave. */
+function uniqueName(taken: (name: string) => boolean): (name: string) => string {
+  const next = new Map<string, number>();
+  return (name) => {
+    if (!taken(name)) return name;
+    let n = next.get(name) ?? 2;
+    while (taken(`${name} (${n})`)) n++;
+    next.set(name, n + 1);
+    return `${name} (${n})`;
+  };
+}
+
 /** An empty collection of the class `name` to put pairs with these names in, or a plain object when it refuses one. */
 function emptyPairs(name: string, keys: readonly string[]): object {
   try {
@@ -304,6 +378,15 @@ function emptyPairs(name: string, keys: readonly string[]): object {
   }
 }
 
+/** Report no rejection of `promise`. Not by its own `then`, which may start work (a lazy query). */
+function markHandled(promise: Promise<unknown>): void {
+  try {
+    Promise.prototype.then.call(promise, undefined, () => {});
+  } catch {
+    // a subclass that cannot be derived from
+  }
+}
+
 /** Every field the object shows. Throws when it cannot be inspected. */
 function readFields(obj: object, kind: Kind, platform: string | undefined, internal: boolean): Slot[] {
   const slots: Slot[] = [];
@@ -312,7 +395,7 @@ function readFields(obj: object, kind: Kind, platform: string | undefined, inter
     seen.add(key);
     try {
       const value = (obj as any)[key];
-      if (desc?.get && value instanceof Promise) value.catch(() => {}); // run by this read: its failure is nobody's
+      if (desc?.get && value instanceof Promise) markHandled(value); // run by this read: its failure is nobody's
       // Read twice only to tell an object the getter makes anew, which may lead to more without end.
       const fresh =
         slot.from === 'accessor' && value !== null && (typeof value === 'object' || typeof value === 'function') && !(value instanceof Promise) && !Object.is(value, (obj as any)[key]);
@@ -410,14 +493,15 @@ export function scrubThrown(
 
   // 1. Read, breadth first, so what is left unread is what is farthest away.
   const reads = new Map<object, Read>();
-  const queue: object[] = [];
-  const enqueue = (obj: object, kind: Kind, fresh: number, internal: boolean): void => {
-    reads.set(obj, { kind, slots: [], dirty: false, parents: new Map(), fresh, internal });
-    queue.push(obj);
+  // By how they are reached (`via`), so what ordinary fields lead to is read first, and in full.
+  const queues: object[][] = [[], [], [], []];
+  const enqueue = (obj: object, kind: Kind, fresh: number, via: number): void => {
+    reads.set(obj, { kind, slots: [], dirty: false, parents: new Map(), fresh, via, read: false });
+    queues[via]!.push(obj);
   };
   const readObject = (obj: any, r: Read): void => {
     const platform = r.kind === 'atom' ? platformClass(obj) : undefined;
-    r.slots = readFields(obj, r.kind, platform, r.internal);
+    r.slots = readFields(obj, r.kind, platform, (r.via & INTERNAL) !== 0);
     if (r.kind === 'function') for (const s of r.slots) if (s.key === 'name' && typeof s.value === 'string') s.text = cleanKey(s.value);
     const entry = (v: unknown, more?: Partial<Slot>) => r.slots.push({ value: v, from: 'entry', enumerable: true, ...more });
     const pair = ([k, v]: [unknown, unknown]) => (entry(k, typeof k === 'string' ? { text: cleanKey(k) } : {}), entry(v));
@@ -443,17 +527,17 @@ export function scrubThrown(
     if (typeof key !== 'string' || (r.kind === 'array' && /^\d+$/.test(key))) return undefined;
     return cleanKey(key) === key ? undefined : cleanKey(key);
   };
-  enqueue(value as object, rootKind, 0, false);
-  for (let at = 0; at < queue.length; at++) {
-    const obj = queue[at]!;
+  const readNext = (obj: object): void => {
     const r = reads.get(obj)!;
+    if (r.read) return; // moved to an earlier queue
+    r.read = true;
     try {
       readObject(obj, r);
     } catch {
       if (obj === value) throw new TypeError('scrubThrown: the value cannot be inspected');
       r.opaque = true;
       r.slots = [];
-      continue;
+      return;
     }
     for (const slot of r.slots) {
       const v = slot.value;
@@ -465,27 +549,37 @@ export function scrubThrown(
         if (slot.text !== v) r.dirty = true;
         continue;
       }
-      if (!reads.has(v as object)) {
+      const fresh = r.fresh + (slot.fresh ? 1 : 0);
+      const via = r.via | (r.kind === 'function' ? BY_FUNCTION : 0) | (typeof slot.key === 'symbol' ? INTERNAL : 0);
+      const known = reads.get(v as object);
+      if (known && !known.read) {
+        known.fresh = Math.min(known.fresh, fresh);
+        if (via < known.via) {
+          known.via = via;
+          queues[via]!.push(v as object);
+        }
+      }
+      if (!known) {
         const kind = kindOf(v);
         if (kind === undefined) continue;
-        const fresh = r.fresh + (slot.fresh ? 1 : 0);
-        const internal = r.internal || typeof slot.key === 'symbol';
-        if (kind === 'dom' || kind === 'opaque') slot.cut = kind === 'dom' && internal ? 'may' : 'must';
+        if (kind === 'dom' || kind === 'opaque') slot.cut = kind === 'dom' && via ? 'may' : 'must';
         else if (fresh > MAX_FRESH) slot.cut = 'may';
         // Past the budget, only an object that may hold a secret matters, and that is unknown: withhold it.
-        else if (reads.size >= maxObjects) slot.cut = r.kind === 'function' ? 'may' : 'must';
+        else if (reads.size >= maxObjects) slot.cut = via & BY_FUNCTION ? 'may' : 'must';
         if (slot.cut) {
           if (slot.cut === 'must') r.dirty = true;
           continue;
         }
-        enqueue(v as object, kind as Kind, fresh, internal);
+        enqueue(v as object, kind as Kind, fresh, via);
       }
       const { parents } = reads.get(v as object)!;
       const held = parents.get(obj);
       if (held) held.push(slot);
       else parents.set(obj, [slot]);
     }
-  }
+  };
+  enqueue(value as object, rootKind, 0, 0);
+  for (const queue of queues) for (const obj of queue) readNext(obj); // `queue` grows meanwhile
   for (const r of reads.values()) {
     if (!r.opaque) continue;
     for (const [p, slots] of r.parents) {
@@ -495,17 +589,21 @@ export function scrubThrown(
   }
 
   // 2. Mark: what holds a secret, and everything that leads to it.
-  const todo = [...reads].filter(([, r]) => r.dirty).map(([o]) => o);
-  const rebuild = new Set<object>(todo);
-  while (todo.length) {
-    for (const p of reads.get(todo.pop()!)!.parents.keys()) {
-      if (!rebuild.has(p)) {
+  const rebuild = new Set<object>();
+  const mark = (is: (r: Read) => boolean): void => {
+    const todo = [...reads].filter(([obj, r]) => is(r) && !rebuild.has(obj)).map(([obj]) => obj);
+    for (const obj of todo) rebuild.add(obj);
+    while (todo.length) {
+      for (const p of reads.get(todo.pop()!)!.parents.keys()) {
+        if (rebuild.has(p)) continue;
         rebuild.add(p);
         todo.push(p);
       }
     }
-  }
+  };
+  mark((r) => r.dirty);
   if (!rebuild.size) return value;
+  mark((r) => r.slots.some((slot) => slot.cut)); // in a value that holds a secret, what was not looked at may hold it too
 
   // 3. Rebuild: errors in place where that can be done, everything else copied.
   const target = new Map<object, unknown>();
@@ -528,11 +626,11 @@ export function scrubThrown(
   };
   /** Give each field whose name was cleaned a name no other field has. */
   const settleKeys = (slots: readonly Slot[]): void => {
-    const used = new Set(slots.filter((s) => s.newKey === undefined).map((s) => s.key));
+    const used = new Set<unknown>(slots.filter((s) => s.newKey === undefined).map((s) => s.key));
+    const unique = uniqueName((name) => used.has(name));
     for (const slot of slots) {
       if (typeof slot.newKey !== 'string') continue;
-      const name = slot.newKey;
-      for (let n = 2; used.has(slot.newKey); n++) slot.newKey = `${name} (${n})`;
+      slot.newKey = unique(slot.newKey);
       used.add(slot.newKey);
     }
   };
@@ -543,14 +641,79 @@ export function scrubThrown(
     if (typeof slot.value === 'function' && value !== slot.value && HOOKS.has(slot.key!)) return;
     Object.defineProperty(t, slot.newKey ?? slot.key!, { value, enumerable, writable: true, configurable: true });
   };
-  /** Replace the methods a logger calls: a class's own would throw without its private state, or show it. */
-  const setHooks = (obj: any, copy: any, toString: () => string): void => {
-    if (copy.toJSON !== undefined) setHidden(copy, 'toJSON', showFields);
-    for (const key of [INSPECT, Symbol.toPrimitive]) if (copy[key] !== undefined) setHidden(copy, key, undefined);
-    if (typeof copy.toString === 'function' && copy.toString !== Object.prototype.toString && copy.toString !== toString) setHidden(copy, 'toString', toString);
+  /** The methods a logger calls that copies have from their class, to be tried once every copy is finished. */
+  const hooks: { copy: any; key: (typeof TRIED_HOOKS)[number]; method: unknown; had: PropertyDescriptor | undefined; standard: unknown }[] = [];
+  /** Note `copy`'s own and its class's; until they are tried, harmless ones stand in. */
+  const setHooksAside = (obj: object, copy: any): void => {
+    const ofError = reads.get(obj)!.kind === 'error';
+    const standards = { toJSON: ofError ? showErrorFields : showFields, toString: ofError ? Error.prototype.toString : Object.prototype.toString };
+    for (const key of TRIED_HOOKS) {
+      if (!(key in copy)) continue;
+      const standard = key === 'toJSON' || key === 'toString' ? standards[key] : undefined;
+      let method: unknown;
+      try {
+        method = copy[key];
+        if (typeof method !== 'function' || method === standard || method === Object.prototype.toString) continue;
+      } catch {
+        // an accessor over private state
+      }
+      hooks.push({ copy, key, method, had: Reflect.getOwnPropertyDescriptor(copy, key), standard });
+      setHidden(copy, key, key === 'toJSON' ? () => ({}) : standard);
+    }
     if (!Object.hasOwn(copy, Symbol.toStringTag)) {
       const tag = tagOf(obj);
       if (tag !== undefined) setHidden(copy, Symbol.toStringTag, clean(tag) === tag ? tag : 'Object');
+    }
+  };
+  let hookValues = 0;
+  let copies = new Set<unknown>();
+  /** Does what a hook returned hold no text to clean, and nothing of an original? Throws when it does. */
+  const checkResult = (out: unknown): void => {
+    JSON.stringify(out, function (this: any, key: string, shown: unknown) {
+      if (++hookValues > MAX_HOOK_VALUES) throw new RangeError('too much to check');
+      const raw = this[key];
+      if (raw !== null && typeof raw === 'object') {
+        if (rebuild.has(raw) && target.get(raw) !== raw) throw new TypeError('an original');
+        if (reads.has(raw) || copies.has(raw)) return undefined; // clean, and its own hook is tried on its own
+      }
+      if (cleanKey(key) !== key || (typeof shown === 'string' && clean(shown) !== shown)) throw new TypeError('not clean');
+      return typeof shown === 'bigint' ? undefined : shown;
+    });
+  };
+  const works = (copy: object, key: PropertyKey, method: unknown): boolean => {
+    if (typeof method !== 'function') return false;
+    try {
+      if (key === 'toJSON') {
+        checkResult(method.call(copy, ''));
+        return true;
+      }
+      const inspect = nodeInspect();
+      const results =
+        key === INSPECT ? [method.call(copy, 2, { depth: 2, stylize: String }, inspect ?? String)]
+        : key === 'toString' ? [method.call(copy)]
+        : [method.call(copy, 'string'), method.call(copy, 'default')];
+      return results.every((out) => {
+        if (out === null || typeof out !== 'object') return typeof out !== 'string' || clean(out) === out;
+        if (key !== INSPECT || !inspect) return false;
+        checkResult(out);
+        const text = inspect(out);
+        return clean(text) === text;
+      });
+    } catch {
+      return false;
+    }
+  };
+  /** Give each copy its class's hooks back where they work on it, else the standard ones. */
+  const settleHooks = (): void => {
+    copies = new Set(target.values());
+    for (const { copy, key, method, had, standard } of hooks) {
+      const keep = works(copy, key, method);
+      if (!keep) setHidden(copy, key, standard);
+      else if (had) Object.defineProperty(copy, key, had);
+      else {
+        delete copy[key];
+        if (copy[key] !== method) setHidden(copy, key, method); // it lost its class
+      }
     }
   };
 
@@ -591,16 +754,27 @@ export function scrubThrown(
       for (const v of entries) copy.add(v);
       return;
     }
-    if (kind === 'map') copy.clear();
-    const isPlain = kind !== 'map' && Object.getPrototypeOf(copy) === Object.prototype;
+    if (kind === 'map') {
+      copy.clear();
+      const unique = uniqueName((name) => copy.has(name)); // two names may be cleaned to one
+      for (let i = 0; i < entries.length; i += 2) {
+        const k = entries[i];
+        copy.set(typeof k === 'string' ? unique(k) : k, entries[i + 1]);
+      }
+      return;
+    }
+    if (Object.getPrototypeOf(copy) !== Object.prototype) {
+      for (let i = 0; i < entries.length; i += 2) copy.append(entries[i], entries[i + 1]);
+      return;
+    }
+    const lists = new Map<string, unknown[]>();
     for (let i = 0; i < entries.length; i += 2) {
-      const [k, v] = [entries[i], entries[i + 1]];
-      if (kind === 'map') {
-        let key = k;
-        if (typeof k === 'string') for (let n = 2; copy.has(key); n++) key = `${k} (${n})`; // two names cleaned to one
-        copy.set(key, v);
-      } else if (!isPlain) copy.append(k, v);
-      else copy[String(k)] = Object.hasOwn(copy, String(k)) ? [copy[String(k)], v].flat() : v;
+      const name = String(entries[i]);
+      if (!lists.has(name)) lists.set(name, Object.hasOwn(copy, name) ? [copy[name]] : []);
+      lists.get(name)!.push(entries[i + 1]);
+    }
+    for (const [name, list] of lists) {
+      Object.defineProperty(copy, name, { value: list.length > 1 ? list : list[0], enumerable: true, writable: true, configurable: true });
     }
   };
   /** Fill a copy with its own fields and entries. May be done again, when an error it holds became a copy. */
@@ -639,9 +813,11 @@ export function scrubThrown(
   /** Does `t` (an error written in place, a copy) still show what an accessor or a prototype of `obj` showed? */
   const shows = (obj: object, t: any): boolean =>
     reads.get(obj)!.slots.some((slot) => {
-      if ((slot.from !== 'accessor' && slot.from !== 'inherited') || !changes(slot)) return false;
+      if (slot.from !== 'accessor' && slot.from !== 'inherited') return false;
+      if (!changes(slot) && (t === obj || t instanceof Error)) return false;
       try {
         const now = t[slot.key!];
+        if (!changes(slot)) return now === undefined && slot.value !== undefined; // private state kept in a WeakMap
         return !Object.is(now, scrubbed(slot)) && !(typeof now === 'string' && clean(now) === now);
       } catch {
         return true; // private state that a copy does not have
@@ -652,21 +828,33 @@ export function scrubThrown(
   // whose accessors still show the text after it, turns into a copy, and what holds it is written
   // again. It does so at most once and a copy can always be written, so this ends.
   for (const obj of others) fill(obj);
-  let pending = new Map<object, readonly Slot[]>(errors.map((e) => [e, reads.get(e)!.slots]));
-  while (pending.size) {
+  let pending = new Map<object, Slot[]>(errors.map((e) => [e, reads.get(e)!.slots]));
+  let unchecked = new Set(errors);
+  while (pending.size || unchecked.size) {
     const stuck = new Set([...pending].filter(([obj, slots]) => !write(obj, slots)).map(([obj]) => obj));
-    if (!stuck.size) for (const obj of errors) if (target.get(obj) === obj && shows(obj, obj)) stuck.add(obj);
+    if (!stuck.size) {
+      for (const obj of unchecked) if (target.get(obj) === obj && shows(obj, obj)) stuck.add(obj);
+      unchecked = new Set();
+    }
     for (const obj of stuck) target.set(obj, errorShell(obj));
     pending = new Map();
+    const refill = new Set<object>();
     for (const obj of stuck) {
       for (const [p, slots] of reads.get(obj)!.parents) {
-        if (reads.get(p)!.kind === 'error') pending.set(p, [...(pending.get(p) ?? []), ...slots]);
-        else if (typeof target.get(p) === 'object') fill(p);
+        if (reads.get(p)!.kind !== 'error') {
+          if (typeof target.get(p) === 'object') refill.add(p);
+          continue;
+        }
+        unchecked.add(p);
+        const more = pending.get(p) ?? [];
+        for (const slot of slots) more.push(slot);
+        pending.set(p, more);
       }
     }
+    for (const p of refill) fill(p);
     for (const obj of stuck) pending.set(obj, reads.get(obj)!.slots);
   }
-  for (const obj of errors) if (target.get(obj) !== obj) setHooks(obj, target.get(obj), Error.prototype.toString);
+  for (const obj of errors) if (target.get(obj) !== obj) setHooksAside(obj, target.get(obj));
 
   // An object that is no error keeps its class when its fields were all the class showed. Else its
   // methods would throw or show the text: it becomes a plain object of what was read.
@@ -680,19 +868,20 @@ export function scrubThrown(
     }
     if (kind !== 'object') continue;
     const isMessage = isInstance(obj, 'Request') || isInstance(obj, 'Response'); // what a copy of one can do depends on the runtime
+    if (!isMessage) setHooksAside(obj, copy);
     if (isMessage || shows(obj, copy) || (entries.length && !samePairs(customPairs(copy), entries.map(scrubbed)))) {
       Object.setPrototypeOf(copy, Object.prototype);
       // The symbols of a class are its internals.
-      for (const key of Object.getOwnPropertySymbols(copy)) delete copy[key];
+      for (const key of Object.getOwnPropertySymbols(copy)) if (key !== Symbol.toStringTag) delete copy[key];
       for (const slot of slots) {
         if (slot.from !== 'accessor' && slot.from !== 'inherited') continue;
+        if (HOOKS.has(slot.key!)) continue;
         // An object is listed only when it cannot lead back here, which JSON would refuse.
-        const listed = slot.value === null || typeof slot.value !== 'object' || reads.get(slot.value)?.kind === 'atom';
-        define(copy, slot, listed);
+        define(copy, slot, (isMessage || slot.from === 'inherited') && (slot.value === null || typeof slot.value !== 'object' || reads.get(slot.value)?.kind === 'atom'));
       }
       fillEntries(kind, copy, entries.map(scrubbed));
     }
-    setHooks(obj, copy, Object.prototype.toString);
   }
+  settleHooks();
   return target.get(value as object);
 }
