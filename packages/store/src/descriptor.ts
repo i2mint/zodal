@@ -464,6 +464,26 @@ function secretNeedles(descriptor: ProviderDescriptor, options: unknown): string
   return [...found].filter((v) => v.length >= MIN_SCRUBBED_LENGTH);
 }
 
+/** Error names tested by name, whatever class carries them (across package copies, or in minified code). */
+const TESTED_NAMES = new Set(['NotFound', 'WriteConflict', 'NoSuchKey', 'AbortError', 'TimeoutError']);
+
+/** System codes (`ENOENT`) and Node's own (`ERR_INVALID_URL`). */
+const ERROR_CODE = /^(?:E[A-Z]{2,15}|ERR_[A-Z_]{2,60})$/;
+
+/**
+ * Does this text say what type of error this is, and not a value put there? Its shape cannot tell a
+ * name (a token such as `ghp_...` is a valid identifier too), so a name counts when the error's own
+ * class chain declares it, or when it is one of {@link TESTED_NAMES}.
+ */
+function isErrorType(text: string, field: 'name' | 'code', error: Error): boolean {
+  if (field === 'code') return ERROR_CODE.test(text);
+  if (TESTED_NAMES.has(text)) return true;
+  for (let p = Object.getPrototypeOf(error); p; p = Object.getPrototypeOf(p)) {
+    if (Object.hasOwn(p, 'constructor') && p.constructor?.name === text) return true;
+  }
+  return false;
+}
+
 /** What replaces an error's text when the secret values could not be determined. */
 const WITHHELD = 'message withheld: the provider options contain secrets';
 
@@ -486,11 +506,11 @@ function scrubProviderErrors<P extends object>(provider: P, needles: readonly st
       return WITHHELD; // e.g. a value encodeURIComponent cannot encode
     }
   };
-  // Withholding every text (no needles), a type-like name is kept so callers can test it (NotFound).
-  const keepName = needles ? undefined : (name: string) => /^[A-Za-z_$][\w$]{0,63}$/.test(name);
+  // Withholding every text (no needles), what callers test an error by is kept (NotFound, ENOENT).
+  const keep = needles ? undefined : isErrorType;
   const scrub = (thrown: unknown): unknown => {
     try {
-      return scrubThrown(thrown, { clean, keepName });
+      return scrubThrown(thrown, { clean, keep, cleanKey: needles ? clean : undefined });
     } catch {
       return new Error(WITHHELD); // a value that defeats the scrub is not passed on
     }

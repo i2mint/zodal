@@ -1,3 +1,4 @@
+import { inspect } from 'node:util';
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import {
@@ -427,6 +428,56 @@ describe('errors of a created provider (#27)', () => {
     expect(req.cause).toBeInstanceOf(HttpCall);
     expect(req.cause.url).toBe('https://h/?k=[secret]');
     expect(leaks(await caught(() => p.update('x', {})))).toBe(false);
+  });
+
+  it('scrubs what an adapter attaches: a Request, a URL, a Map as the cause (#195)', async () => {
+    const p = await createFromDescriptor(leakyWith((o) => {
+      const id = o.credentials.accessKeyId;
+      return {
+        getList: async () => { throw new Error('x', { cause: new Map([['authorization', id]]) }); },
+        getOne: async () => {
+          throw Object.assign(new Error('http'), {
+            request: new Request(`https://h.example/?k=${id}`, { headers: { authorization: id } }),
+            url: new URL(`https://h.example/?k=${id}`),
+          });
+        },
+      };
+    }), options);
+    const seen = (e: unknown) => inspect(e, { depth: 10, showHidden: true, getters: true });
+    expect(seen(await caught(() => p.getList({})))).not.toContain('AKIA9999');
+    const err: any = await caught(() => p.getOne('x'));
+    expect(seen(err)).not.toContain('AKIA9999');
+    expect(err.request.url).toBe('https://h.example/?k=[secret]');
+    expect(err.url).toBeInstanceOf(URL);
+  });
+
+  it('with the secret values unknown, keeps what an error is tested by and nothing shaped like it (#195)', async () => {
+    let calls = 0;
+    const blind = defineProviderDescriptor({
+      ...s3Like,
+      name: 'blind',
+      // Readable when the options are checked for secrets, not when their values are collected.
+      secretPaths: () => { if (++calls > 1) throw new Error('no paths'); return []; },
+      create: () => ({
+        ...createInMemoryProvider<{ id: string }>([]),
+        getOne: async (id: string) => { throw new NotFound(id); },
+        getList: async () => { throw Object.assign(new AdapterError('m'), { code: 'ENOENT', path: '/data/x' }); },
+        update: async () => { throw Object.assign(new Error('m'), { name: 'ghp_madeUpToken', code: 'AKIAMADEUPCODE' }); },
+        delete: async () => { throw Object.assign(new Error('m'), { name: 'AdapterError' }); },
+      }) as any,
+    });
+    const p = await createFromDescriptor(blind, options);
+    expect(calls).toBeGreaterThan(1);
+    expect(isNotFound(await caught(() => p.getOne('1')))).toBe(true);
+    const enoent: any = await caught(() => p.getList({}));
+    expect(enoent).toBeInstanceOf(AdapterError);
+    expect(enoent.code).toBe('ENOENT');
+    expect(enoent.message).not.toBe('m');
+    expect(enoent.path).not.toContain('/data');
+    const token: any = await caught(() => p.update('x', {}));
+    expect(token.name).not.toContain('ghp_');
+    expect(token.code).not.toContain('AKIA');
+    expect(((await caught(() => p.delete('x'))) as Error).name).not.toBe('AdapterError'); // its class does not say so
   });
 
   it('works for a frozen provider, wraps a returned unsubscribe, and keeps method identity', async () => {
