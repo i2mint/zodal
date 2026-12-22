@@ -1,0 +1,260 @@
+/**
+ * Random runs of the slice against a small server that answers in any order, refuses, and may give its
+ * own ids. Every item carries a `token` that the ids do not show, so a change that reaches another item
+ * than the one it was asked of is seen, whatever the ids are.
+ */
+import { describe, it, expect } from 'vitest';
+import { z } from 'zod';
+import { defineCollection } from '@zodal/core';
+import type { DataProvider, GetListParams } from '@zodal/store';
+import { createZustandStoreSlice } from '../src/index.js';
+import type { MutationFeedback } from '../src/index.js';
+
+type Row = { id: string; token: string; note: string; tag: string };
+const collection = defineCollection(z.object({ id: z.string(), token: z.string(), note: z.string(), tag: z.string() }));
+
+/** mulberry32: a small seeded generator, so that a failing run can be run again. */
+function generator(seed: number): () => number {
+  let a = seed;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const tick = () => new Promise<void>((done) => setImmediate(done));
+
+interface Options {
+  /** The server stores a new item under an id of its own. */
+  assignsIds: boolean;
+  /** Callers choose ids, from a few: they are used again, and collide. */
+  givesIds: boolean;
+  /** The list is a page: some items are not shown. */
+  pageSize: number;
+}
+
+async function play(seed: number, { assignsIds, givesIds, pageSize }: Options) {
+  const random = generator(seed);
+  const pick = <V>(list: readonly V[]): V => list[Math.floor(random() * list.length)]!;
+  const story: string[] = [];
+  const wrong: string[] = [];
+
+  // ---- the server ----
+  const server = new Map<string, Row>(['1', '2', '3', '4'].map((id) => [id, { id, token: `seed-${id}`, note: '', tag: '' }]));
+  const waiting: { name: string; settle: (isRefused: boolean) => void }[] = [];
+  let stored = 0;
+  /** A call the test answers later: what it does is done when it is called, or when it is answered. */
+  const call = <R>(name: string, act: () => R): Promise<R> =>
+    new Promise((resolve, reject) => {
+      const isEarly = random() < 0.5;
+      const attempt = () => {
+        try {
+          const value = act();
+          return () => resolve(value);
+        } catch (error) {
+          return () => reject(error);
+        }
+      };
+      const early = isEarly ? attempt() : undefined;
+      waiting.push({ name, settle: (isRefused) => (early ? early() : isRefused ? reject(new Error('refused')) : attempt()()) });
+    });
+  /** What was asked, by the token of the row it was asked of. */
+  const askedOf = new Map<string, string>(); // note or tag of an update -> token
+  const deletesAsked = new Set<string>();
+  const provider = {
+    getList: ({ pagination }: GetListParams) =>
+      call('list', () => {
+        const { page, pageSize: size } = pagination!;
+        return { data: [...server.values()].slice((page - 1) * size, page * size).map((x) => ({ ...x })), total: server.size };
+      }),
+    create: (data: Partial<Row>) =>
+      call(`create ${data.id} ${data.token}`, () => {
+        const id = assignsIds ? `s${++stored}` : data.id!;
+        if (server.has(id)) throw new Error(`exists: ${id}`);
+        server.set(id, { ...(data as Row), id });
+        return { ...server.get(id)! };
+      }),
+    update: (id: string, data: Partial<Row>) =>
+      call(`update ${id} ${JSON.stringify(data)}`, () => {
+        const item = server.get(id);
+        if (!item) throw new Error(`not found: ${id}`);
+        const token = askedOf.get(Object.values(data)[0] as string);
+        if (item.token !== token) wrong.push(`${JSON.stringify(data)} was asked of ${token} and reached ${item.token}`);
+        server.set(id, { ...item, ...data });
+        return { ...server.get(id)! };
+      }),
+    delete: (id: string) =>
+      call(`delete ${id}`, () => {
+        const item = server.get(id);
+        if (!item) throw new Error(`not found: ${id}`);
+        if (!deletesAsked.has(item.token)) wrong.push(`a delete reached ${item.token}`);
+        server.delete(id);
+      }),
+  } as unknown as DataProvider<Row>;
+
+  // ---- the host ----
+  const scheduled: Extract<MutationFeedback, { kind: 'scheduled' }>[] = [];
+  const retries: (() => Promise<void>)[] = [];
+  /** The ids made up for new rows, which the host may still hold after the item got another. */
+  const held = new Map<string, string>();
+  /** The tokens of the items ticked. */
+  const ticked = new Set<string>();
+  /** The tokens of the items whose create has not been answered. */
+  const unanswered = new Set<string>();
+  let ids = 0;
+  let state: any;
+  const slice = createZustandStoreSlice<Row>(collection, provider, {
+    undoSeconds: 3600,
+    newId: () => `new-${++ids}`,
+    onFeedback: (f) => {
+      if (f.kind === 'scheduled') scheduled.push(f);
+      if (f.kind === 'failed' && random() < 0.3) {
+        retries.push(() => {
+          if (f.mutation.kind === 'create') unanswered.add(held.get(f.mutation.itemId) ?? '');
+          return f.retry();
+        });
+      }
+      // A row that goes leaves the selection, also when its create is tried again.
+      if (f.kind !== 'scheduled' && f.mutation.kind === 'create') unanswered.delete(held.get(f.mutation.itemId) ?? '');
+      if (f.kind === 'failed' && f.mutation.kind === 'create') ticked.delete(held.get(f.mutation.itemId) ?? '');
+    },
+  });
+  state = slice((fn) => { state = { ...state, ...fn(state) }; }, () => state);
+  state.setPagination({ pageIndex: 0, pageSize });
+  const fetched = state.fetchData();
+  waiting.shift()!.settle(false);
+  await fetched;
+
+  let count = 0;
+  const mode = () => ({ mode: pick(['optimistic', 'undoable', 'pessimistic'] as const) });
+  const target = (): { id: string; token: string } | undefined => {
+    if (held.size && random() < 0.2) {
+      const [id, token] = pick([...held]);
+      return { id, token };
+    }
+    return state.items.length ? pick(state.items as Row[]) : undefined;
+  };
+  const steps: Record<string, () => void> = {
+    create() {
+      const token = `t${++count}`;
+      const options = mode();
+      const id = givesIds && random() < 0.7 ? pick(['1', '2', '3', '4', '5', '6']) : options.mode === 'pessimistic' ? `own-${count}` : undefined;
+      if (id === undefined) held.set(`new-${ids + 1}`, token);
+      story.push(`create ${id ?? `new-${ids + 1}`} ${token} ${options.mode}`);
+      unanswered.add(token);
+      void state.createItem({ ...(id === undefined ? {} : { id }), token, note: '', tag: '' }, options).catch(() => {});
+    },
+    update() {
+      const row = target();
+      if (!row) return;
+      const value = `u${++count}`;
+      const options = mode();
+      askedOf.set(value, row.token);
+      story.push(`update ${row.id} (${row.token}) ${value} ${options.mode}`);
+      void state.updateItem(row.id, { [pick(['note', 'tag'])]: value }, options).catch(() => {});
+    },
+    delete() {
+      const row = target();
+      if (!row) return;
+      const options = mode();
+      deletesAsked.add(row.token);
+      story.push(`delete ${row.id} (${row.token}) ${options.mode}`);
+      void state.deleteItem(row.id, options).catch(() => {});
+    },
+    undo() {
+      if (!scheduled.length) return;
+      const [f] = scheduled.splice(Math.floor(random() * scheduled.length), 1);
+      story.push(`undo ${f!.mutation.kind} ${f!.mutation.itemId}: ${f!.undo()}`);
+    },
+    flush() {
+      story.push('flush');
+      void state.flushMutations();
+    },
+    answer() {
+      if (!waiting.length) return;
+      const [one] = waiting.splice(Math.floor(random() * waiting.length), 1);
+      const isRefused = random() < 0.25;
+      story.push(`answer ${one!.name}${isRefused ? ' (refused, if it can be)' : ''}`);
+      one!.settle(isRefused);
+    },
+    retry() {
+      const again = retries.pop();
+      if (!again) return;
+      story.push('retry');
+      void again().catch(() => {});
+    },
+    fetch() {
+      const last = Math.max(0, Math.ceil(server.size / pageSize) - 1);
+      state.setPagination({ pageIndex: Math.floor(random() * (last + 1)), pageSize });
+      story.push(`fetch page ${state.pagination.pageIndex}`);
+      void state.fetchData();
+    },
+    /** The host hands the list back, copied. */
+    copy() {
+      story.push('copy');
+      state.replaceItems(state.items.map((x: Row) => ({ ...x })));
+    },
+    tick() {
+      if (!state.items.length) return;
+      const row = pick(state.items as Row[]);
+      // Read before its create is answered: for that long, one item has two names.
+      if (unanswered.has(row.token) && held.get(row.id) !== row.token) return;
+      story.push(`tick ${row.id} (${row.token})`);
+      state.toggleSelected(row.id);
+      if (!ticked.delete(row.token)) ticked.add(row.token);
+    },
+  };
+  const names = ['create', 'create', 'update', 'update', 'update', 'delete', 'delete', 'undo', 'undo', 'flush', 'answer', 'answer', 'answer', 'answer', 'retry', 'fetch', 'copy', 'tick'];
+  const fails = (what: string) => `seed ${seed} ${JSON.stringify({ assignsIds, givesIds, pageSize })}: ${what}\n${story.join('\n')}`;
+  const check = () => {
+    expect(wrong, fails('a change reached another item')).toEqual([]);
+    const shown = state.items.map((x: Row) => x.id);
+    expect(new Set(shown).size, fails(`an id is shown twice: ${shown}`)).toBe(shown.length);
+  };
+  for (let i = 0; i < 40; i++) {
+    steps[pick(names)]!();
+    await tick();
+    check();
+  }
+
+  // ---- all settles ----
+  while (waiting.length || Object.values(state.pending ?? {}).some((m: any) => m.status !== 'failed')) {
+    void state.flushMutations();
+    await tick();
+    steps.answer!();
+    await tick();
+    check();
+  }
+  return { state, server, ticked, fails };
+}
+
+const FIRST = Number(process.env.FIRST ?? 1);
+const RUNS = Number(process.env.RUNS ?? 100);
+
+describe('random runs (#242, #236, #239)', () => {
+  const cases: Options[] = [true, false].flatMap((assignsIds) => [true, false].map((givesIds) => ({ assignsIds, givesIds, pageSize: 100 })));
+
+  it.each(cases)('the whole list: %o', async (options) => {
+    for (let seed = FIRST; seed < FIRST + RUNS; seed++) {
+      const { state, server, ticked, fails } = await play(seed, options);
+      const tokens = (rows: Iterable<Row>) => [...rows].map((x) => `${x.id}:${x.token}:${x.note}:${x.tag}`).sort();
+      const [shown, there] = [tokens(state.items), tokens(server.values())];
+      expect(shown, fails(`the list is not what the server has: ${shown.filter((x) => !there.includes(x))} / ${there.filter((x) => !shown.includes(x))}`)).toEqual(there);
+      const byId = (rows: Iterable<Row>) => [...rows].sort((a, b) => (a.id < b.id ? -1 : 1));
+      expect(byId(state.items), fails('the list is not what the server has')).toEqual(byId(server.values()));
+      expect(state.totalCount, fails('the count')).toBe(server.size);
+      if (options.givesIds) continue; // the host names items by id: one used again names the new item too
+      const expected = [...server.values()].filter((x) => ticked.has(x.token)).map((x) => x.id);
+      expect([...state.selection.ids].sort(), fails(`the selection; ticked: ${[...ticked]}`)).toEqual(expected.sort());
+    }
+  });
+
+  it.each(cases)('a page of it: %o', async (options) => {
+    for (let seed = FIRST; seed < FIRST + RUNS; seed++) {
+      const { state, server, fails } = await play(seed, { ...options, pageSize: 2 });
+      for (const row of state.items as Row[]) expect(row, fails(`row ${row.id}`)).toEqual(server.get(row.id));
+    }
+  });
+});

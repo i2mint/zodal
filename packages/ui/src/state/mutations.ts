@@ -13,21 +13,22 @@
  * Headless and framework-free: it reads and writes a {@link CollectionState} through `get`/`set`
  * (Zustand's shape). How it stays correct:
  *
- * - **Each mutation is a pure transform of the item list** (`overlay`). Its local effect is that
- *   transform; a refetch that replaces `items` keeps every unsettled mutation visible by
- *   re-applying the overlays (`overlay(items)`; `createZustandStoreSlice`'s `fetchData` does).
- * - **Rollback is precise**: an update takes back only the fields it set, and only where they
- *   still hold its value (a later edit to the same field survives); a delete puts the item back
- *   next to its old neighbour, only if it is still gone; a create removes only its own row.
+ * - **The list shown is the provider's list with the open mutations applied to it**, in call order
+ *   (`local-changes.ts`). A mutation that fails or is undone is left out; the others stay as they
+ *   are. A refetch keeps them visible: `overlay(items)`, as `createZustandStoreSlice`'s `fetchData` does.
+ * - **A mutation is asked of an item, not of an id**. One asked of the row of an open create goes to
+ *   the item that create stores, under whatever id the provider gives it. When the create is
+ *   refused or undone it is not sent: another item may have that id.
  * - **One record, one queue**: every mutation joins its item's queue when called, so sends for one
  *   item go in call order (an undoable mutation holds its place while its window runs).
  * - **A provider may assign the id**: a created row is re-keyed to the id the provider answers, and
- *   stays selected, or not, as it was.
+ *   stays selected, or not, as it was. The id made up for the row (`newId`) keeps meaning that item.
  * - **Promises are optional**: the returned promise rejects on failure (and resolves with
  *   `undefined` after Undo), but is never an unhandled rejection; drive the UI from `onFeedback`.
  */
 
 import type { DataProvider } from '@zodal/store';
+import { createLocalChanges, idNow, noteAnswer, withAnswers, type Change, type Effect, type Target } from './local-changes.js';
 import type { CollectionState } from './store.js';
 
 export type MutationMode = 'pessimistic' | 'optimistic' | 'undoable';
@@ -117,7 +118,7 @@ export interface Mutations<T> {
    * `end` when the reading is over, whatever came of it.
    */
   startRead(): { overlay: (items: T[], belongs: (item: T) => boolean) => T[]; end: () => void };
-  /** `items` with every unsettled mutation applied: re-apply after a refetch replaced the list. */
+  /** `items`, a list just read, with every open mutation applied: show this in place of it. */
   overlay(items: readonly T[]): T[];
 }
 
@@ -128,15 +129,36 @@ const defaultNewId = (): string =>
   typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID() : `tmp-${Date.now().toString(36)}-${++seq}`;
 
 /** The names a host gives items (the keys of a selection), which may differ from the provider's ids. */
-export interface ItemKeys {
-  /** The key of the item with this id, when the list shows it. */
-  keyOf: (itemId: string) => string | undefined;
+export interface ItemKeys<T> {
+  /** The key of an item, at its place in the list (-1: not shown); none when it has no key of its own there. */
+  keyOf: (item: T, index: number) => string | undefined;
   /** The item with this key is gone for good. */
   forget: (key: string) => void;
   /** The item with the key `from` has the key `to` now: the provider gave it another id. */
-  rename?: (from: string, to: string) => void;
+  rename: (from: string, to: string) => void;
   /** What the host names now (its selection): whether a key was in it, asked later. */
-  remember?: () => (key: string) => boolean;
+  remember: () => (key: string) => boolean;
+}
+
+const NO_KEYS: ItemKeys<unknown> = { keyOf: () => undefined, forget: () => {}, rename: () => {}, remember: () => () => false };
+
+/** A mutation from its call until it has settled. */
+interface Running<T> extends Change<T> {
+  id: string;
+  /** Its Undo window, while it is open. */
+  window?: { end: (isSent: boolean) => void; hold: (on: boolean) => void };
+  /** Undone, or asked of an item whose create was undone: never sent, and says nothing. */
+  isWithdrawn?: boolean;
+  /** Take it back as if undone, with what was asked of the item it was to make. */
+  withdraw: () => void;
+  /** Of a create: whether a key it has now is another item's (the host named it before, and that item is not gone). */
+  isOthers?: (key: string) => boolean;
+}
+
+/** An item and the name the host has for it. */
+interface Named {
+  target: Target;
+  key: string;
 }
 
 /** Build the mutation runner over a state holder and a provider. */
@@ -146,7 +168,7 @@ export function createMutations<T extends Record<string, any>>(
   set: (fn: (s: State<T>) => Partial<State<T>> | State<T>) => void,
   options: MutationOptions = {},
   /** How the host names items, when it keeps their names (a selection), and what to call when one is gone for good. */
-  { keyOf, forget, rename = () => {}, remember = () => () => false }: ItemKeys = { keyOf: () => undefined, forget: () => {} },
+  { keyOf, forget, rename, remember }: ItemKeys<T> = NO_KEYS,
 ): Mutations<T> {
   const {
     mode: defaultMode = 'pessimistic',
@@ -166,13 +188,17 @@ export function createMutations<T extends Record<string, any>>(
   let mutationSeq = 0;
   /** Per-item send queues (entries removed once idle). */
   const chains = new Map<string, Promise<unknown>>();
-  /** Unsettled mutations' list transforms, in call order (re-applied after a refetch). */
-  const overlays = new Map<string, (items: T[]) => T[]>();
-  /** Undoable mutations in their window: release (send now) or cancel (undo). */
-  const windows = new Map<string, { release: () => void; cancel: () => void; hold: (on: boolean) => void; itemId: string; takeBack: () => void; isOwn?: () => boolean; madeBy?: string }>();
-  type Stored = (items: T[], belongs: (item: T) => boolean) => T[];
+  const changes = createLocalChanges<T>(idOf);
+  /** Every open mutation, in call order. */
+  const running = (): Running<T>[] => changes.open() as Running<T>[];
   /** Readings of the list under way: what was stored since each began. */
-  const readings = new Set<Stored[]>();
+  const readings = new Set<Change<T>[]>();
+  /** Items stored under another id than the one made up for their row, by that one. */
+  const renamed = new Map<string, Target>();
+  /** The key of the row of each open create, as last shown. */
+  const madeKeys = new Map<Target, string>();
+  /** The item of each delete that is open or failed, with its key: it may not be shown any more. */
+  const beingDeleted = new Map<string, Named>();
   /** The keys of deleted items, in order: a create open then no longer takes one for another item's. */
   const deletedKeys: string[] = [];
 
@@ -192,32 +218,61 @@ export function createMutations<T extends Record<string, any>>(
       else delete pending[id];
       return { pending };
     });
-  /** The key of the item each unsettled or failed mutation is on: the item may not be shown any more. */
-  const noted = new Map<string, { itemId: string; key: string }>();
   const settle = (id: string) => {
-    noted.delete(id);
+    beingDeleted.delete(id);
     setPending(null, id);
   };
-  /** The key of an item now, or as the last mutation on it that is still open, or failed, noted it. */
-  const keyNow = (itemId: string): string | undefined =>
-    keyOf(itemId) ?? [...noted.values()].reverse().find((n) => n.itemId === itemId)?.key;
-  /** Replace the list, keeping `totalCount` in step with rows added or removed. */
-  const edit = (fn: (items: T[]) => T[]) =>
-    set((s) => {
-      const items = fn([...s.items]);
-      return { items, totalCount: Math.max(0, s.totalCount + items.length - s.items.length) };
-    });
+
+  /** The list with the changes in it; notes the keys of the rows of open creates. */
+  const listNow = (): T[] => {
+    const { items, made } = changes.current();
+    for (const [create, index] of made) {
+      const key = keyOf(items[index]!, index);
+      if (key !== undefined) madeKeys.set(create, key);
+    }
+    return items;
+  };
+  /** Change the log and show the list it gives, keeping `totalCount` in step with rows added or removed. */
+  const show = (edit: () => void) => {
+    changes.sync(get().items);
+    listNow();
+    edit();
+    const items = listNow();
+    changes.shown(items);
+    set((s) => ({ items, totalCount: Math.max(0, s.totalCount + items.length - s.items.length) }));
+    changes.shown(get().items); // a store may keep a copy
+  };
+
+  /** What a mutation asked of `id` is asked of. */
+  const targetOf = (id: string): Target => {
+    changes.sync(get().items);
+    return changes.targetOf(id) ?? renamed.get(id) ?? changes.storedAs(id);
+  };
+  /** The key of a target now, or as last known. */
+  const keyNow = (target: Target): string | undefined => {
+    const { items } = get();
+    const at = items.findIndex((item) => idOf(item) === idNow(target));
+    return (
+      (at === -1 ? undefined : keyOf(items[at]!, at)) ??
+      madeKeys.get(target) ??
+      [...beingDeleted.values()].reverse().find((d) => idNow(d.target) === idNow(target))?.key
+    );
+  };
 
   /** Join the item's queue now; `job` runs after the item's earlier mutations settle. */
   const enqueue = <R>(key: string, job: () => Promise<R>): Promise<R> => {
     const prev = chains.get(key) ?? Promise.resolve();
     const run = prev.then(job, job);
-    const tail = run.catch(() => {});
+    follow(key, run);
+    return run;
+  };
+  /** What joins this item's queue next waits for `last`. */
+  const follow = (key: string, last: Promise<unknown>): void => {
+    const tail = last.catch(() => {});
     chains.set(key, tail);
     void tail.then(() => {
       if (chains.get(key) === tail) chains.delete(key);
     });
-    return run;
   };
 
   /** Never an unhandled rejection: a host may ignore the promise and use `onFeedback`. */
@@ -226,51 +281,66 @@ export function createMutations<T extends Record<string, any>>(
     return p;
   };
 
-  interface Spec<R> {
-    kind: MutationKind;
-    itemId: string;
-    /** The local effect, as a list transform (none for pessimistic). */
-    overlay: (items: T[]) => T[];
-    /** Take the local effect back. */
-    rollback: () => void;
-    send: () => Promise<R>;
-    /** Show the provider's answer. */
-    answer: (r: R) => void;
-    /** Of a delete: the key of its item, noted when it was asked for, so a retry forgets the same item. */
-    key?: string;
-    /** Of a create: whether the row with its id is the one it made (not one that was there). */
-    isOwn?: () => boolean;
+  interface Spec {
+    target: Target;
+    effect: Effect<T>;
+    send: (itemId: string) => Promise<T | void>;
+    /** Of a delete: its item, noted when it was asked for, so a retry forgets the same one. */
+    item?: Named;
+    /** Of a create: its id was made up here, and names no other item. */
+    isNamedHere?: boolean;
   }
 
-  function run<R>(spec: Spec<R>, mode: MutationMode): Promise<R | undefined> {
+  function run(spec: Spec, mode: MutationMode): Promise<T | undefined> {
+    const { target, effect } = spec;
+    const { kind } = effect;
     const id = `m${++mutationSeq}`;
     const mutation = (status: PendingMutation['status'], error?: unknown): PendingMutation => ({
       id,
-      kind: spec.kind,
-      itemId: spec.itemId,
+      kind,
+      // A create keeps the id its row was shown with, which the host knows it by.
+      itemId: kind === 'create' ? target.id : idNow(target),
       status,
       ...(error === undefined ? {} : { error }),
     });
-    const local = mode !== 'pessimistic';
-    // A key the host named before the create is another item's, which has the id too: shown or not,
-    // or being deleted. It stays as it is.
-    const named = local && spec.kind === 'create' ? remember() : () => false;
-    const deletedBefore = deletedKeys.length;
-    const wasNamed = (key: string) => named(key) && !deletedKeys.includes(key, deletedBefore);
-    let made = false;
-    /** The key of the row this create made, as it is now (it may have been renamed), or as it was if the list shows another page. */
-    const madeKey = (): string | undefined => (spec.isOwn?.() ? keyNow(spec.itemId) : made ? noted.get(id)?.key : undefined);
+    const isLocal = mode !== 'pessimistic';
+    const self: Running<T> = {
+      id,
+      target,
+      effect,
+      isLocal,
+      withdraw: () => {
+        self.isWithdrawn = true;
+        self.window?.end(false);
+        takeBack();
+        settle(id);
+        for (const other of askedOfIt()) other.withdraw();
+      },
+    };
+    /** The open mutations asked of the item this create makes. */
+    const askedOfIt = () => (kind === 'create' ? running().filter((other) => other !== self && other.target === target) : []);
+    if (kind === 'create') {
+      // A key the host named before the create is another item's, which has the id too: shown or not,
+      // or being deleted. It stays as it is.
+      const named = isLocal ? remember() : () => false;
+      const deletedBefore = deletedKeys.length;
+      self.isOthers = (key) => named(key) && !deletedKeys.includes(key, deletedBefore);
+    }
     /** Take the local effect back; the item of a create that came to nothing leaves the selection too. */
     const takeBack = () => {
-      overlays.delete(id);
-      const key = madeKey();
-      spec.rollback();
-      if (key !== undefined && !wasNamed(key)) forget(key);
+      if (isLocal) show(() => changes.drop(self));
+      else changes.drop(self);
+      const key = kind === 'create' ? madeKeys.get(target) : undefined;
+      if (key === undefined) return;
+      madeKeys.delete(target);
+      if (!self.isOthers!(key)) forget(key);
     };
 
     const fail = (error: unknown) => {
-      if (local) takeBack();
+      takeBack();
       setPending(mutation('failed', error), id);
+      // What was asked of the item is not sent: its turn comes now, and says so.
+      for (const other of askedOfIt()) other.window?.end(true);
       feedback({
         kind: 'failed',
         mutation: mutation('failed', error),
@@ -281,259 +351,154 @@ export function createMutations<T extends Record<string, any>>(
         },
       });
     };
-    const send = async (): Promise<R> => {
-      setPending(mutation('pending'), id);
+    /** Show what the provider answered, and move what is known of the item to the id it was stored with. */
+    const answered = (item: T | undefined) => {
+      show(() => changes.answered(self, item));
+      for (const reading of readings) noteAnswer(reading, self);
+      if (kind === 'create' && idNow(target) !== target.id) {
+        if (spec.isNamedHere) renamed.set(target.id, target);
+        // One queue still, whichever id a mutation is asked under.
+        const queue = chains.get(target.id);
+        if (queue) follow(idNow(target), Promise.all([queue, chains.get(idNow(target))]));
+      }
+      if (kind === 'create') moveKey(item);
+    };
+    /** The host's name for the item just created, and what is pending on it, follow it to the id it was stored with. */
+    const moveKey = (item: T | undefined) => {
+      const from = madeKeys.get(target);
+      madeKeys.delete(target);
+      const { items } = get();
+      const at = items.findIndex((x) => idOf(x) === idNow(target));
+      const to = at === -1 ? item && keyOf(item, -1) : keyOf(items[at]!, at);
+      if (from !== undefined && !self.isOthers!(from)) {
+        if (target.isGone) forget(from);
+        else if (to !== undefined && from !== to) rename(from, to);
+      }
+      for (const other of askedOfIt()) {
+        const named = beingDeleted.get(other.id);
+        if (named && named.key === from && to !== undefined) named.key = to;
+        const m = get().pending?.[other.id];
+        if (m) setPending({ ...m, itemId: idNow(target) }, other.id);
+      }
+    };
+    const send = async (): Promise<T | undefined> => {
+      if (self.isWithdrawn) return undefined;
+      let r: T | void;
       try {
-        const r = await spec.send();
-        overlays.delete(id);
-        const from = local ? madeKey() : undefined;
-        spec.answer(r);
-        for (const stored of readings) stored.push((items, belongs) => withStored(items, belongs, spec.kind, spec.itemId, r));
-        const storedId = from === undefined ? spec.itemId : idOf(r as unknown as T);
-        // Only for another id: with a key of its own, an answer may show a value that a later change replaces.
-        const to = storedId === spec.itemId ? undefined : keyOf(storedId);
-        if (from !== undefined && to !== undefined && from !== to && !wasNamed(from)) rename(from, to);
-        if (spec.key !== undefined) {
-          forget(spec.key);
-          deletedKeys.push(spec.key);
+        // Another item may have the id that this one was to have.
+        if (kind !== 'create' && target.storedId === undefined) throw new Error(`Item ${target.id} was not created: its ${kind} was not sent`);
+        if (kind === 'update' && target.isGone) throw new Error(`Item ${idNow(target)} was deleted: its update was not sent`);
+        setPending(mutation('pending'), id);
+        changes.sent(self);
+        const isDone = kind === 'delete' && target.isGone;
+        r = isDone ? undefined : await spec.send(idNow(target));
+        if (isDone) {
+          changes.drop(self);
+          settle(id);
+          feedback({ kind: 'committed', mutation: mutation('pending') });
+          return undefined;
         }
-        settle(id);
-        feedback({ kind: 'committed', mutation: mutation('pending') });
-        return r;
       } catch (error) {
         fail(error);
         throw error;
       }
+      const item = r && typeof r === 'object' ? r : undefined;
+      answered(item);
+      if (spec.item) {
+        const { key } = spec.item;
+        // A create may have made a row with this key since: a tick made on it is the new item's.
+        const isNew = running().some((other) => madeKeys.get(other.target) === key && other.isOthers?.(key) === false);
+        if (!isNew) forget(key);
+        deletedKeys.push(key);
+      }
+      settle(id);
+      feedback({ kind: 'committed', mutation: mutation('pending') });
+      return r as T | undefined;
     };
 
-    if (local) {
-      overlays.set(id, spec.overlay);
-      edit(spec.overlay);
-      made = spec.isOwn?.() ?? false;
-    }
-    const key = spec.key ?? (spec.kind === 'create' ? keyOf(spec.itemId) : undefined);
-    if (key !== undefined) noted.set(id, { itemId: spec.itemId, key });
+    if (isLocal) show(() => changes.add(self));
+    else changes.add(self);
+    if (spec.item) beingDeleted.set(id, spec.item);
+    const queue = idNow(target);
     if (mode !== 'undoable') {
       setPending(mutation('pending'), id);
-      return quiet(enqueue(spec.itemId, send));
+      return quiet(enqueue(queue, send));
     }
 
     // undoable: hold the item's queue place now; send when the window ends (or on flush).
-    const seconds = typeof undoSeconds === 'function' ? undoSeconds(spec.kind, spec.itemId) : undoSeconds;
+    const seconds = typeof undoSeconds === 'function' ? undoSeconds(kind, idNow(target)) : undoSeconds;
     setPending(mutation('scheduled'), id);
-    let release!: () => void;
-    let cancel!: () => void;
-    const window = new Promise<boolean>((resolve) => {
-      release = () => resolve(true);
-      cancel = () => resolve(false);
-    });
     let remaining = seconds * 1000;
     let startedAt = 0;
     let timer: unknown;
     let held = false;
     const start = () => {
       startedAt = now();
-      timer = timers.setTimeout(() => windows.get(id)?.release(), remaining);
+      timer = timers.setTimeout(() => self.window?.end(true), remaining);
     };
-    const close = () => {
-      timers.clearTimeout(timer);
-      windows.delete(id);
-    };
-    start();
-    // The open create that made the row this is asked of, if one did: undoing it takes this back too.
-    // Another create is asked of no row.
-    const madeBy = spec.isOwn ? undefined : [...windows].reverse().find(([, w]) => w.itemId === spec.itemId && w.isOwn?.())?.[0];
-    windows.set(id, {
-      itemId: spec.itemId,
-      takeBack,
-      ...(spec.isOwn ? { isOwn: spec.isOwn } : {}),
-      ...(madeBy !== undefined ? { madeBy } : {}),
-      hold: (flag) => {
-        const on = Boolean(flag);
-        if (on === held) return;
-        held = on;
-        if (on) {
+    const over = new Promise<boolean>((resolve) => {
+      self.window = {
+        end: (isSent) => {
           timers.clearTimeout(timer);
-          remaining = Math.max(0, remaining - (now() - startedAt));
-        } else {
-          remaining = Math.max(remaining, resumeMinMs);
-          start();
-        }
-      },
-      release: () => {
-        close();
-        release();
-      },
-      cancel: () => {
-        close();
-        cancel();
-      },
+          delete self.window;
+          resolve(isSent);
+        },
+        hold: (flag) => {
+          const on = Boolean(flag);
+          if (on === held) return;
+          held = on;
+          if (on) {
+            timers.clearTimeout(timer);
+            remaining = Math.max(0, remaining - (now() - startedAt));
+          } else {
+            remaining = Math.max(remaining, resumeMinMs);
+            start();
+          }
+        },
+      };
     });
+    start();
     const hold = (on: boolean): boolean => {
-      const w = windows.get(id);
-      w?.hold(on);
-      return w !== undefined;
+      const { window } = self;
+      window?.hold(on);
+      return window !== undefined;
     };
     const undo = (): boolean => {
-      const w = windows.get(id);
-      if (!w) return false; // already sent: too late to undo
-      w.cancel();
-      takeBack();
-      settle(id);
+      if (!self.window) return false; // already sent: too late to undo
+      self.withdraw();
       feedback({ kind: 'undone', mutation: mutation('scheduled') });
-      // Undoing a create also drops what was scheduled on the item it made; not what was asked of
-      // another item that had its id.
-      for (const [mid, other] of [...windows]) if (other.madeBy === id) cancelScheduled(mid);
       return true;
     };
     feedback({ kind: 'scheduled', mutation: mutation('scheduled'), seconds, undo, hold });
-    return quiet(enqueue(spec.itemId, async () => ((await window) ? send() : undefined)));
+    return quiet(enqueue(queue, async () => ((await over) ? send() : undefined)));
   }
-
-  /** Cancel a scheduled mutation as if undone, without feedback (its item is gone). */
-  function cancelScheduled(mid: string): void {
-    windows.get(mid)?.cancel();
-    overlays.delete(mid);
-    settle(mid);
-  }
-
-  // ---- precise local effects ---------------------------------------------------------------
-  const indexOf = (items: T[], id: string) => items.findIndex((x) => idOf(x) === id);
-
-  /** The list with the outcome of a mutation the provider has carried out. */
-  function withStored(items: T[], belongs: (item: T) => boolean, kind: MutationKind, itemId: string, answer: unknown): T[] {
-    if (kind === 'delete') return items.filter((x) => idOf(x) !== itemId);
-    if (!answer || typeof answer !== 'object') return items; // a provider that answers nothing: the list as read
-    const item = answer as T;
-    // An update may change the id: the list has the item under the new one already, or still the old.
-    const stored = indexOf(items, idOf(item));
-    const at = stored === -1 && kind === 'update' ? indexOf(items, itemId) : stored;
-    if (at === -1) return kind === 'create' && belongs(item) ? [...items, item] : items;
-    return items.map((x, i) => (i === at ? item : x));
-  }
-
-  const overlay = (items: T[]): T[] => {
-    let out = [...items];
-    for (const f of overlays.values()) out = f(out);
-    return out;
-  };
 
   return {
     create(data, call = {}) {
       const mode = call.mode ?? defaultMode;
       const given = (data as Record<string, unknown>)[idField];
-      const local = mode !== 'pessimistic';
-      const item = (given == null && local ? { ...data, [idField]: newId() } : { ...data }) as T;
+      const isLocal = mode !== 'pessimistic';
+      const isNamedHere = given == null && isLocal;
+      const item = (isNamedHere ? { ...data, [idField]: newId() } : { ...data }) as T;
       // Key the queue by the item when it has an id, else by this call (unrelated creates run apart).
-      const itemId = given == null && !local ? `(new:${++mutationSeq})` : idOf(item);
-      let isOwn = false;
-      return run<T>(
-        {
-          kind: 'create',
-          itemId,
-          isOwn: () => isOwn,
-          overlay: (items) => {
-            isOwn = indexOf(items, itemId) === -1;
-            return isOwn ? [...items, item] : items;
-          },
-          rollback: () => {
-            if (isOwn) edit((items) => items.filter((x) => idOf(x) !== itemId));
-          },
-          send: () => provider.create(item),
-          answer: (created) =>
-            edit((items) => {
-              // The provider may assign its own id: re-key our row rather than append a second one.
-              const at = indexOf(items, isOwn ? itemId : idOf(created));
-              if (at === -1) return [...items, created];
-              // A refetch meanwhile may have brought it under its stored id already.
-              return items.flatMap((x, i) => (i === at ? [created] : idOf(x) === idOf(created) ? [] : [x]));
-            }),
-        },
-        mode,
-      );
+      const id = given == null && !isLocal ? `(new:${++mutationSeq})` : idOf(item);
+      const target: Target = { id };
+      return run({ target, effect: { kind: 'create', item }, send: () => provider.create(item), isNamedHere }, mode);
     },
 
     update(id, data, call = {}) {
-      const mode = call.mode ?? defaultMode;
-      const keys = Object.keys(data) as (keyof T)[];
-      /** The values before this update, for the fields it sets. */
-      let previous: Partial<T> | undefined;
-      const apply = (items: T[]) => {
-        const at = indexOf(items, id);
-        if (at === -1) return items;
-        if (previous === undefined) previous = Object.fromEntries(keys.map((k) => [k, items[at]![k]])) as Partial<T>;
-        const out = [...items];
-        out[at] = { ...items[at]!, ...data };
-        return out;
-      };
-      return run<T>(
-        {
-          kind: 'update',
-          itemId: id,
-          overlay: apply,
-          rollback: () =>
-            edit((items) => {
-              const at = indexOf(items, id);
-              if (at === -1 || !previous) return items; // never brings back a row that is gone
-              const current = items[at]!;
-              const restored = { ...current };
-              // Only fields still holding this update's value: a later edit to the field survives.
-              for (const k of keys) if (Object.is(current[k], data[k])) restored[k] = previous[k] as T[keyof T];
-              const out = [...items];
-              out[at] = restored;
-              return out;
-            }),
-          send: () => provider.update(id, data),
-          answer: (updated) =>
-            edit((items) => {
-              const at = indexOf(items, id);
-              if (at === -1) return items;
-              const out = [...items];
-              out[at] = updated;
-              return out;
-            }),
-        },
-        mode,
-      );
+      return run({ target: targetOf(id), effect: { kind: 'update', data }, send: (itemId) => provider.update(itemId, data) }, call.mode ?? defaultMode);
     },
 
     delete(id, call = {}) {
-      const mode = call.mode ?? defaultMode;
-      let removed: { item: T; before: string | undefined } | undefined;
-      return run<void>(
-        {
-          kind: 'delete',
-          itemId: id,
-          key: keyNow(id) ?? id,
-          overlay: (items) => {
-            const at = indexOf(items, id);
-            // The list shows something else now (another view or page): nothing to put back there.
-            if (at === -1) {
-              removed = undefined;
-              return items;
-            }
-            removed = { item: items[at]!, before: at > 0 ? idOf(items[at - 1]!) : undefined };
-            return items.filter((_, i) => i !== at);
-          },
-          rollback: () =>
-            edit((items) => {
-              if (!removed || indexOf(items, id) !== -1) return items;
-              // Back next to its old neighbour (an index would drift after other inserts).
-              const after = removed.before === undefined ? -1 : indexOf(items, removed.before);
-              const out = [...items];
-              out.splice(after + 1, 0, removed.item);
-              return out;
-            }),
-          send: () => provider.delete(id),
-          answer: () => edit((items) => items.filter((x) => idOf(x) !== id)),
-        },
-        mode,
-      ) as Promise<void>;
+      const target = targetOf(id);
+      const item = { target, key: keyNow(target) ?? id };
+      const done = run({ target, effect: { kind: 'delete' }, send: (itemId) => provider.delete(itemId), item }, call.mode ?? defaultMode);
+      return done as Promise<unknown> as Promise<void>;
     },
 
     async flush() {
-      const open = [...windows.values()];
-      for (const w of open) w.release();
+      for (const { window } of running()) window?.end(true);
       await Promise.all([...chains.values()]);
     },
 
@@ -542,22 +507,22 @@ export function createMutations<T extends Record<string, any>>(
     },
 
     cancelAll() {
-      for (const [mid, w] of [...windows].reverse()) {
-        w.takeBack();
-        cancelScheduled(mid);
-      }
-      noted.clear();
+      for (const mutation of running().reverse()) if (mutation.window) mutation.withdraw();
+      beingDeleted.clear();
       set(() => ({ pending: {} }));
     },
 
-    overlay,
+    overlay: (items) => changes.overlay(items),
 
     startRead() {
-      const stored: Stored[] = [];
+      const stored: Change<T>[] = [];
       readings.add(stored);
       return {
-        overlay: (items, belongs) => overlay(stored.reduce((out, f) => f(out, belongs), items)),
-        end: () => void readings.delete(stored),
+        overlay: (items, belongs) => changes.overlay(withAnswers(items, stored, idOf, belongs)),
+        end: () => {
+          readings.delete(stored);
+          changes.sync(get().items); // what is shown now is what was read, before the host changes it
+        },
       };
     },
   };
