@@ -373,10 +373,8 @@ function parseStored(raw: unknown, defaults: ViewState): ViewState {
   const kept = Object.fromEntries(fields);
   // The active saved view no longer shows as it was saved, and one group cannot be both open and closed.
   delete kept.activeSavedView;
-  if (!('collapsedGroups' in kept) || !('expandedGroups' in kept)) {
-    delete kept.collapsedGroups;
-    delete kept.expandedGroups;
-  }
+  const groups = ['collapsedGroups', 'expandedGroups'] as const;
+  if (groups.some((f) => (record as Record<string, unknown>)[f] !== undefined && !(f in kept))) for (const f of groups) delete kept[f];
   return ViewStateSchema.parse({ ...defaults, ...kept });
 }
 

@@ -93,6 +93,9 @@ describe('createViewStateStore', () => {
     await flush();
     expect(half.rows.get('things')).toMatchObject({ viewMode: 'grid', sorting: [], savedViews: [{ id: 'v', name: 'V' }] }); // one bad field costs that field
 
+    const folded = memory({ things: { id: 'things', viewMode: 'grid', sorting: 'no', collapsedGroups: ['g1', 'g2'] } });
+    expect(await createViewStateStore(grouped(), folded, { key: 'things' }).hydrate()).toMatchObject({ collapsedGroups: ['g1', 'g2'] });
+
     const off = memory({ things: { id: 'things', viewMode: 7, savedViews: [{ id: 'v', name: 'V', viewMode: 'grid' }], activeSavedView: 'v' } });
     const left = createViewStateStore(grouped(), off, { key: 'things' });
     const opened = await left.hydrate();
