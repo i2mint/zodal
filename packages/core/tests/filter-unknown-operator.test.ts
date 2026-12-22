@@ -8,9 +8,11 @@ describe('filterToFunction: an unknown operator (#197)', () => {
   it('throws when compiling, naming the operator, the field and the known list, at any depth', () => {
     const known = { field: 'n', operator: 'eq', value: 1 } as const;
     for (const filter of [typo, { and: [known, typo] }, { or: [known, typo] }, { not: typo }] as FilterExpression[]) {
-      expect(() => filterToFunction(filter)).toThrow(/unknown operator "gtx" on field "n"; known operators: eq, ne, .*isNotNull/);
+      expect(() => filterToFunction(filter)).toThrow(/unknown operator 'gtx' on field 'n'; known operators: eq, ne, .*isNotNull/);
     }
-    expect(() => filterToFunction({ field: 'n' } as never)).toThrow(/unknown operator undefined/);
+    expect(() => filterToFunction({ field: 'n' } as never)).toThrow(/unknown operator 'undefined'/);
+    expect(() => filterToFunction({ field: 'n', operator: 1n } as never)).toThrow(/unknown operator '1'/);
+    expect(() => filterToFunction({} as never)).toThrow(/not a filter condition/);
   });
 
   it('compiles every known operator', () => {

@@ -273,7 +273,12 @@ def filter_to_function(expression):
     if 'not' in expression:
         inner = filter_to_function(expression['not'])
         return lambda row: not inner(row)
-    field, operator = expression['field'], expression['operator']
+    if 'field' not in expression and 'operator' not in expression:
+        # ``{}`` too: "no filter" is ``None``, not an empty one that would match every row.
+        raise ValueError(
+            'Not a filter condition ({field, operator, value}, or and / or / not)'
+        )
+    field, operator = expression.get('field'), expression.get('operator')
     if operator not in FILTER_OPERATORS:
         raise ValueError(
             f'Unknown operator {operator!r} on field {field!r}; '
@@ -340,7 +345,7 @@ def apply_query(rows, params=None, *, search_fields=None, exclude_from_search=()
     """
     params = params or {}
     result = list(rows)
-    if params.get('filter'):
+    if params.get('filter') is not None:
         result = list(filter(filter_to_function(params['filter']), result))
     if params.get('search'):
         result = [

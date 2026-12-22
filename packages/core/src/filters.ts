@@ -52,9 +52,13 @@ function evaluateCondition<T extends Record<string, any>>(
   condition: FilterCondition,
 ): (item: T) => boolean {
   const { field, operator, value } = condition;
+  if (field === undefined && operator === undefined) {
+    // `{}` too: "no filter" is no filter at all, not an empty one that would match every item.
+    throw new Error('filterToFunction: not a filter condition ({ field, operator, value }, or and / or / not)');
+  }
   if (!(FILTER_OPERATORS as readonly unknown[]).includes(operator)) {
     throw new Error(
-      `filterToFunction: unknown operator ${JSON.stringify(operator)} on field ${JSON.stringify(field)}; ` +
+      `filterToFunction: unknown operator '${String(operator)}' on field '${String(field)}'; ` +
         `known operators: ${FILTER_OPERATORS.join(', ')}`,
     );
   }

@@ -17,7 +17,8 @@ export type { SecretPath } from './value-paths.js';
 
 // How a key is judged (on its de-camelCased, separator-normalized words):
 // 1. A flag is never a secret: `withCredentials`, `useCookie`, `isPin`, `hasToken`.
-// 2. A private key is, whatever follows it (`privateKeyPath`: where it is, or often the key itself).
+// 2. A private key is, whatever follows it (`privateKeyPath`: where it is, or often the key itself),
+//    except a word that only describes it (`privateKeyFormat`, `privateKeyAlgorithm`).
 // 3. Format suffixes are dropped first: `privateKeyPem`, `credentialsJson`, `authHeader`
 //    (unless the name with its suffix names a secret: `connectionString`).
 // 4. `...key` is secret unless a non-secret qualifier precedes it (sortKey,
@@ -49,14 +50,14 @@ const SECRET_ENDING = new RegExp(
       'passwords?', 'password ?hash', 'passwd', 'pass ?phrase', 'passcode', 'pin ?(?:code|number)',
       'credentials?', 'creds',
       'key ?id', 'access ?key ?id',
-      'connection ?string', 'dsn', 'pat',
-      '(?:database|db|pg|redis|mongo|mongodb|postgres|postgresql|mysql|amqp|connection|sas|webhook|presigned|signed) ?(?:url|uri)',
+      'conn(?:ection)? ?str(?:ing)?s?', 'dsn', 'pat',
+      '(?:database|db|pg|redis|mongo|mongodb|postgres|postgresql|mysql|amqp|connection|jdbc|sas|webhook|presigned|signed) ?(?:url|uri)',
       'authorization', 'bearer', 'jwt', 'otp', 'cookie', 'auth',
       'service ?account',
     ].join('|') +
     ')$',
 );
-const PRIVATE_KEY = /(?:^| )private ?keys?(?: |$)/;
+const PRIVATE_KEY = /(?:^| )private ?keys?(?! (?:format|algorithm|type|size|bits|length|encoding|count|enabled|label)$)(?: |$)/;
 const SECRET_WHOLE = /^(?:pwd|key|pin|sas)$/;
 const TOKEN_COUNTS = /^tokens? (?:count|limit|budget|usage|used)$/;
 

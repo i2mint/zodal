@@ -15,7 +15,8 @@ const answer = (params: any) => {
     const { data, total } = applyQuery(fixture.rows, params, { compare: compareSortKeys });
     return { ids: data.map((r: any) => r.id), total };
   } catch (e) {
-    if (/unknown operator/i.test((e as Error).message)) return { throws: 'unknown operator' };
+    const throws = ['unknown operator', 'not a filter condition'].find((text) => (e as Error).message.toLowerCase().includes(text));
+    if (throws) return { throws };
     throw e;
   }
 };

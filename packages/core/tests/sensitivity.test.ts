@@ -154,8 +154,12 @@ describe('round 4: the name rule, calibrated', () => {
 });
 
 describe('names a dependent could not rely on (#202)', () => {
+  it.each(['privateKeyFormat', 'privateKeyAlgorithm', 'private_key_type', 'privateKeyBits', 'privateKeysEnabled', 'privateKeyEncoding'])('%s only describes a private key', (name) => {
+    expect(isSecretName(name)).toBe(false);
+  });
+
   it.each(['privateKeyPath', 'ssh.privateKeyPath', 'private_key_file', 'sshPrivateKey', 'privateKeys', 'PRIVATE_KEY_PASSPHRASE',
-    'connectionString', 'connection_string', 'dbConnectionString', 'CONNECTION_STRING', 'connectionStringValue'])(
+    'connectionString', 'connection_string', 'dbConnectionString', 'CONNECTION_STRING', 'connectionStrings', 'ConnectionStrings', 'connStr', 'conn_string', 'jdbcUrl', 'connectionStringValue'])(
     '%s is secret', (k) => expect(isSecretName(k)).toBe(true));
   it.each(['hasPrivateKey', 'usePrivateKey', 'isPrivate', 'private', 'publicKeyPath', 'keyPath', 'connection', 'connectionData',
     'connectionName', 'queryString', 'maxTokens', 'tokenCount'])('%s is not', (k) => expect(isSecretName(k)).toBe(false));
