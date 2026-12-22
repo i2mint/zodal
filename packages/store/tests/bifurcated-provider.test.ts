@@ -771,3 +771,14 @@ describe('BifurcatedProvider — a failure of the content store is never passed 
     }
   });
 });
+
+describe('a delete the metadata store refuses', () => {
+  it('says that the content is gone, with the status of the refusal; a missing item stays NotFound', async () => {
+    const metadataProvider = createInMemoryProvider<any>([{ id: '1', title: 'A' }]);
+    const contentProvider = createInMemoryProvider<any>([{ id: '1', body: 'text' }]);
+    const docs = createBifurcatedProvider<any>({ metadataProvider, contentProvider, contentFields: ['body'] });
+    await expect(docs.delete('nope')).rejects.toMatchObject({ name: 'NotFound' });
+    metadataProvider.delete = async () => { throw Object.assign(new Error('forbidden'), { status: 403 }); };
+    await expect(docs.delete('1')).rejects.toMatchObject({ message: 'Item 1 was not deleted, but any content it had was: forbidden', status: 403 });
+  });
+});

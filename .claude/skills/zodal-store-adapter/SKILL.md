@@ -229,8 +229,11 @@ function applyFilter(query: Query, filter: FilterExpression): Query {
     case 'lte': return query.lte(field, value);
     case 'contains': return query.ilike(field, `%${value}%`);
     case 'in': return query.in(field, value as any[]);
+    case 'isNull': return query.is(field, null);
+    case 'isNotNull': return query.not(field, 'is', null);
     // ... etc.
-    default: return query;
+    // Never `return query`: a dropped condition shows (or deletes) more than was asked for.
+    default: throw new Error(`Unsupported filter operator: ${operator}`);
   }
 }
 ```
