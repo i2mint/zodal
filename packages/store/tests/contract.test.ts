@@ -57,6 +57,26 @@ describe('the contract kit itself', () => {
     await expect(missing.run()).rejects.toBeInstanceOf(ContractViolation);
   });
 
+  it('catches a provider that drops a filter operator it does not know, unless it leaves it out of its capabilities (#243)', async () => {
+    const isNullCase = async (declares: (operators: string[]) => string[]) => {
+      const all = await providerContract({
+        make: (seed) => {
+          const p = createInMemoryProvider(seed);
+          return {
+            ...p,
+            getCapabilities: () => ({ ...p.getCapabilities!(), serverFilter: true, filterOperators: { status: declares(['eq', 'isNull', 'isNotNull']) } }),
+            getList: (params) => p.getList(/isN/.test(JSON.stringify(params.filter ?? '')) ? { ...params, filter: undefined } : params),
+          } as DataProvider<ContractRow>;
+        },
+      });
+      return all.find((c) => c.name.startsWith('getList filter isNull'))!;
+    };
+    await expect((await isNullCase((all) => all)).run()).rejects.toBeInstanceOf(ContractViolation);
+    expect((await isNullCase(() => ['eq'])).skip).toBeTruthy();
+    // Leaving out the other one is no excuse.
+    await expect((await isNullCase(() => ['eq', 'isNull'])).run()).rejects.toBeInstanceOf(ContractViolation);
+  });
+
   it('catches a provider where a slash id escapes the listing (zodal#131)', async () => {
     const escaping = await providerContract({
       make: (seed) => {

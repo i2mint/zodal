@@ -84,6 +84,7 @@ Collections with both metadata (small/queryable) and content (large/opaque) fiel
 - `create`: metadata first (commit point), then content; takes both back on failure
 - `update`: metadata first, then content (replaced content cannot be brought back); `delete`: content first. Nothing is taken back: the error says what was done
 - A `ContentRef` with the item's own id and field in an `update` means "unchanged"; any other in a write is refused
+- A write answers the item as `getOne` gives it (references, or the content when eager); a done write is not rejected because those cannot be had
 - Reads: `getList` queries metadata provider only; content fields become `ContentRef`
 - Capabilities: query caps from metadata provider, CRUD caps intersected
 

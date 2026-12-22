@@ -231,6 +231,42 @@ export function createTieredProvider<T extends Record<string, any>>(
     await residency.deleteMany(ids);
   }
 
+  /** How many writes of an item are under way. */
+  const writing = new Map<string, number>();
+  /** Items whose copy may not be what the store ended with: the next `getOne` asks the store. A new mark for each reason. */
+  const doubtful = new Map<string, object>();
+  const doubt = (id: string) => doubtful.set(id, {});
+
+  /**
+   * Run a write of these items, and what it does to their copies. Which of two overlapping writes the
+   * store did last, their answers do not say.
+   */
+  async function writeOf<R>(ids: string[], write: () => Promise<R>): Promise<R> {
+    const written = [...new Set(ids.map(String))];
+    for (const id of written) {
+      const others = writing.get(id) ?? 0;
+      if (others || doubtful.has(id)) doubt(id); // also for a read under way: it may miss this write
+      writing.set(id, others + 1);
+    }
+    try {
+      return await write();
+    } finally {
+      for (const id of written) {
+        const others = writing.get(id)! - 1;
+        if (others) writing.set(id, others);
+        else writing.delete(id);
+      }
+    }
+  }
+
+  /** Refresh the copies of `ids` with what an update answered. One it does not name is doubtful. */
+  async function refreshWith(ids: string[], answer: (T | null | undefined)[] | null | undefined): Promise<void> {
+    const items = (Array.isArray(answer) ? answer : []).filter((item): item is T => item?.[idField] !== undefined);
+    const named = new Set(items.map(idOf));
+    for (const id of ids) if (!named.has(String(id))) doubt(String(id));
+    await refresh(items);
+  }
+
   /**
    * Run a write. One that fails may have been done in part, or for some of the items, so their cached
    * copies are read again from the cold tier. A copy stays as it is when that read fails: it may be
@@ -366,7 +402,9 @@ export function createTieredProvider<T extends Record<string, any>>(
       await ready;
       const copy = await cachedCopy(id);
       const cachedItem = copy === 'unknown' ? undefined : copy.item;
-      if (cachedItem !== undefined && isFresh(cachedItem)) {
+      const mark = doubtful.get(String(id));
+      const isSettled = !writing.has(String(id));
+      if (cachedItem !== undefined && !mark && isFresh(cachedItem)) {
         await cacheJob(() => touch(id));
         return cachedItem;
       }
@@ -382,36 +420,50 @@ export function createTieredProvider<T extends Record<string, any>>(
         }
         throw error;
       }
+      if (mark) {
+        await refresh([item]); // also where `admit` would not take it
+        if (isSettled && doubtful.get(String(id)) === mark) doubtful.delete(String(id));
+      }
       await admit([item], 'one');
       return item;
     },
 
     async create(data: Partial<T>): Promise<T> {
-      const item = await cold.create(data);
-      await admit([item], 'write');
-      return item;
+      return writeOf(data?.[idField] === undefined ? [] : [data[idField]], async () => {
+        const item = await cold.create(data);
+        await admit([item], 'write');
+        return item;
+      });
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
-      const item = await rereadOnFailure([id], () => cold.update(id, data));
-      await refresh([item]);
-      return item;
+      return writeOf([id], async () => {
+        const item = await rereadOnFailure([id], () => cold.update(id, data));
+        await refreshWith([id], [item]);
+        return item;
+      });
     },
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
-      const items = await rereadOnFailure(ids, () => cold.updateMany(ids, data));
-      await refresh(items);
-      return items;
+      return writeOf(ids, async () => {
+        const items = await rereadOnFailure(ids, () => cold.updateMany(ids, data));
+        await refreshWith(ids, items);
+        return items;
+      });
     },
 
     async delete(id: string): Promise<void> {
-      await rereadOnFailure([id], () => cold.delete(id));
-      await cacheJob(() => forget([id]));
+      await writeOf([id], async () => {
+        await rereadOnFailure([id], () => cold.delete(id));
+        await cacheJob(() => forget([id]));
+      });
     },
 
     async deleteMany(ids: string[]): Promise<void> {
-      await rereadOnFailure(ids, () => cold.deleteMany(ids));
-      await cacheJob(() => forget(ids));
+      await writeOf(ids, async () => {
+        await rereadOnFailure(ids, () => cold.deleteMany(ids));
+        await cacheJob(() => forget(ids));
+      });
     },
 
     getCapabilities(): ProviderCapabilities {
@@ -445,11 +497,12 @@ export function createTieredProvider<T extends Record<string, any>>(
 
   if (cold.upsert) {
     const coldUpsert = cold.upsert.bind(cold);
-    tier.upsert = async (data: T): Promise<T> => {
-      const item = await coldUpsert(data);
-      await admit([item], 'write');
-      return item;
-    };
+    tier.upsert = async (data: T): Promise<T> =>
+      writeOf([idOf(data)], async () => {
+        const item = await coldUpsert(data);
+        await admit([item], 'write');
+        return item;
+      });
   }
   if (cold.subscribe) {
     const coldSubscribe = cold.subscribe.bind(cold);
@@ -457,6 +510,8 @@ export function createTieredProvider<T extends Record<string, any>>(
       // Events are applied, and passed on, in the order they arrived.
       let delivered: Promise<void> = Promise.resolve();
       return coldSubscribe((event) => {
+        const changed = String((event as { id?: unknown }).id ?? (event as { item?: T }).item?.[idField]);
+        if (writing.has(changed) || doubtful.has(changed)) doubt(changed);
         const sync =
           event.type === 'deleted'
             ? cacheJob(() => forget([event.id]))
