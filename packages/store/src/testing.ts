@@ -290,14 +290,17 @@ export async function providerContract(options: ProviderContractOptions): Promis
     equal(sortedIds(n.data), ['1', '3', '4'], 'ne ids');
   }, ops('status', 'in', 'ne'));
 
-  add('getList filter isNull and isNotNull (what a Trash asks for)', async (p) => {
-    // Every row has a status: a provider that drops a condition it does not know gives all of them.
+  // Every row has a status: a provider that drops a condition it does not know gives all of them.
+  add('getList filter isNull (what a Trash asks for)', async (p) => {
     const none = await p.getList({ filter: { field: 'status', operator: 'isNull', value: null } });
-    equal(sortedIds(none.data), [], 'isNull ids');
-    equal(none.total, 0, 'isNull total');
+    equal(sortedIds(none.data), [], 'ids');
+    equal(none.total, 0, 'total');
+  }, ops('status', 'isNull'));
+
+  add('getList filter isNotNull', async (p) => {
     const all = await p.getList({ filter: { field: 'status', operator: 'isNotNull', value: null } });
-    equal(sortedIds(all.data), ['1', '2', '3', '4', '5'], 'isNotNull ids');
-  }, ops('status', 'isNull', 'isNotNull'));
+    equal(sortedIds(all.data), ['1', '2', '3', '4', '5'], 'ids');
+  }, ops('status', 'isNotNull'));
 
   add('getList search is a case-insensitive substring match', async (p) => {
     const r = await p.getList({ search: 'api' });

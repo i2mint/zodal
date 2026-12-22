@@ -302,3 +302,32 @@ describe('a write the cold tier refuses', () => {
     }
   });
 });
+
+describe('writes of one item that overlap', () => {
+  it('leave the cache with what the store ended with, whichever answers last', async () => {
+    const base = createInMemoryProvider<any>([{ id: '1', title: 'A' }, { id: '2', title: 'A' }]);
+    const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    // The write is done at once; its answer takes `ms`.
+    const cold = {
+      ...base,
+      update: async (id: string, { ms, ...data }: any) => { const item = await base.update(id, data); await wait(ms); return item; },
+      updateMany: async (ids: string[], { ms, ...data }: any) => { const items = await base.updateMany(ids, data); await wait(ms); return items; },
+    };
+    const tier = createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold });
+    for (const id of ['1', '2']) await tier.getOne(id);
+    await Promise.all([tier.update('1', { title: 'first', ms: 30 }), tier.update('1', { title: 'second', ms: 1 })]);
+    expect((await tier.getOne('1')).title).toBe('second');
+    await Promise.all([tier.updateMany(['1', '2'], { title: 'third', ms: 30 }), tier.update('2', { title: 'fourth', ms: 1 })]);
+    expect([(await tier.getOne('1')).title, (await tier.getOne('2')).title]).toEqual(['third', 'fourth']);
+  });
+
+  it('one write alone reads nothing again', async () => {
+    const base = createInMemoryProvider<any>([{ id: '1', title: 'A' }]);
+    let reads = 0;
+    const tier = createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold: { ...base, getOne: async (id: string) => { reads++; return base.getOne(id); } } });
+    await tier.getOne('1');
+    await tier.update('1', { title: 'B' });
+    await tier.update('1', { title: 'C' });
+    expect([(await tier.getOne('1')).title, reads]).toEqual(['C', 1]);
+  });
+});

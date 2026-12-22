@@ -12,7 +12,8 @@
  *
  * What `getOne` gives for a content field is a `ContentRef`. Written back to the same item, it means
  * "unchanged". Any other `ContentRef` in a write is refused: a reference is not content. The answer to
- * a write is the item as `getOne` gives it, so a cache may keep it.
+ * a write is the item as `getOne` gives it, so a cache may keep it. Only when its content cannot be read,
+ * or no reference be made, does it hold plain references: the write is done.
  */
 
 import { isNotFound } from './not-found.js';
@@ -37,7 +38,10 @@ export interface BifurcatedProviderOptions<T> {
   idField?: string;
   /** How content fields appear in getList. Default: 'reference'. */
   listStrategy?: 'reference' | 'omit';
-  /** How content fields appear in getOne. Default: 'reference'. */
+  /**
+   * How content fields appear in getOne, and in the answer to a write. Default: 'reference'. With 'eager'
+   * each written item's content is read, also by a bulk write such as a move to a Trash: for small content.
+   */
   detailStrategy?: 'eager' | 'reference';
   /**
    * Custom function to build a ContentRef for an item's content field.
@@ -46,6 +50,9 @@ export interface BifurcatedProviderOptions<T> {
    * (e.g. S3's `getSignedUrl`) is inherently asynchronous. Use this to populate
    * `ContentRef.url` so consumers can point a `<video>`/`<img>` straight at the
    * bytes instead of downloading them through `getContent()`.
+   *
+   * It is awaited for every item that is read, listed or written (a write that is done does not fail
+   * with it), so let it give up by itself rather than hang.
    *
    * @see createPresignedRefGenerator in zodal-store-s3
    */
@@ -157,11 +164,8 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
   const contentSet = new Set(contentFields);
 
   // Async because `toContentRef` may be (it must be, to pre-sign a URL).
-  async function replaceContentWithRefs(
-    item: Record<string, any>,
-  ): Promise<Record<string, any>> {
+  async function replaceContentWithRefs(item: Record<string, any>, id = String(item[idField])): Promise<Record<string, any>> {
     const result = { ...item };
-    const id = String(item[idField]);
     // Refs for one item are independent — build them concurrently, so a signing
     // round-trip per field doesn't serialize.
     const refs = await Promise.all(
@@ -193,33 +197,37 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
   }
 
   /**
-   * The references given out that name the item or the field in the generator's own way, each with the
-   * item and field it stands for: one that is written back is then known without asking the generator,
-   * which may fail.
+   * The last reference given out for a field of an item, where it names them in the generator's own way: one
+   * that is written back is then known although the generator fails.
    */
-  const givenNames = new Set<string>();
-  const nameOf = (ref: ContentRef, id: string, field: string) => JSON.stringify([ref.itemId, ref.field, id, field].map(String));
-  const isDefaultName = (ref: ContentRef, id: string, field: string) => String(ref.itemId) === String(id) && ref.field === field;
+  const lastGiven = new Map<string, ContentRef>();
+  const givenKey = (id: string, field: string) => JSON.stringify([id, field]);
+  const isSameContent = (a: ContentRef, b: { itemId: unknown; field: string }) => String(a.itemId) === String(b.itemId) && a.field === b.field;
 
   /** The reference to give out for this field of this item. */
   async function refTo(id: string, field: string): Promise<ContentRef> {
     const ref = await toContentRef(id, field);
-    if (ref && !isDefaultName(ref, id, field)) givenNames.add(nameOf(ref, id, field));
+    if (ref && !isSameContent(ref, { itemId: id, field })) lastGiven.set(givenKey(id, field), ref);
     return ref;
   }
 
   /** Is `ref` what a read of this field of this item gives? */
   async function isOwnRef(ref: ContentRef, id: string, field: string): Promise<boolean> {
-    if (isDefaultName(ref, id, field) || givenNames.has(nameOf(ref, id, field))) return true;
-    const own = await refTo(id, field);
-    return String(ref.itemId) === String(own.itemId) && ref.field === own.field;
+    if (isSameContent(ref, { itemId: id, field })) return true;
+    try {
+      return isSameContent(ref, await refTo(id, field));
+    } catch (err) {
+      const last = lastGiven.get(givenKey(id, field));
+      if (last && isSameContent(ref, last)) return true;
+      throw err;
+    }
   }
 
-  /** An item of the metadata store as `getOne` gives it. `known`: its whole content, when it need not be read. */
-  async function detail(metaItem: Record<string, any>, known?: Record<string, any>): Promise<T> {
+  /** The row `id` of the metadata store as `getOne` gives it. */
+  async function detail(id: string, metaItem: Record<string, any>): Promise<T> {
     if (detailStrategy === 'eager') {
       try {
-        const contentItem = known ?? (await contentProvider.getOne(String(metaItem[idField])));
+        const contentItem = await contentProvider.getOne(id);
         // The metadata side's id: a content store may keep a number as a string.
         return { ...metaItem, ...contentItem, [idField]: metaItem[idField] } as T;
       } catch (err) {
@@ -227,19 +235,21 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
         // No content yet: metadata with refs
       }
     }
-    return (await replaceContentWithRefs(metaItem)) as T;
+    return (await replaceContentWithRefs(metaItem, id)) as T;
   }
 
   /**
-   * The answer to a write that is done. A failure to read its content, or to make a reference, must not
-   * reject it: plain references then, which `getContent` takes as well.
+   * The answer to a write of `asked` that is done, from what the metadata store answered: the row, part of
+   * it, or nothing (which is passed on). A failure to read its content, or to make a reference, must not
+   * reject the write: plain references then, which `getContent` takes as well.
    */
-  async function answer(metaItem: Record<string, any>, written: Record<string, any>): Promise<T> {
-    const isWhole = contentFields.every((field) => written[field] !== undefined);
-    return detail(metaItem, isWhole ? written : undefined).catch(() => {
-      const id = String(metaItem[idField]);
-      return { ...metaItem, ...Object.fromEntries(contentFields.map((field) => [field, defaultContentRef(id, field)])) } as T;
-    });
+  async function answer(asked: string, metaItem: Record<string, any> | null | undefined): Promise<T> {
+    if (typeof metaItem !== 'object' || metaItem === null) return metaItem as unknown as T;
+    // The row's own id when it has one: the write may have changed it.
+    const id = String(metaItem[idField] ?? asked);
+    return detail(id, metaItem).catch(
+      () => ({ ...metaItem, ...Object.fromEntries(contentFields.map((field) => [field, defaultContentRef(id, field)])) }) as T,
+    );
   }
 
   /** The content to write, without the fields given as the item's own reference (`id`: none for a new item). */
@@ -318,14 +328,14 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
       if (listStrategy === 'omit') {
         data = result.data.map(omitContentFields);
       } else {
-        data = await Promise.all(result.data.map(replaceContentWithRefs));
+        data = await Promise.all(result.data.map((item) => replaceContentWithRefs(item)));
       }
 
       return { data: data as T[], total: result.total };
     },
 
     async getOne(id: string): Promise<T> {
-      return detail(await metadataProvider.getOne(id));
+      return detail(id, await metadataProvider.getOne(id));
     },
 
     // ---- Writes ----
@@ -348,7 +358,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
         }
       }
 
-      return answer(created, content);
+      return answer(createdId, created);
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
@@ -365,7 +375,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
           throw changesMetadata ? halfDone(`Item ${id}: the content (${Object.keys(content).join(', ')}) was not updated, the other fields were`, err) : err;
         }
       }
-      return answer(item, content);
+      return answer(id, item);
     },
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
@@ -384,6 +394,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
       // Content first: when that fails the item stays, so the delete can be repeated. Content left
       // behind would go to a later item with this id.
       await deleteContent(id);
+      for (const field of contentFields) lastGiven.delete(givenKey(id, field));
       try {
         await metadataProvider.delete(id);
       } catch (err) {

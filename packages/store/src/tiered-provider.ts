@@ -242,18 +242,53 @@ export function createTieredProvider<T extends Record<string, any>>(
     } catch (error) {
       if (ids.length === 1 && isNotFound(error)) await cacheJob(() => forget(ids));
       else {
-        for (const id of ids) {
-          const copy = await cachedCopy(id);
-          if (copy !== 'unknown' && copy.item === undefined) continue;
-          try {
-            await refresh([await cold.getOne(id)]);
-          } catch (readError) {
-            if (isNotFound(readError)) await cacheJob(() => forget([id]));
-            else if (fallbackOn(readError)) break; // unreachable: the others would fail too
-          }
-        }
+        await rereadAll(ids);
       }
       throw error;
+    }
+  }
+
+  /** Read the cached ones of `ids` again from the cold tier. A copy whose read fails stays as it is. */
+  async function rereadAll(ids: string[]): Promise<void> {
+    for (const id of ids) {
+      const copy = await cachedCopy(id);
+      if (copy !== 'unknown' && copy.item === undefined) continue;
+      try {
+        await refresh([await cold.getOne(id)]);
+      } catch (readError) {
+        if (isNotFound(readError)) await cacheJob(() => forget([id]));
+        else if (fallbackOn(readError)) break; // unreachable: the others would fail too
+      }
+    }
+  }
+
+  /** The items being updated: how many updates are under way, and whether some overlapped since the last read. */
+  const updating = new Map<string, { count: number; didOverlap: boolean }>();
+
+  /**
+   * Update items and refresh their copies with the answer. Which of two overlapping updates the store did
+   * last, their answers do not say: the last to end reads such an item again.
+   */
+  async function updateThrough(given: string[], write: () => Promise<T[]>): Promise<T[]> {
+    const ids = [...new Set(given.map(String))];
+    for (const id of ids) {
+      const state = updating.get(id) ?? { count: 0, didOverlap: false };
+      if (state.count++ > 0) state.didOverlap = true;
+      updating.set(id, state);
+    }
+    try {
+      const items = await rereadOnFailure(ids, write);
+      await refresh(items);
+      return items;
+    } finally {
+      for (const id of ids) {
+        const state = updating.get(id)!;
+        while (state.count === 1 && state.didOverlap) {
+          state.didOverlap = false; // another update may start during the read
+          await rereadAll([id]);
+        }
+        if (--state.count === 0) updating.delete(id);
+      }
     }
   }
 
@@ -393,15 +428,12 @@ export function createTieredProvider<T extends Record<string, any>>(
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
-      const item = await rereadOnFailure([id], () => cold.update(id, data));
-      await refresh([item]);
-      return item;
+      const [item] = await updateThrough([id], async () => [await cold.update(id, data)]);
+      return item!;
     },
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
-      const items = await rereadOnFailure(ids, () => cold.updateMany(ids, data));
-      await refresh(items);
-      return items;
+      return updateThrough(ids, () => cold.updateMany(ids, data));
     },
 
     async delete(id: string): Promise<void> {

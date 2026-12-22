@@ -69,10 +69,12 @@ describe('the contract kit itself', () => {
           } as DataProvider<ContractRow>;
         },
       });
-      return all.find((c) => c.name.startsWith('getList filter isNull and isNotNull'))!;
+      return all.find((c) => c.name.startsWith('getList filter isNull'))!;
     };
     await expect((await isNullCase((all) => all)).run()).rejects.toBeInstanceOf(ContractViolation);
     expect((await isNullCase(() => ['eq'])).skip).toBeTruthy();
+    // Leaving out the other one is no excuse.
+    await expect((await isNullCase(() => ['eq', 'isNull'])).run()).rejects.toBeInstanceOf(ContractViolation);
   });
 
   it('catches a provider where a slash id escapes the listing (zodal#131)', async () => {
