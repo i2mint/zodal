@@ -18,7 +18,7 @@
 import type { CollectionDefinition } from '@zodal/core';
 import type { DataProvider, GetListParams } from '@zodal/store';
 import { createCollectionStore, type CollectionState, type CollectionStore, type CollectionStoreOptions, type ItemsSource } from './store.js';
-import { renameSelected, restoreSelected, type RowSelectionUpdate } from './selection.js';
+import { namesItem, renameSelected, type RowSelectionUpdate } from './selection.js';
 import { createMutations, type ItemKeys, type MutationCallOptions, type MutationOptions } from './mutations.js';
 
 /** The bound actions interface — actions don't take state as first arg. */
@@ -123,7 +123,7 @@ export function createZustandStoreSlice<T>(
     rename: (from, to) => set((s: CollectionState<T>) => store.actions.syncSelection(renameSelected(s, from, to))),
     remember: () => {
       const { selection } = get() as CollectionState<T>;
-      return (key) => set((s: CollectionState<T>) => store.actions.syncSelection(restoreSelected(s, key, selection)));
+      return (key) => namesItem(selection, key);
     },
   };
   // Mutations in the slice's mode (zodal#110); their overlays survive a refetch.

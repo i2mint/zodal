@@ -18,9 +18,7 @@
 
 import {
   EMPTY_SELECTION,
-  forgetSelected,
   isSelectionEmpty,
-  jsonEqual,
   renameSelected as renameSelectedCore,
   selectionPredicate,
   selectMatching as selectMatchingCore,
@@ -118,28 +116,9 @@ export function renameSelected<S extends SelectionState>(state: S, from: ItemId,
   };
 }
 
-/**
- * `id` is selected, or not, as in the selection `before`; the rest stays. For an item whose id
- * another one had for a while. `before` must be of the same kind (and query), else nothing changes:
- * the person chose anew since.
- */
-export function restoreSelected<S extends SelectionState>(state: S, id: ItemId, before: Selection): S {
-  const now = state.selection;
-  if (now.kind === 'ids') {
-    if (before.kind !== 'ids' || now.ids.includes(id) === before.ids.includes(id)) return state;
-    return { ...state, selection: before.ids.includes(id) ? { kind: 'ids', ids: [...now.ids, id] } : forgetSelected(now, [id]) };
-  }
-  if (before.kind === 'ids' || !jsonEqual(now.query, before.query)) return state;
-  const bare = forgetSelected(now, [id]) as typeof now;
-  return {
-    ...state,
-    selection: {
-      ...bare,
-      ...(before.include?.includes(id) ? { include: [...(bare.include ?? []), id] } : {}),
-      ...(before.exclude?.includes(id) ? { exclude: [...(bare.exclude ?? []), id] } : {}),
-    },
-  };
-}
+/** Whether the selection names `id` itself: chosen, or an exception of a query. */
+export const namesItem = (selection: Selection, id: ItemId): boolean =>
+  selection.kind === 'ids' ? selection.ids.includes(id) : !!(selection.include?.includes(id) || selection.exclude?.includes(id));
 
 /** Nothing selected, and out of select mode. */
 export function clearSelection<S extends SelectionState>(state: S): S {

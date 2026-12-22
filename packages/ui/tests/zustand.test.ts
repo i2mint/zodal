@@ -382,6 +382,57 @@ describe('createZustandStoreSlice: selection', () => {
       expect(state().selection).toEqual(ids('1'));
     });
 
+    it('a create under the id of an item not shown leaves the tick of that item', async () => {
+      const { provider, state, select } = await make('optimistic');
+      state().setPagination({ pageIndex: 0, pageSize: 1 });
+      await state().fetchData!();
+      expect(state().items.map((x) => x.id)).toEqual(['1']);
+      const create = provider.create;
+      for (const answer of [() => Promise.reject(new Error('exists')), create]) {
+        provider.create = answer;
+        select('2');
+        await state().createItem!({ ...item, id: '2' }).catch(() => {});
+        expect(state().selection).toEqual(ids('2'));
+        state().selectAllMatching({});
+        state().setSelection({ ...state().selection, exclude: ['2'] } as never);
+        await state().createItem!({ ...item, id: '2' }).catch(() => {});
+        expect(state().selection).toMatchObject({ kind: 'query', exclude: ['2'] });
+      }
+    });
+
+    it('a create that comes to nothing never ticks an item: not one that is gone, nor one unticked since', async () => {
+      const gone = await make('optimistic');
+      gone.select('1', '2');
+      let refuse!: () => void;
+      gone.provider.create = () => new Promise((_, reject) => (refuse = () => reject(new Error('refused'))));
+      const removed = gone.state().deleteItem!('1');
+      const created = gone.state().createItem!({ ...item, id: '1' }).catch(() => {});
+      await removed;
+      await new Promise((r) => setTimeout(r));
+      refuse();
+      await created;
+      expect(gone.state().selection).toEqual(ids('2'));
+
+      const cleared = await make('undoable');
+      cleared.select('1', '2');
+      void cleared.state().deleteItem!('1');
+      void cleared.state().createItem!({ ...item, id: '1' });
+      cleared.state().clearSelection();
+      cleared.seen[1].undo();
+      expect(cleared.state().selection).toEqual(ids());
+    });
+
+    it('undoing a create that made no row leaves what is asked of the row that was there', async () => {
+      const { inner, provider, seen, state } = await make('undoable');
+      provider.update = inner.update;
+      void state().createItem!({ ...item, id: '1' });
+      void state().updateItem!('1', { name: 'Edited' });
+      seen[0].undo();
+      expect(state().items[0]).toMatchObject({ id: '1', name: 'Edited' });
+      await state().flushMutations!();
+      expect(await inner.getOne('1')).toMatchObject({ name: 'Edited' });
+    });
+
     it('undoing a create leaves an earlier delete of the item that had its id, and what was selected of it', async () => {
       for (const isSelected of [true, false]) {
         const { inner, seen, state, select } = await make('undoable');

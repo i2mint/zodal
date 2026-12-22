@@ -128,8 +128,8 @@ export interface ItemKeys {
   forget: (key: string) => void;
   /** The item with the key `from` has the key `to` now: the provider gave it another id. */
   rename: (from: string, to: string) => void;
-  /** Note what the host holds of its items now; the function takes one key back to that. */
-  remember: () => (key: string) => void;
+  /** What the host names now (its selection): whether a key was in it, asked later. */
+  remember: () => (key: string) => boolean;
 }
 
 /** Build the mutation runner over a state holder and a provider. */
@@ -139,7 +139,7 @@ export function createMutations<T extends Record<string, any>>(
   set: (fn: (s: State<T>) => Partial<State<T>> | State<T>) => void,
   options: MutationOptions = {},
   /** How the host names items, when it keeps their names (a selection), and what to call when one is gone for good. */
-  { keyOf, forget, rename, remember }: ItemKeys = { keyOf: () => undefined, forget: () => {}, rename: () => {}, remember: () => () => {} },
+  { keyOf, forget, rename, remember }: ItemKeys = { keyOf: () => undefined, forget: () => {}, rename: () => {}, remember: () => () => false },
 ): Mutations<T> {
   const {
     mode: defaultMode = 'pessimistic',
@@ -187,8 +187,8 @@ export function createMutations<T extends Record<string, any>>(
     setPending(null, id);
   };
   /** The key of an item now, or as the last mutation on it that is still open, or failed, noted it. */
-  const keyNow = (itemId: string, counts: (mutationId: string) => boolean = () => true): string | undefined =>
-    keyOf(itemId) ?? [...noted].reverse().find(([id, n]) => n.itemId === itemId && counts(id))?.[1].key;
+  const keyNow = (itemId: string): string | undefined =>
+    keyOf(itemId) ?? [...noted.values()].reverse().find((n) => n.itemId === itemId)?.key;
   /** Replace the list, keeping `totalCount` in step with rows added or removed. */
   const edit = (fn: (items: T[]) => T[]) =>
     set((s) => {
@@ -226,8 +226,6 @@ export function createMutations<T extends Record<string, any>>(
     answer: (r: R) => void;
     /** Of a delete: the key of its item, noted when it was asked for, so a retry forgets the same item. */
     key?: string;
-    /** Of a create: the key of the item that had this id already, if one did. */
-    keyBefore?: string;
     /** Of a create: whether the row with its id is the one it made (not one that was there). */
     isOwn?: () => boolean;
   }
@@ -242,15 +240,15 @@ export function createMutations<T extends Record<string, any>>(
       ...(error === undefined ? {} : { error }),
     });
     const local = mode !== 'pessimistic';
-    const restoreKey = local && spec.kind === 'create' ? remember() : undefined;
+    // A key the host named before the create is another item's, which has the id too: shown or not,
+    // or being deleted. It stays as it is.
+    const wasNamed = local && spec.kind === 'create' ? remember() : () => false;
     /** Take the local effect back; the item of a create that came to nothing leaves the selection too. */
     const takeBack = () => {
       overlays.delete(id);
       const key = spec.isOwn?.() ? keyNow(spec.itemId) : undefined; // as it is now: it may have been renamed
       spec.rollback();
-      if (key === undefined) return;
-      if (key === spec.keyBefore) restoreKey?.(key); // another item had it, and may come back
-      else forget(key);
+      if (key !== undefined && !wasNamed(key)) forget(key);
     };
 
     const fail = (error: unknown) => {
@@ -275,7 +273,7 @@ export function createMutations<T extends Record<string, any>>(
         spec.answer(r);
         const to = from === undefined ? undefined : keyOf(idOf(r as unknown as T));
         if (from !== undefined && to !== undefined && from !== to) {
-          rename(from, to);
+          if (!wasNamed(from)) rename(from, to);
           for (const n of noted.values()) if (n.itemId === spec.itemId) n.key = to;
         }
         if (spec.key !== undefined) forget(spec.key);
@@ -358,8 +356,8 @@ export function createMutations<T extends Record<string, any>>(
       settle(id);
       feedback({ kind: 'undone', mutation: mutation('scheduled') });
       // Undoing a create also drops what was scheduled on the item it created; not what was before,
-      // on another item that had its id.
-      if (spec.kind === 'create') {
+      // on another item that had its id, nor what is on one that was there (the create made no row).
+      if (spec.isOwn?.()) {
         for (const [mid, other] of since) if (other.itemId === spec.itemId) cancelScheduled(mid);
       }
       return true;
@@ -391,8 +389,6 @@ export function createMutations<T extends Record<string, any>>(
         {
           kind: 'create',
           itemId,
-          // Not what a failed mutation noted: no item came of it, or it is gone from the list.
-          keyBefore: keyNow(itemId, (id) => get().pending?.[id]?.status !== 'failed'),
           isOwn: () => isOwn,
           overlay: (items) => {
             isOwn = indexOf(items, itemId) === -1;
