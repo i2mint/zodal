@@ -246,7 +246,8 @@ export function toContainsAllFilter(field: string, values: readonly unknown[]): 
  * the field (one that was an any-of filter keeps its chips). Anything else (another field's
  * condition, another operator, an `or`, a `not`) is not a selection of this filter: no chips. In
  * an `and`, which may hold other filters too, only this field's conditions that ask for one value
- * count.
+ * count, and only its own: the parts of an `and` inside it are not read, so add the filter of
+ * {@link toContainsAllFilter} to others as `{ and: [...others, ...its conditions] }`.
  */
 export function fromContainsAllFilter(field: string, value: unknown): unknown[] {
   if (value === null || typeof value !== 'object' || Array.isArray(value) || value instanceof Set) return toValueList(value);

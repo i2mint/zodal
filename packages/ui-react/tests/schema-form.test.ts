@@ -238,6 +238,38 @@ describe('SchemaForm', () => {
       expect(document.activeElement).toBe(button);
     });
 
+    it('validated later: a choice made on an old error is made again when the errors arrive, unless the user moved on', async () => {
+      let next: Errors = { name: 'Required unless the count is 2' };
+      const { submit, field, type, button } = mountHost({ validate: () => new Promise<Errors>((done) => setTimeout(() => done(next), 2)) });
+      await submit();
+      expect(document.activeElement).toBe(field('name'));
+      type('count', '2');
+      button.focus();
+      next = { size: 'Taken' };
+      await submit(); // `name`, not edited, still shows its old error at first
+      expect(document.activeElement).toBe(field('size'));
+      type('count', '3');
+      next = { count: 'Too small' };
+      const done = submit();
+      button.focus();
+      await done;
+      expect(document.activeElement).toBe(field('count')); // nothing was placed yet: this submit's error
+    });
+
+    it('sections of one form know of each other\'s edits', async () => {
+      let next: Errors = { name: 'Required' };
+      const seen: (string | null)[] = [];
+      const { el, submit, field, type, button } = mountHost({ around: true, sections: [['name'], ['count', 'size']], validate: () => new Promise<Errors>((done) => setTimeout(() => done(next), 2)) });
+      await submit();
+      type('name', 'x');
+      button.focus();
+      el.addEventListener('focusin', (e) => seen.push((e.target as HTMLElement).getAttribute('name')));
+      next = { count: 'Too small' };
+      await submit();
+      expect(document.activeElement).toBe(field('count'));
+      expect(seen).toEqual(['count']);
+    });
+
     it('two sections in one form agree on the first control', async () => {
       const { submit, field } = mountHost({ around: true, sections: [['name'], ['count', 'size']], validate: () => ({ name: 'Required', count: 'Too small' }) });
       await submit();
@@ -270,6 +302,8 @@ describe('SchemaForm', () => {
       expect(focusFirstInvalid(root, { skip: (f) => f === 'a' })?.id).toBe('host');
       root.querySelector('#host')!.remove();
       expect(focusFirstInvalid(root, { skip: (f) => f === 'a' })?.id).toBe('b');
+      root.innerHTML = '<div data-field="c" data-invalid><select aria-hidden="true" tabindex="-1"></select><button id="c">Pick</button></div>';
+      expect(focusFirstInvalid(root)?.id).toBe('c');
       root.replaceChildren();
       expect(focusFirstInvalid(root)).toBeNull();
     });

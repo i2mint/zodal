@@ -175,7 +175,10 @@ export function SchemaField<V = unknown>({
 // SchemaForm
 // ============================================================================
 
-const CONTROLS = 'input, select, textarea, [tabindex]';
+/** What to focus in a field that marks no control: a text control or a list first, else a button or an editor. */
+const CONTROLS = ['input, select, textarea, [tabindex]', 'button, [contenteditable]'].map((group) =>
+  group.split(', ').map((one) => `${one}:not([aria-hidden="true"], [tabindex="-1"])`).join(', '),
+);
 const INVALID = '[aria-invalid="true"]';
 /** The wrapper `SchemaForm` puts around a field that has an error. */
 const INVALID_FIELD = '[data-field][data-invalid]';
@@ -196,7 +199,7 @@ export function focusFirstInvalid(
     if (field && skip(field.dataset.field!)) continue;
     const controls =
       el === field
-        ? [...el.querySelectorAll<HTMLElement>(INVALID), ...el.querySelectorAll<HTMLElement>(CONTROLS)]
+        ? [...el.querySelectorAll<HTMLElement>(INVALID), ...CONTROLS.flatMap((group) => [...el.querySelectorAll<HTMLElement>(group)])]
         : [el];
     for (const control of controls) {
       control.focus();
@@ -275,7 +278,8 @@ export interface SchemaFormProps<T extends Record<string, unknown>> {
  * When the `<form>` (this one, or one around it) is submitted and ends with `errors`, focus moves
  * to the first invalid control ({@link focusFirstInvalid}). Errors that arrive later count for that
  * submit until something is typed in the form, so a check made while typing never takes the focus.
- * Pass a new `errors` object when validation has run again.
+ * Pass a new `errors` object when validation has run again; a host that validates asynchronously
+ * clears `errors` when the submit starts, or a submit that passes still moves focus to an old error.
  */
 export function SchemaForm<T extends Record<string, unknown>>({
   collection,
@@ -342,49 +346,73 @@ export function SchemaForm<T extends Record<string, unknown>>({
   return createElement(as, { ref: rootRef, className: className ?? 'zodal-form', ...formProps }, children);
 }
 
+/** What the `SchemaForm`s of one `<form>` know together about its last submit. */
+interface SubmitFocus {
+  /** A submit ended, and nothing was typed since: errors that arrive are its own. */
+  awaiting: boolean;
+  /** Fields edited since `errors` last changed: their error may be an old one. */
+  edited: Set<string>;
+  /** The control focused for this submit. */
+  placed: HTMLElement | null;
+}
+const submitFocus = new WeakMap<Element, SubmitFocus>();
+
 /**
- * Focus the first invalid control once per submit that ends with errors. The listener is on the
+ * Focus the first invalid control after a submit that ends with errors. The listener is on the
  * `<form>`, this one or the host's around the fields.
  *
  * At the submit, `errors` may still be the previous ones, and stay so while a host validates
  * asynchronously. So the decision waits until the event is over (a host that validates in its
- * handler has rendered by then), and an error on a field edited since `errors` last changed is
- * not trusted: the next `errors` decide.
+ * handler has rendered by then), an error on a field edited since `errors` last changed is not
+ * trusted, and when other `errors` arrive the choice is made again, as long as the focus is still
+ * where it was put.
  */
 function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefined, as: string) {
   const rootRef = useRef<HTMLElement>(null);
   const latest = useRef(errors);
-  const edited = useRef(new Set<string>());
-  const awaiting = useRef(false);
+
+  /** The form around the fields, and what is known of its submits. */
+  const formOf = useCallback((): { form: HTMLElement; state: SubmitFocus } | undefined => {
+    const form = rootRef.current?.closest('form');
+    if (!form) return undefined;
+    const state = submitFocus.get(form) ?? { awaiting: false, edited: new Set(), placed: null };
+    submitFocus.set(form, state);
+    return { form, state };
+  }, []);
 
   const tryFocus = useCallback((): void => {
-    const isStale = (name: string): boolean => edited.current.has(name);
-    const root = rootRef.current;
-    if (!awaiting.current || !root) return;
+    const { form, state } = formOf() ?? {};
+    if (!form || !state?.awaiting) return;
+    if (state.placed && state.placed !== form.ownerDocument.activeElement) {
+      state.awaiting = false; // the user moved on
+      return;
+    }
+    const isStale = (name: string): boolean => state.edited.has(name);
     if (!Object.entries(latest.current ?? {}).some(([name, error]) => error && !isStale(name))) return;
     // From the form, so that two sections of one form agree on which control is first.
-    if (focusFirstInvalid(root.closest('form') ?? root, { skip: isStale })) awaiting.current = false;
-  }, []);
+    state.placed = focusFirstInvalid(form, { skip: isStale }) ?? state.placed;
+  }, [formOf]);
 
   useEffect(() => {
     latest.current = errors;
-    edited.current.clear();
+    formOf()?.state.edited.clear();
     tryFocus();
-  }, [errors, tryFocus]);
+  }, [errors, formOf, tryFocus]);
 
   useEffect(() => {
-    const form = rootRef.current?.closest('form');
-    if (!form) return;
+    const { form, state } = formOf() ?? {};
+    if (!form || !state) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const onSubmit = (): void => {
+      state.placed = null;
       clearTimeout(timer);
       timer = setTimeout(() => {
-        awaiting.current = true;
+        state.awaiting = true;
         tryFocus();
       });
     };
     // Typing anywhere in the form ends the wait: errors that come of it never take the focus.
-    const onInput = (): void => void (awaiting.current = false);
+    const onInput = (): void => void (state.awaiting = false);
     form.addEventListener('submit', onSubmit);
     form.addEventListener('input', onInput);
     return () => {
@@ -392,11 +420,13 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
       form.removeEventListener('submit', onSubmit);
       form.removeEventListener('input', onInput);
     };
-  }, [as, tryFocus]);
+  }, [as, formOf, tryFocus]);
 
   const onEdit = (name: string): void => {
-    awaiting.current = false;
-    edited.current.add(name);
+    const state = formOf()?.state;
+    if (!state) return;
+    state.awaiting = false;
+    state.edited.add(name);
   };
   return { rootRef, onEdit };
 }
