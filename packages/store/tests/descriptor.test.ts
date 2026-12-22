@@ -17,6 +17,7 @@ import {
 } from '../src/descriptor.js';
 import { createInMemoryProvider } from '../src/in-memory.js';
 import { NotFound, isNotFound } from '../src/not-found.js';
+import { withTrash } from '../src/trash.js';
 import { providerContract } from '../src/testing.js';
 
 const s3Like = defineProviderDescriptor({
@@ -583,5 +584,108 @@ describe('secrets in header pairs, a Map or a Headers', () => {
   it('a pair that names no secret hides nothing', async () => {
     const plain = withOptions('plain', z.object({ sort: z.array(z.string()) }), { capabilities: undefined, create: () => { throw new Error('no such column: name'); } });
     expect((await rejectionOf(createFromDescriptor(plain, { sort: ['name', 'asc'] }))).message).toContain('no such column: name');
+  });
+});
+
+describe('secrets no mark or name of an option gives away (#243)', () => {
+  const S = 'sk-live-SECRET123';
+  const form = new FormData();
+  form.append('password', S);
+  /** A provider of these options, whose list fails with this text. */
+  const failing = (options: z.ZodType<any>, text: string) =>
+    withOptions('unnamed', options, {
+      capabilities: undefined,
+      create: () => ({ ...createInMemoryProvider([]), getList: async () => { throw new Error(text); } }) as never,
+    });
+  const shapes: [string, unknown, string?][] = [
+    ['a { name, value }', [{ name: 'Authorization', value: S }]],
+    ['a { key, value }', [{ key: 'x-api-key', value: S }]],
+    ['a { key, name, value }', [{ key: 'Authorization', name: 'header 1', value: S }]],
+    ['a Set of pairs', new Set([['Authorization', S]])],
+    ['a URLSearchParams', new URLSearchParams({ token: S })],
+    ['a FormData', form],
+    ['a Request', new Request('https://h/x', { headers: { Authorization: S } })],
+    ["a Request's URL", new Request(`https://h/x?api_key=${S}`)],
+    ['a URL with a password', new URL(`https://me:${S}@h/x`)],
+    ['a URL with a token as user name', new URL(`https://${S}@h/x`)],
+    ['the text of a URL', `postgres://me:${S}@h/x`],
+    ['a Headers whose names are lowercased', new Headers({ apiKey: S })],
+    ['Bearer, and a message with the token alone', { Authorization: `Bearer ${S}` }],
+  ];
+  it.each(shapes)('%s: no error shows it, at creation or later', async (_, value) => {
+    const options = z.object({ how: z.any() });
+    const early = withOptions('early', options, { create: () => { throw new Error(`401 for ${S}`); } });
+    expect((await rejectionOf(createFromDescriptor(early, { how: value }))).message).toContain('message withheld');
+    const provider = await createFromDescriptor(failing(options, `401 for ${S} at json`), { how: value });
+    expect((await rejectionOf(provider.getList({}))).message).toBe('401 for [secret] at json');
+  });
+
+  it('parts of an option marked as secret are hidden too', async () => {
+    const marked = z.object({ how: z.any().meta({ sensitivity: 'secret' }) });
+    const unnamed = new FormData();
+    unnamed.append('q', 'opaque');
+    const held: [unknown, string][] = [
+      [new URL('https://ghp_0123456789abc@h/x'), 'ghp_0123456789abc'],
+      [new URL('https://h/x?ticket=0123456789abcdef'), '0123456789abcdef'],
+      ['https://me:p@ss&w@h/x', 'https://me:p%40ss&w@h/x'],
+      [unnamed, 'opaque'],
+      [new Request('https://h/x', { headers: { 'X-Foo': 'opaque' } }), 'opaque'],
+      ['postgres://me:pa55@h/x', 'pa55'],
+      ['Server=h;Password=pa55', 'pa55'],
+    ];
+    for (const [value, text] of held) {
+      const provider = await createFromDescriptor(failing(marked, `401 for ${text}`), { how: value });
+      expect((await rejectionOf(provider.getList({}))).message).toBe('401 for [secret]');
+    }
+  });
+
+  it('ordinary values in the same shapes hide nothing', async () => {
+    const plain = [{ name: 'Accept', value: 'json' }, new Set([['sort', 'asc']]), new URL('https://h/x?page=2'), 'https://h/x?key=h', new Request('https://h/x'), { id: 1, name: 'Cookie', value: 'host' }];
+    const d = withOptions('plain', z.object({ how: z.any() }), { create: () => { throw new Error('no such host: h'); } });
+    expect((await rejectionOf(createFromDescriptor(d, { how: plain }))).message).toContain('no such host: h');
+  });
+
+  it("the Trash's own provider is scrubbed too, and stays one object", async () => {
+    const d = withOptions('trashy', z.object({ apiKey: z.string() }), {
+      create: ({ apiKey }) => {
+        const inner = createInMemoryProvider<any>([]);
+        return withTrash({ ...inner, getList: async () => { throw new Error(`401 for ${apiKey}`); } });
+      },
+    });
+    const provider: any = await createFromDescriptor(d, { apiKey: S });
+    expect((await rejectionOf(provider.trashed.getList({}))).message).toBe('401 for [secret]');
+    expect(provider.trashed).toBe(provider.trashed);
+    expect(provider.trashField).toBe('deletedAt');
+  });
+
+  it('bifurcatedDescriptor says what it refuses, secrets in the options or not', async () => {
+    const trashy = withOptions('trashy', z.object({ apiKey: z.string() }), { create: () => withTrash(createInMemoryProvider<any>([])) });
+    const refusal = await rejectionOf(createFromDescriptor(bifurcatedDescriptor([trashy, inMemoryDescriptor]), {
+      metadata: { name: 'trashy', options: { apiKey: S } },
+      content: { name: 'inMemory' },
+      contentFields: ['body'],
+    }));
+    expect(refusal.message).toContain('withTrash');
+  });
+
+  it('and shows no more of a child that fails than the child alone would', async () => {
+    const made = (child: ProviderDescriptor<any>, options: unknown, content: { name: string; options?: unknown } = { name: 'inMemory' }, other = inMemoryDescriptor as ProviderDescriptor<any>) =>
+      rejectionOf(createFromDescriptor(bifurcatedDescriptor([child, other]), { metadata: { name: child.name, options }, content, contentFields: ['body'] }));
+    const failing = withOptions('failing', z.object({ apiKey: z.string() }), { create: ({ apiKey }) => { throw new Error(`401 for ${apiKey}`); } });
+    // Its secret has no secret name left once the options are parsed.
+    const renamed = withOptions('renamed', z.object({ apiKey: z.string() }).transform(({ apiKey }) => ({ login: apiKey })) as any, { create: ({ login }: any) => { throw new Error(`401 for ${login}`); } });
+    // The other child's secret, under a name that is none.
+    const account = withOptions('account', z.object({ account: z.string() }), { create: (o) => { throw new Error(`no such account ${o.account}`); } });
+    const fine = withOptions('fine', z.object({ apiKey: z.string() }));
+    for (const error of [
+      await made(failing, { apiKey: S }),
+      await made(renamed, { apiKey: S }),
+      await made(fine, { apiKey: S }, { name: 'account', options: { account: S } }, account),
+    ]) {
+      expect(error.message).toMatch(/Provider "(failing|renamed|account)" could not be created: an error \(message withheld/);
+      expect(error.message).not.toContain(S);
+    }
+    const open = await made(account, { account: 'me' });
+    expect(open.message).toContain('no such account me');
   });
 });
