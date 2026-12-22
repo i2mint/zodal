@@ -116,6 +116,8 @@ export function createMutations<T extends Record<string, any>>(
   get: () => State<T>,
   set: (fn: (s: State<T>) => Partial<State<T>> | State<T>) => void,
   options: MutationOptions = {},
+  /** Notes the item as the list shows it now, and returns what to call once that item is gone for good. */
+  noteItem: (itemId: string) => () => void = () => () => {},
 ): Mutations<T> {
   const {
     mode: defaultMode = 'pessimistic',
@@ -191,6 +193,10 @@ export function createMutations<T extends Record<string, any>>(
     send: () => Promise<R>;
     /** Show the provider's answer. */
     answer: (r: R) => void;
+    /** Called when a delete is done: noted when it was asked for, so a retry forgets the same item. */
+    gone?: () => void;
+    /** A create of an item that was not there: undoing it leaves nothing. */
+    isNew?: boolean;
   }
 
   function run<R>(spec: Spec<R>, mode: MutationMode): Promise<R | undefined> {
@@ -226,6 +232,7 @@ export function createMutations<T extends Record<string, any>>(
         const r = await spec.send();
         overlays.delete(id);
         spec.answer(r);
+        spec.gone?.();
         setPending(null, id);
         feedback({ kind: 'committed', mutation: mutation('pending') });
         return r;
@@ -299,7 +306,9 @@ export function createMutations<T extends Record<string, any>>(
       if (!w) return false; // already sent: too late to undo
       w.cancel();
       overlays.delete(id);
+      const gone = spec.isNew ? noteItem(spec.itemId) : undefined; // as it is now: it may have been renamed
       spec.rollback();
+      gone?.();
       setPending(null, id);
       feedback({ kind: 'undone', mutation: mutation('scheduled') });
       // Undoing a create also drops what was scheduled on the item it created.
@@ -330,10 +339,12 @@ export function createMutations<T extends Record<string, any>>(
       const item = (given == null && local ? { ...data, [idField]: newId() } : { ...data }) as T;
       // Key the queue by the item when it has an id, else by this call (unrelated creates run apart).
       const itemId = given == null && !local ? `(new:${++mutationSeq})` : idOf(item);
+      const isDeleting = Object.values(get().pending ?? {}).some((p) => p.kind === 'delete' && p.itemId === itemId && p.status !== 'failed');
       return run<T>(
         {
           kind: 'create',
           itemId,
+          isNew: !isDeleting && indexOf(get().items, itemId) === -1,
           overlay: (items) => (indexOf(items, itemId) === -1 ? [...items, item] : items),
           rollback: () => edit((items) => items.filter((x) => idOf(x) !== itemId)),
           send: () => provider.create(item),
@@ -402,6 +413,7 @@ export function createMutations<T extends Record<string, any>>(
         {
           kind: 'delete',
           itemId: id,
+          gone: noteItem(id),
           overlay: (items) => {
             const at = indexOf(items, id);
             if (at === -1) return items;

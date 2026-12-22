@@ -109,27 +109,17 @@ export function createZustandStoreSlice<T>(
       // A local change to the items: the rows it changes stop counting as the provider's answer.
       return patch && 'items' in patch ? store.actions.replaceItems({ ...s, ...patch, items: s.items }, patch.items as T[], patch.totalCount) : patch;
     });
-  const rowOf = (id: string) => (get() as CollectionState<T>).items.findIndex((item: any) => String(item?.[collection.idField]) === id);
-  /** The selection's key (the store's, which may differ from the provider's id) of items that may go. */
-  const keys = new Map<string, string>();
-  const noteKey = (id: string) => {
-    const at = rowOf(id);
-    if (at >= 0) keys.set(id, store.keyOf((get() as CollectionState<T>).items[at]!, at));
-  };
   // An item leaves the selection when its delete is done, by a retry too, or its create undone. One
   // whose delete is undone or failed keeps its place there, also when its page is no longer loaded.
-  const onFeedback: MutationOptions['onFeedback'] = (f) => {
-    const { kind, itemId } = f.mutation;
-    if (kind === 'create' && f.kind === 'scheduled') noteKey(itemId);
-    if ((kind === 'delete' && f.kind === 'committed') || (kind === 'create' && f.kind === 'undone')) {
-      const key = keys.get(itemId) ?? itemId;
-      keys.delete(itemId);
-      set((s: CollectionState<T>) => store.actions.syncSelection(s, [key]));
-    }
-    mutations.onFeedback?.(f);
+  // The selection names items by the store's key, which may differ from the provider's id.
+  const noteItem = (id: string) => {
+    const { items } = get() as CollectionState<T>;
+    const at = items.findIndex((item: any) => String(item?.[collection.idField]) === id);
+    const key = at >= 0 ? store.keyOf(items[at]!, at) : id;
+    return () => set((s: CollectionState<T>) => store.actions.syncSelection(s, [key]));
   };
   // Mutations in the slice's mode (zodal#110); their overlays survive a refetch.
-  const m = provider ? createMutations<any>(provider as DataProvider<any>, get, setSynced, { ...mutations, onFeedback, idField: collection.idField }) : undefined;
+  const m = provider ? createMutations<any>(provider as DataProvider<any>, get, setSynced, { ...mutations, idField: collection.idField }, noteItem) : undefined;
   return {
     ...store.initialState,
     getCollectionStore: () => store,
@@ -215,10 +205,7 @@ export function createZustandStoreSlice<T>(
     ...(m ? {
       createItem: (data: Partial<T>, options?: MutationCallOptions) => m.create(data as any, options),
       updateItem: (id: string, data: Partial<T>, options?: MutationCallOptions) => m.update(id, data as any, options),
-      deleteItem: (id: string, options?: MutationCallOptions) => {
-        noteKey(id);
-        return m.delete(id, options);
-      },
+      deleteItem: (id: string, options?: MutationCallOptions) => m.delete(id, options),
       flushMutations: () => m.flush(),
       dismissMutation: (mutationId: string) => m.dismiss(mutationId),
     } : {}),

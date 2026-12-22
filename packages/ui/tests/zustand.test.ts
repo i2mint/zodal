@@ -218,6 +218,35 @@ describe('createZustandStoreSlice: selection', () => {
     expect(store.getState().selection).toEqual({ kind: 'ids', ids: ['Alpha'] });
   });
 
+  it('an id used again: the item that went leaves the selection, not the one that took its id', async () => {
+    const make = async () => {
+      const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+      const seen: any[] = [];
+      const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { key: (x) => x.name, mode: 'undoable', undoSeconds: 60, onFeedback: (f) => seen.push(f) }));
+      await store.getState().fetchData!();
+      return { state: () => store.getState(), seen };
+    };
+    const reused = await make();
+    reused.state().setSelection({ kind: 'ids', ids: ['Alpha', 'Beta', 'New'] });
+    void reused.state().deleteItem!('1');
+    void reused.state().createItem!({ id: '1', name: 'New', status: 'active', priority: 1 });
+    await reused.state().flushMutations!();
+    expect(reused.state().selection).toEqual({ kind: 'ids', ids: ['Beta', 'New'] });
+
+    const undone = await make();
+    undone.state().setSelection({ kind: 'ids', ids: ['Alpha', 'Beta'] });
+    void undone.state().createItem!({ id: '1', name: 'Again', status: 'active', priority: 1 }); // `1` is there already
+    undone.seen[0].undo();
+    expect(undone.state().selection).toEqual({ kind: 'ids', ids: ['Alpha', 'Beta'] });
+
+    const renamed = await make();
+    void renamed.state().createItem!({ id: '9', name: 'X', status: 'active', priority: 1 });
+    void renamed.state().updateItem!('9', { name: 'Y' });
+    renamed.state().setSelection({ kind: 'ids', ids: ['Beta', 'Y'] });
+    renamed.seen[0].undo();
+    expect(renamed.state().selection).toEqual({ kind: 'ids', ids: ['Beta'] });
+  });
+
   it('a second delete, a reset, an undone create: what is gone is never left selected', async () => {
     const make = async (mode: 'undoable' | 'optimistic') => {
       const inner = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
