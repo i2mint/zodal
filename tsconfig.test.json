@@ -6,6 +6,7 @@
     "noEmit": true,
     "paths": {
       "@zodal/store/descriptor": ["./packages/store/src/descriptor.ts"],
+      "@zodal/core/sensitivity": ["./packages/core/src/sensitivity.ts"],
       "@zodal/core": ["./packages/core/src/index.ts"],
       "@zodal/store": ["./packages/store/src/index.ts"],
       "@zodal/ui": ["./packages/ui/src/index.ts"]

@@ -133,7 +133,8 @@ export function defineProviderDescriptor<O, T extends Record<string, any> = any>
   if (published.length) {
     throw new Error(
       `Provider descriptor "${name}": secret option(s) ${published.map((p) => `"${p.join('.') || '(options)'}"`).join(', ')} ` +
-        'would be published with the schema (a default, catch value or example); remove it',
+        'would be published with the schema (a default, catch value or example): remove it, ' +
+        "or mark the option .meta({ sensitivity: 'public' }) when it is not a secret",
     );
   }
   return descriptor;

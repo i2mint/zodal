@@ -7,10 +7,15 @@
  * resolvers (`views.ts`) and every store adapter share one implementation.
  */
 
-import type { FilterExpression, FilterCondition } from './types.js';
+import { FILTER_OPERATORS, type FilterCondition, type FilterExpression } from './types.js';
 
 /**
  * Compile a FilterExpression into a predicate function for client-side evaluation.
+ *
+ * Throws, when compiling, on an operator that is not one of {@link FILTER_OPERATORS} (a typo, or a
+ * filter written by a newer version): it cannot say which items match, and matching every item
+ * would widen the filter without a word. So does a condition with no `field`, `{}` included: "no
+ * filter" is `undefined`.
  */
 export function filterToFunction<T extends Record<string, any>>(
   filter: FilterExpression,
@@ -48,6 +53,16 @@ function evaluateCondition<T extends Record<string, any>>(
   condition: FilterCondition,
 ): (item: T) => boolean {
   const { field, operator, value } = condition;
+  if (typeof field !== 'string') {
+    // `{}` or a misspelt `field`. "No filter" is `undefined`, not an empty one that would match every item.
+    throw new Error('filterToFunction: not a filter condition ({ field, operator, value }, or and / or / not)');
+  }
+  if (!(FILTER_OPERATORS as readonly unknown[]).includes(operator)) {
+    throw new Error(
+      `filterToFunction: unknown operator '${String(operator)}' on field '${String(field)}'; ` +
+        `known operators: ${FILTER_OPERATORS.join(', ')}`,
+    );
+  }
 
   // Converted once, not per item.
   const dateOperand = Array.isArray(value) ? value.some((v) => v instanceof Date) : value instanceof Date;
@@ -108,13 +123,11 @@ function evaluateCondition<T extends Record<string, any>>(
       case 'notIn':
         return Array.isArray(value) ? !listed(operand) : true;
 
-      // Array
+      // Array (or a Set: the value of a `z.set` field)
       case 'arrayContains':
-        return Array.isArray(fieldValue) ? fieldValue.includes(value) : false;
+        return holds(fieldValue, value);
       case 'arrayContainsAny':
-        return Array.isArray(fieldValue) && Array.isArray(value)
-          ? value.some((v) => fieldValue.includes(v))
-          : false;
+        return Array.isArray(value) && value.some((v) => holds(fieldValue, v));
 
       // Existence
       case 'isNull':
@@ -122,11 +135,18 @@ function evaluateCondition<T extends Record<string, any>>(
       case 'isNotNull':
         return fieldValue != null;
 
-      default:
-        return true;
+      default: {
+        // Checked above: this only makes the compiler ask for a case when an operator is added.
+        const unhandled: never = operator;
+        throw new Error(`filterToFunction: operator ${JSON.stringify(unhandled)} has no evaluation`);
+      }
     }
   };
 }
+
+/** Is `value` one of the entries of this array or Set? */
+const holds = (entries: unknown, value: unknown): boolean =>
+  Array.isArray(entries) ? entries.includes(value) : entries instanceof Set && entries.has(value);
 
 const rankOf = (v: unknown): number => {
   switch (typeof v) {

@@ -563,14 +563,15 @@ export interface CollectionStoreOptions<T> {
   evaluate?: (items: readonly T[], query: Query) => readonly T[];
 }
 
-/** Whether a filter uses an operator the core evaluator does not know (it would match everything). */
+/** Whether the core evaluator refuses a filter: an operator it does not know, or no field. */
 function usesUnknownOperator(filter: FilterExpression | undefined): boolean {
   if (filter === undefined) return false;
   if (!filter || typeof filter !== 'object') return true; // malformed: match nothing
   if ('and' in filter) return !Array.isArray(filter.and) || filter.and.some(usesUnknownOperator);
   if ('or' in filter) return !Array.isArray(filter.or) || filter.or.some(usesUnknownOperator);
   if ('not' in filter) return usesUnknownOperator(filter.not);
-  return !(FILTER_OPERATORS as readonly string[]).includes((filter as FilterCondition).operator);
+  const { field, operator } = filter as FilterCondition;
+  return typeof field !== 'string' || !(FILTER_OPERATORS as readonly string[]).includes(operator);
 }
 
 function defaultToQuery(state: CollectionState<unknown>): Query {
