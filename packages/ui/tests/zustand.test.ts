@@ -291,6 +291,26 @@ describe('createZustandStoreSlice: selection', () => {
     reused.seen[1].undo();
     expect(reused.state().selection).toEqual(beta);
 
+    // Created anew after a failed create, or a failed delete of an item that is gone since: undone, it leaves.
+    for (const [id, name] of [['9', 'X'], ['1', 'Alpha']] as const) {
+      const again = await make('undoable');
+      const [create, removeIt] = [again.provider.create, again.provider.delete];
+      again.provider.create = () => Promise.reject(new Error('offline'));
+      again.provider.delete = () => Promise.reject(new Error('offline'));
+      if (id === '9') void again.state().createItem!({ ...created }).catch(() => {});
+      else void again.state().deleteItem!(id).catch(() => {});
+      await again.state().flushMutations!();
+      expect(again.seen.at(-1).kind).toBe('failed');
+      again.provider.create = create;
+      again.provider.delete = removeIt;
+      if (id === '1') again.state().setItems(sampleData.slice(1).map((x) => ({ ...x })));
+      again.select('Beta');
+      void again.state().createItem!({ ...created, id, name });
+      again.select('Beta', name);
+      again.seen.at(-1).undo();
+      expect(again.state().selection, name).toEqual(beta);
+    }
+
     // A failed delete, asked for again by a new call when another page is loaded.
     const paged = await make('optimistic');
     const really = paged.provider.delete;

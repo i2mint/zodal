@@ -172,8 +172,9 @@ export function createMutations<T extends Record<string, any>>(
     noted.delete(id);
     setPending(null, id);
   };
-  /** The key of an item now, or as the last mutation on it that is still open noted it. */
-  const keyNow = (itemId: string): string | undefined => keyOf(itemId) ?? [...noted.values()].reverse().find((n) => n.itemId === itemId)?.key;
+  /** The key of an item now, or as the last mutation on it that is still open, or failed, noted it. */
+  const keyNow = (itemId: string, counts: (mutationId: string) => boolean = () => true): string | undefined =>
+    keyOf(itemId) ?? [...noted].reverse().find(([id, n]) => n.itemId === itemId && counts(id))?.[1].key;
   /** Replace the list, keeping `totalCount` in step with rows added or removed. */
   const edit = (fn: (items: T[]) => T[]) =>
     set((s) => {
@@ -361,7 +362,8 @@ export function createMutations<T extends Record<string, any>>(
         {
           kind: 'create',
           itemId,
-          keyBefore: keyNow(itemId),
+          // Not what a failed mutation noted: no item came of it, or it is gone from the list.
+          keyBefore: keyNow(itemId, (id) => get().pending?.[id]?.status !== 'failed'),
           overlay: (items) => (indexOf(items, itemId) === -1 ? [...items, item] : items),
           rollback: () => edit((items) => items.filter((x) => idOf(x) !== itemId)),
           send: () => provider.create(item),
