@@ -65,12 +65,13 @@ export type {
 export { wrapProvider } from './wrap-provider.js';
 
 // Auth-aware provider (local signed out, remote signed in, merge up on first sign-in)
-export { createAuthAwareProvider, mergeByUpdatedAt, defaultTimeOf } from './auth-aware-provider.js';
+export { createAuthAwareProvider, mergeByUpdatedAt, defaultTimeOf, MergeIncomplete, isMergeIncomplete } from './auth-aware-provider.js';
 export type {
   AuthAwareProvider,
   AuthAwareProviderOptions,
   AuthSource,
   AuthSwitchEvent,
+  MergeFailure,
   MergeResult,
   MergeUp,
   MergeStateRecord,

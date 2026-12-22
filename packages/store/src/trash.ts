@@ -97,6 +97,9 @@ export function trashOf<T>(provider: DataProvider<T>): Pick<TrashProvider<T>, 't
   return trashed && trashField !== undefined ? { trashed, trashField } : undefined;
 }
 
+/** Whether the field of the deletion mark holds one: a time, or anything else an app sets it to but "no". Internal to the package. */
+export const isMark = (value: unknown): boolean => value != null && value !== false && value !== '';
+
 const and = (a: FilterExpression | undefined, b: FilterExpression): FilterExpression => (a ? { and: [a, b] } : b);
 
 /**
@@ -138,9 +141,20 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
    */
   async function idsInTrash(query: Extract<Selection, { kind: 'query' }>['query']): Promise<ItemId[]> {
     const { items } = await resolveSelectionItems(trashed, { kind: 'query', query }, { idOf });
-    if (items.some((item) => markOf(item) !== undefined)) return items.filter((item) => markOf(item) != null).map(idOf);
+    if (items.some((item) => markOf(item) !== undefined)) return items.filter((item) => isMark(markOf(item))).map(idOf);
     const read = await fetchByIds(provider, items.map(idOf), { concurrency });
-    return items.map(idOf).filter((id) => read.has(id) && markOf(read.get(id)!) != null);
+    return items.map(idOf).filter((id) => read.has(id) && isMark(markOf(read.get(id)!)));
+  }
+
+  /**
+   * The live items a query finds. A store that skips `isNull` gives trashed ones too: they show the mark. When no
+   * row has a value for the field, the store may leave it out of its lists, so the Trash is asked as well.
+   */
+  async function idsToTrash(selection: Extract<Selection, { kind: 'query' }>): Promise<ItemId[]> {
+    const { items } = await resolveSelectionItems(wrapped, selection, { idOf });
+    const isShown = !items.length || items.some((item) => markOf(item) !== undefined);
+    const inTrash = new Set(isShown ? [] : (await idsInTrash(selection.query)).map(String));
+    return items.filter((item) => !isMark(markOf(item)) && !inTrash.has(String(idOf(item)))).map(idOf);
   }
 
   /** What a call on the Trash acts on: ids that are named as they are; of what a query finds, only what has the mark. */
@@ -174,7 +188,7 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
   /** A live item, or a rejection as if it did not exist (the contract: after delete, getOne rejects). */
   async function getLive(id: ItemId): Promise<T> {
     const item = await provider.getOne(id);
-    if (item != null && markOf(item) != null) throw new NotFound(id, 'it is in the Trash');
+    if (item != null && isMark(markOf(item))) throw new NotFound(id, 'it is in the Trash');
     return item;
   }
 
@@ -209,12 +223,12 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
       ? await getManyByField<T>({ getList: scoped(live) }, idField!, ids).catch(() => new Map<string, T>())
       : new Map<string, T>();
     // A store that skips an operator it does not know gives trashed ones too.
-    for (const [id, item] of byQuery) if (markOf(item) != null) byQuery.delete(id);
+    for (const [id, item] of byQuery) if (isMark(markOf(item))) byQuery.delete(id);
     const byOne = await fetchByIds(provider, [...new Set(ids)].filter((id) => !byQuery.has(String(id))), { concurrency });
     return ids.filter((id) => {
       if (byQuery.has(String(id))) return true;
       const item = byOne.get(id);
-      return item !== undefined && markOf(item) == null;
+      return item !== undefined && !isMark(markOf(item));
     });
   }
 
@@ -227,7 +241,7 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     getVersioned: provider.getVersioned
       ? async (id: string) => {
           const found = await provider.getVersioned!(id);
-          if (markOf(found.item) != null) throw new NotFound(id, 'it is in the Trash');
+          if (isMark(markOf(found.item))) throw new NotFound(id, 'it is in the Trash');
           return found;
         }
       : undefined,
@@ -244,7 +258,7 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
           const item = await provider.getOne(id).catch((error) => {
             if (!isNotFound(error)) throw error;
           });
-          if (item != null && markOf(item) != null) throw new NotFound(id, 'it is in the Trash');
+          if (item != null && isMark(markOf(item))) throw new NotFound(id, 'it is in the Trash');
           return provider.setContent!(id, name, content, init);
         }
       : undefined,
@@ -287,9 +301,7 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
       // additions to a query) are checked.
       const selection = Array.isArray(target) ? undefined : (target as Selection);
       // A store that skips `isNull` gives trashed ones too: a new mark would restart their retention.
-      const ids = selection?.kind === 'query'
-        ? (await resolveSelectionItems(wrapped, selection, { idOf })).items.filter((item) => markOf(item) == null).map(idOf)
-        : await idsOf(target, wrapped);
+      const ids = selection?.kind === 'query' ? await idsToTrash(selection) : await idsOf(target, wrapped);
       const named = new Set(selection?.kind === 'query' ? (selection.include ?? []) : ids);
       const live = new Set(await liveAmong(ids.filter((id) => named.has(id))));
       const liveIds = ids.filter((id) => !named.has(id) || live.has(id));

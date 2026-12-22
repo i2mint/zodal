@@ -472,7 +472,7 @@ describe('the Trash and the sign-in merge, through wrappers (#243)', () => {
     const { trashed: _, ...hidden } = withTrash<Song>(base);
     await hidden.delete('s1');
     const errors = await signIn(hidden, newer());
-    expect(errors).toMatchObject([{ message: expect.stringMatching(/refused 1 new record.*\(s1\).*a Trash it does not show/), cause: { message: expect.stringContaining('already exists') } }]);
+    expect(errors).toMatchObject([{ message: expect.stringMatching(/refused 1 record.*\(s1\).*a Trash it does not show/), cause: { message: expect.stringContaining('already exists') } }]);
     expect(ids((await base.getList({})).data)).toEqual(['s1', 's2']); // the others are merged
     expect((await base.getOne('s1')).deletedAt).toBeTruthy();
     await hidden.restore(['s1']);
@@ -508,7 +508,7 @@ describe('the Trash and the sign-in merge, through wrappers (#243)', () => {
     const short: DataProvider<any> = { ...base, getList: async (params) => ({ ...(await base.getList({ ...params, pagination: { page: 1, pageSize: 10 } })) }) };
     expect(await mergeByUpdatedAt<any>()(device, withTrash(short))).toEqual({ written: ['new'], kept: ['i25', 'i28'] });
     // A read that fails is not "there is none".
-    const down = { ...withTrash(short), getOne: async () => { throw new Error('503'); } } as DataProvider<any>;
+    const down = withTrash<any>({ ...short, getOne: async () => { throw new Error('503'); } });
     await expect(mergeByUpdatedAt<any>()([{ ...device[2], id: 'other' }], down)).rejects.toThrow('503');
   });
 
@@ -518,6 +518,18 @@ describe('the Trash and the sign-in merge, through wrappers (#243)', () => {
     await account.delete('s1');
     const device = ['s1', 's2'].map((id) => ({ id, title: 'Edited', updatedAt: '2030-01-01' }));
     expect(await mergeByUpdatedAt<any>()(device, account)).toEqual({ written: ['s2'], kept: ['s1'] });
+  });
+
+  it('moveToTrash of a query leaves alone what is in the Trash, on a store that skips operators and does not show the mark (#251)', async () => {
+    const base = createInMemoryProvider<any>(seed());
+    const songs = withTrash<any>({ ...base, getList: async () => { const { data, total } = await base.getList({}); return { data: data.map(({ deletedAt: _, ...x }: any) => x), total }; } });
+    await songs.delete('s1');
+    const { deletedAt } = await base.getOne('s1');
+    const moved = await songs.moveToTrash(selectMatching({}));
+    expect([...moved].sort()).toEqual(['s2', 's3', 's4']);
+    expect((await base.getOne('s1')).deletedAt).toBe(deletedAt);
+    await songs.restore(moved); // Undo
+    expect((await base.getOne('s1')).deletedAt).toBe(deletedAt);
   });
 
   it('a field that says "not deleted" is no mark, and records without an id are not taken for one', async () => {
