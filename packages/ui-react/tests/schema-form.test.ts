@@ -3,7 +3,7 @@
  * The registry here is a tiny fake, so the binding is tested with no component library.
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createElement, act, useState, type ComponentType } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -175,10 +175,12 @@ describe('SchemaForm', () => {
     /** A host that validates on submit: `validate` gives the errors, now or later. */
     function mountHost({ validate, around = false, sections = [['size', 'name', 'count']], initial = {} }: Host) {
       let setErrors!: (e: Errors) => void;
+      let render!: () => void;
       const Host = () => {
         const [errors, set] = useState<Errors>(initial);
         const [value, setValue] = useState<Record<string, unknown>>({ name: '', size: 'm', count: 1 });
         setErrors = set;
+        render = () => setValue((v) => ({ ...v }));
         const forms = sections.map((fields, key) =>
           createElement(SchemaForm, { key, collection, value, onChange: setValue, registry: makeRegistry(), fields, errors, fallback: TextInput, as: around ? 'div' : 'form' }),
         );
@@ -197,6 +199,7 @@ describe('SchemaForm', () => {
         field,
         button: el.querySelector('button')!,
         setErrors: (e: Errors) => act(() => setErrors(e)),
+        render: () => act(() => render()),
         submit: () =>
           act(async () => {
             el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -542,7 +545,7 @@ describe('SchemaForm', () => {
 
     it('a cover that still has the focus when the errors arrive: it moves once the cover is gone or gives it back (#212)', async () => {
       for (const how of ['removed', 'gives it back', 'clicked away']) {
-        const { el, submit, field, setErrors, button } = mountHost({ validate: () => ({}) });
+        const { el, submit, field, setErrors, render, button } = mountHost({ validate: () => ({}) });
         const cover = document.body.appendChild(document.createElement('button'));
         button.focus();
         const done = submit();
@@ -552,7 +555,7 @@ describe('SchemaForm', () => {
         expect(document.activeElement, how).toBe(cover);
         if (how === 'removed') {
           cover.remove();
-          setErrors({ count: 'Too small' }); // any render of the form
+          render(); // the errors stay the same
         } else {
           if (how === 'clicked away') press(cover, 'pointerdown');
           act(() => button.focus());
@@ -561,6 +564,44 @@ describe('SchemaForm', () => {
         cover.remove();
         el.remove();
       }
+    });
+
+    it('fields enabled one render after the errors: the focus moves then, once (#212)', async () => {
+      const { el, submit, field, setErrors, render, button } = mountHost({ validate: () => ({}) });
+      button.focus();
+      await submit();
+      const fields = [...el.querySelectorAll('input')];
+      const focus = vi.spyOn(field('count'), 'focus');
+      for (const x of fields) x.disabled = true;
+      setErrors({ count: 'Too small' });
+      expect(document.activeElement).toBe(button);
+      for (const x of fields) x.disabled = false;
+      focus.mockClear();
+      render();
+      expect(document.activeElement).toBe(field('count'));
+      render();
+      expect(focus).toHaveBeenCalledTimes(1);
+      focus.mockRestore();
+      const at = mountHost({ validate: () => ({ name: 'Required' }) });
+      const once = vi.spyOn(at.field('name'), 'focus');
+      await at.submit(); // validated at once: chosen as the errors come, and again once the event is over
+      expect(document.activeElement).toBe(at.field('name'));
+      expect(once).toHaveBeenCalledTimes(1);
+    });
+
+    it('a shortcut that submits while another button has the focus: a later click on that button ends the wait (#212)', async () => {
+      const { el, field, setErrors, button } = mountHost({ validate: () => ({}) });
+      button.focus();
+      const submitEvent = new Event('submit', { bubbles: true, cancelable: true });
+      Object.defineProperty(submitEvent, 'timeStamp', { value: performance.now() - 5000 });
+      await act(async () => {
+        el.querySelector('form')!.dispatchEvent(submitEvent);
+        await new Promise((done) => setTimeout(done, 5));
+      });
+      press(button, 'pointerdown');
+      setErrors({ count: 'Too small' });
+      expect(document.activeElement).toBe(button);
+      expect(document.activeElement).not.toBe(field('count'));
     });
 
     it("the form's own invalid control gets the focus when only its error is new; an iframe the user went into keeps it (#212)", async () => {

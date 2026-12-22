@@ -218,7 +218,7 @@ export function focusFirstInvalid(
         ? [...el.querySelectorAll<HTMLElement>(INVALID), ...CONTROLS.flatMap((group) => [...el.querySelectorAll<HTMLElement>(group)])]
         : [el];
     for (const control of controls.flatMap((c) => [checkedOf(c), c])) {
-      control.focus();
+      if (!isWithin(control, focused(control))) control.focus(); // a second time would be announced again
       const active = (control.getRootNode() as Document | ShadowRoot).activeElement;
       if (active === control || control.contains(active)) return control; // a composite may hand focus to a child
     }
@@ -368,14 +368,14 @@ export function SchemaForm<T extends Record<string, unknown>>({
 interface SubmitFocus {
   /** There was a submit, and the user did nothing since: errors that arrive are its own. */
   awaiting: boolean;
-  /** Something outside the form had the focus when it was to be moved: look again when that changes. */
+  /** The focus was to be moved and could not be (something outside the form has it, or no control takes it): look again when that changes. */
   held: boolean;
   /** Each `SchemaForm` the form has now, by its element's ref: its errors, and its fields edited since those last changed (their error may be an old one). */
   sections: Map<RefObject<HTMLElement | null>, { errors: Errors; edited: Set<string> }>;
   /** What had the focus at the submit (a button outside the form, say). */
   from: Element | null;
   /** The button that submitted, where it was, and when (as `Event.timeStamp`). */
-  submitted: { by: Element | null; box?: DOMRect; at: number };
+  submitted: { by: Element | null; isGuess?: boolean; box?: DOMRect; at: number };
   /** The control focused for this submit. */
   control: HTMLElement | null;
   /** The element that then had the focus: the control, or one inside it. */
@@ -405,11 +405,11 @@ const DOUBLE_PRESS = 500;
 /** Keys that do nothing alone: the start of a switch to another window, for one. */
 const MODIFIERS = new Set(['Alt', 'AltGraph', 'CapsLock', 'Control', 'Fn', 'Meta', 'OS', 'Shift']);
 /** Is this the submit's own click or Enter once more, which says nothing of the user going on? */
-function isSamePress({ by, box, at }: SubmitFocus['submitted'], event: Event): boolean {
+function isSamePress({ by, isGuess, box, at }: SubmitFocus['submitted'], event: Event): boolean {
   const { key, clientX: x, clientY: y } = event as KeyboardEvent & PointerEvent;
   const isSoon = event.timeStamp - at < DOUBLE_PRESS;
   if (key === 'Enter' && isSoon) return true;
-  if (by && isWithin(by, (event.composedPath()[0] ?? event.target) as Node | null)) return key === undefined || key === 'Enter' || key === ' ';
+  if (by && (isSoon || !isGuess) && isWithin(by, (event.composedPath()[0] ?? event.target) as Node | null)) return key === undefined || key === 'Enter' || key === ' ';
   // A button the host has disabled may let the pointer through to what is behind it, or be gone.
   return !!box?.width && isSoon && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
 }
@@ -423,8 +423,8 @@ const isHandedOn = ({ control }: SubmitFocus, active: Element | null): boolean =
  * `<form>`, this one or the host's around the fields.
  *
  * At the submit, `errors` may still be the previous ones, and stay so while a host validates
- * asynchronously. So the decision waits until the event is over (a host that validates in its
- * handler has rendered by then), an error on a field edited since `errors` last changed is not
+ * asynchronously. So the choice is made when new `errors` come, and once the event is over (they may
+ * be the same ones: a host that validates in its handler has rendered by then), an error on a field edited since `errors` last changed is not
  * trusted, and when other `errors` arrive the choice is made again, unless the user did something
  * meanwhile (typed, pressed a key or the pointer, moved the focus), or something outside the form
  * has the focus.
@@ -466,6 +466,7 @@ function useFocusOnFailedSubmit(errors: Errors, as: string) {
     state.placing = true;
     const control = focusFirstInvalid(form, { skip: isStale });
     if (control) [state.control, state.placed] = [control, focused(form)];
+    else state.held = true; // none takes it now: fields still disabled while the host saves, say
     state.placing = false;
   }, [formOf]);
 
@@ -488,8 +489,9 @@ function useFocusOnFailedSubmit(errors: Errors, as: string) {
       state.control = state.placed = null;
       state.from = focused(form);
       // A script that submits names no button: then the one that has the focus, as after a click on it.
-      const by = (event as SubmitEvent).submitter ?? (state.from?.matches('button, [role="button"], input[type="submit"]') ? state.from : null);
-      state.submitted = { by, box: by?.getBoundingClientRect(), at: event.timeStamp };
+      const { submitter } = event as SubmitEvent;
+      const by = submitter ?? (state.from?.matches('button, [role="button"], input[type="submit"]') ? state.from : null);
+      state.submitted = { by, isGuess: !submitter, box: by?.getBoundingClientRect(), at: event.timeStamp };
       state.awaiting = true; // from here on, whatever the user does ends it
       state.held = false;
       clearTimeout(timer);
