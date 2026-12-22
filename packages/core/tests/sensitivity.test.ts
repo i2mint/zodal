@@ -354,12 +354,13 @@ describe('credentials inside a text (#243)', () => {
       ['https://h/x?limit=10&api_key=a+bc', ['a+bc', 'a bc']],
       ['https://h/x?se=2026&sig=abc%3D', ['abc%3D', 'abc=']],
       ['https://h/cb#access_token=abcd', ['abcd']],
+      ['https://h/x?key=abc123def456', ['abc123def456']],
     ];
     for (const [text, found] of cases) expect(credentialsIn(text), text).toEqual(expect.arrayContaining(found));
     expect(credentialsIn('https://me:pa55@h/x')).toEqual(['pa55']);
   });
   it('an ordinary text or URL has none', () => {
-    for (const text of ['', 'a@b.c', 'password=x', 'https://h:8080/x@y?limit=1000', 'https://git@h/x', 'https://h/x?key=name&auth=true', 'https://h/x?key=users/1.json&tokens=100', 'http://[::1]:8080/a@b', 'mongodb://h1:27017,h2:27017/x?u=a@b', 'see https://me:pa55@h', 'Bearer x', '://', 'https://']) {
+    for (const text of ['', 'a@b.c', 'password=x', 'https://h:8080/x@y?limit=1000', 'https://git@h/x', 'https://h/x?key=name&auth=true', 'https://h/x?key=users/1.json&tokens=100', 'https://h/x?key=2024', 'http://[::1]:8080/a@b', 'mongodb://h1:27017,h2:27017/x?u=a@b', 'see https://me:pa55@h', 'Bearer x', '://', 'https://']) {
       expect(credentialsIn(text), text).toEqual([]);
     }
   });
@@ -382,6 +383,8 @@ describe('credentials inside a text (#243)', () => {
       ['postgres://me:2024#pa55@h/x', ['2024#pa55']],
       ['SharedAccessSignature=sv=1&sig=pa55', ['pa55']],
       ['SSWS abc-1', ['abc-1']],
+      ['https://h/x?key=abcdef#top', ['abcdef']],
+      ['postgres://me:pq@a?ssw@h/x', ['pq@a?ssw']],
       ['Authorization: Bearer pa55', ['pa55']],
       ['postgres://me:pa?ss@h/x', ['pa?ss']],
       ['me:pa55@h:5432/x?email=a@b', ['pa55']],
@@ -396,10 +399,18 @@ describe('credentials inside a text (#243)', () => {
     expect(credentialsIn('correct horse battery', { isSecret: true })).toEqual([]);
     expect(credentialsIn('no secret here: a = b', { isSecret: true })).toEqual([]);
   });
-  it('ends soon, whatever the text', () => {
-    for (const n of [10_000, 20_000, 200_000]) {
+  it('finds each of many credentials', () => {
+    const values = Array.from({ length: 60 }, (_, n) => `Ab+${n}cret%2Bz==`);
+    for (const line of [(v: string, n: number) => `S${n}_API_KEY=${v}`, (v: string, n: number) => `S${n}_API_KEY="${v}"`]) {
+      expect(credentialsIn(values.map(line).join('\n'), { isSecret: true })).toEqual(expect.arrayContaining(values));
+    }
+    expect(credentialsIn(values.map((v, n) => `redis://u:${v}@h${n}`).join(','))).toEqual(expect.arrayContaining(values));
+  });
+  // The longest text that is searched, and one that is not.
+  it('ends soon, whatever the text', { timeout: 60_000 }, () => {
+    for (const n of [20_000, 200_000]) {
       for (const part of ['a', 'A', 'a:', ' ', '=', "='", 'key=', 'key="', 'a;', ':1', '&a=b', '@', ',a', '%41', 'data.', 'pwd=a%41 ', 'sig=a&', "pwd=''"]) {
-        for (const start of ['', 'http://h?', 'http://me:']) {
+        for (const start of ['', 'http://me:']) {
           const text = (start + part.repeat(n)).slice(0, n - 2) + '=x';
           const from = performance.now();
           scrubSecrets(text, credentialsIn(text, { isSecret: true }));

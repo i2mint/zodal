@@ -13,14 +13,18 @@
  * value of a URL that is itself secret. A shorter one is mostly a word that messages use (`postgres`, `majority`).
  */
 const TOKEN_LENGTH = 16;
+/** A column, a number or a path; not letters and digits mixed. */
+const WORD_VALUE = /^(?:[a-z_-]*|\d*|[\w-]*[./][\w./-]*)$/i;
 /** What a flag holds, whatever its name (`?auth=true`). */
 const FLAG_VALUE = /^(?:true|false|yes|no|on|off|none|null|undefined)$/i;
 /** A longer text is no URL and no connection string. */
 const MAX_TEXT = 20_000;
 /** A longer name is no name. */
 const MAX_NAME = 200;
-/** No text holds more credentials, or more settings with a secret name: looking for each takes time. */
+/** No text holds more URLs' credentials, or more settings with a secret name, than this: looking for each takes time. */
 const MAX_FOUND = 100;
+/** A longer value is not taken to hold spaces. */
+const MAX_SPACED_VALUE = 4096;
 /** A shorter query value of a URL that nothing says is secret is a number or a word (`?tokens=100`). */
 const SHORT_VALUE = 4;
 
@@ -42,7 +46,7 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
   if (text.length > MAX_TEXT || !(isSecret || text.includes('@') || text.includes('://'))) return [];
   const found = new Set<string>();
   const add = (value: string) => {
-    for (const v of [value, decoded(value), decoded(value.replaceAll('+', ' '))]) if (v && v !== text && found.size < MAX_FOUND) found.add(v);
+    for (const v of [value, decoded(value), decoded(value.replaceAll('+', ' '))]) if (v && v !== text) found.add(v);
   };
   const namesSecret = (name: string) => name.length <= MAX_NAME && (isSecretName(name) || SIGNATURE_NAME.test(name));
   const addUser = (user: string, password: string) => {
@@ -50,7 +54,9 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
     if (user.length >= TOKEN_LENGTH) add(user);
   };
 
+  let looked = 0;
   for (const url of text.split(NEXT_URL)) {
+    if (looked++ >= MAX_FOUND) break;
     // As a URL class reads it, which escapes the text by its own rules, and as it is written.
     const parsed = url.includes('@') && /^\s*[a-z][a-z\d+.-]*:/i.test(url) ? parseUrl(url) : undefined;
     if (parsed?.password || parsed?.username) {
@@ -66,8 +72,10 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
       if (at <= 0) continue;
       const [name, value] = [decoded(part.slice(0, at)), part.slice(at + 1)];
       // `?key=name` may be a column, or a path; `?key=AIza5...` is a key.
-      const isWord = FLAG_VALUE.test(value) || (!isSecret && value.length < SHORT_VALUE) || (/^key$/i.test(name) && /^[\w./-]*$/.test(value) && value.length < TOKEN_LENGTH);
-      if ((namesSecret(name) && !isWord) || (isSecret && value.length >= TOKEN_LENGTH)) add(value);
+      const isWord = FLAG_VALUE.test(value) || (!isSecret && value.length < SHORT_VALUE) || (!isSecret && /^key$/i.test(name) && WORD_VALUE.test(value) && value.length < TOKEN_LENGTH);
+      if (!((namesSecret(name) && !isWord) || (isSecret && value.length >= TOKEN_LENGTH))) continue;
+      if (looked++ >= MAX_FOUND) break;
+      add(value);
     }
   }
   if (!isSecret) return [...found];
@@ -116,6 +124,7 @@ function userInfos(rest: string, isSecret: boolean): { user: string; password: s
   if (maySpill) {
     const beforeQuery = rest.split('?', 1)[0]!.lastIndexOf('@');
     ends.add(beforeQuery < 0 && isSecret ? rest.indexOf('@') : beforeQuery);
+    if (isSecret) ends.add(rest.lastIndexOf('@'));
   }
   return [...ends]
     .filter((end) => end >= 0)
@@ -152,13 +161,14 @@ function* settingValues(text: string, namesSecret: (name: string) => boolean): G
       yield inner;
       yield inner.replaceAll(close + close, close).replace(/\\(.)/g, '$1');
     }
-    yield value.split(';', 1)[0]!.trim();
+    const upToSemicolon = value.slice(0, MAX_SPACED_VALUE + 1).split(';', 1)[0]!;
+    if (upToSemicolon.length <= MAX_SPACED_VALUE) yield upToSemicolon.trim();
     yield value.split(/[\s;,&]/, 1)[0]!;
   }
 }
 
 /** A URL keeps its parts percent-encoded; a client may report them decoded. */
-const decoded = (text: string): string =>
+export const decoded = (text: string): string =>
   text.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
     try {
       return decodeURIComponent(run);

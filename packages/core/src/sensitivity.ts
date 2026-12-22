@@ -11,7 +11,7 @@
  * Map, a Set) is replaced whole.
  */
 
-import { findCredentials } from './credential-text.js';
+import { decoded, findCredentials } from './credential-text.js';
 import { MAX_DEPTH, childrenOf, valuesAt, type SecretPath } from './value-paths.js';
 
 export type { SecretPath } from './value-paths.js';
@@ -254,21 +254,13 @@ const isInstance = (node: object, name: string): boolean => {
   return typeof platformClass === 'function' && node instanceof platformClass;
 };
 
-const decodedOr = (text: string): string => {
-  try {
-    return decodeURIComponent(text);
-  } catch {
-    return text;
-  }
-};
-
 /** What a platform class keeps to itself, by name; `undefined` for any other object. */
 function platformEntries(node: object): [name: string, value: unknown][] | undefined {
   if (['Headers', 'URLSearchParams', 'FormData'].some((name) => isInstance(node, name))) return [...(node as Iterable<[string, unknown]>)];
   if (isInstance(node, 'URL')) {
     const { href, password } = node as URL;
     // By itself too: a very long `href` is not searched.
-    return [['href', href], ['password', password], ['password', decodedOr(password)]];
+    return [['href', href], ['password', password], ['password', decoded(password)]];
   }
   if (isInstance(node, 'Request')) return [['url', (node as Request).url], ['headers', (node as Request).headers]];
   return undefined;
