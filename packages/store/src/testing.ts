@@ -290,6 +290,15 @@ export async function providerContract(options: ProviderContractOptions): Promis
     equal(sortedIds(n.data), ['1', '3', '4'], 'ne ids');
   }, ops('status', 'in', 'ne'));
 
+  add('getList filter isNull and isNotNull (what a Trash asks for)', async (p) => {
+    // Every row has a status: a provider that drops a condition it does not know gives all of them.
+    const none = await p.getList({ filter: { field: 'status', operator: 'isNull', value: null } });
+    equal(sortedIds(none.data), [], 'isNull ids');
+    equal(none.total, 0, 'isNull total');
+    const all = await p.getList({ filter: { field: 'status', operator: 'isNotNull', value: null } });
+    equal(sortedIds(all.data), ['1', '2', '3', '4', '5'], 'isNotNull ids');
+  }, ops('status', 'isNull', 'isNotNull'));
+
   add('getList search is a case-insensitive substring match', async (p) => {
     const r = await p.getList({ search: 'api' });
     equal(sortedIds(r.data), ['2'], 'ids');

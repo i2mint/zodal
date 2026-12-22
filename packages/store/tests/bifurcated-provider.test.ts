@@ -812,3 +812,86 @@ describe('a delete the metadata store refuses', () => {
     expect((await metadataProvider.getList({})).total).toBe(0);
   });
 });
+
+// ============================================================================
+// What a write answers, and references written back (#243, #227)
+// ============================================================================
+
+describe('the answer to a write is the item as getOne gives it (#243)', () => {
+  for (const detailStrategy of ['reference', 'eager'] as const) {
+    it(`create, update and updateMany, with the ${detailStrategy} strategy`, async () => {
+      const provider = createBifurcatedProvider<any>({ ...createProviders(), contentFields: ['attachment', 'cover'], detailStrategy });
+      const writes: Record<string, () => Promise<any>> = {
+        'create without content': () => provider.create({ id: '1', title: 'A' }),
+        'update of the title, no content': () => provider.update('1', { title: 'B' }),
+        'a first content': () => provider.update('1', { attachment: 'x' }),
+        'create with some content': () => provider.create({ id: '2', title: 'A', attachment: 'x' }),
+        'create with all content': () => provider.create({ id: '3', title: 'A', attachment: 'x', cover: 'y' }),
+        'update of the title': () => provider.update('3', { title: 'B' }),
+        'update of all content': () => provider.update('3', { attachment: 'x2', cover: 'y2' }),
+        updateMany: () => provider.updateMany(['3'], { title: 'C' }).then(([item]) => item),
+      };
+      for (const [name, write] of Object.entries(writes)) {
+        const answer = await write();
+        expect(answer, name).toEqual(await provider.getOne(answer.id));
+        expect(answer.attachment, name).toBeDefined();
+      }
+    });
+  }
+
+  it('a cache that keeps the answer has the reference', async () => {
+    const cold = createBifurcatedProvider<any>({ ...createProviders(), contentFields });
+    const tier = createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold, residency: createInMemoryProvider<any>([]) } as any);
+    await tier.create({ id: '1', title: 'A', attachment: 'x' });
+    expect(isContentRef((await tier.getOne('1')).attachment)).toBe(true);
+    await tier.update('1', { title: 'B' });
+    expect(isContentRef((await tier.getOne('1')).attachment)).toBe(true);
+  });
+
+  it('a done write is not rejected because its reference or its content cannot be had', async () => {
+    const providers = createProviders([{ id: '1', title: 'A' }], [{ id: '1', attachment: 'old' }]);
+    const signer = async () => { throw new Error('signer is down'); };
+    const signed = createBifurcatedProvider<any>({ ...providers, contentFields, toContentRef: signer });
+    const made = await signed.create({ id: '2', title: 'B', attachment: 'x' });
+    expect(made).toMatchObject({ id: '2', title: 'B', attachment: { _tag: 'ContentRef', itemId: '2', field: 'attachment' } });
+    expect(await signed.update('1', { title: 'New' })).toMatchObject({ title: 'New' });
+
+    const unreadable = { ...providers.contentProvider, getOne: async () => { throw Object.assign(new Error('503'), { status: 503 }); } };
+    const eager = createBifurcatedProvider<any>({ ...providers, contentProvider: unreadable, contentFields, detailStrategy: 'eager' });
+    const answer = await eager.update('1', { title: 'Newer' });
+    expect(answer.title).toBe('Newer');
+    expect(isContentRef(answer.attachment)).toBe(true);
+  });
+});
+
+describe('references written back (#227)', () => {
+  it('updateMany refuses a reference of one of the items before it writes any', async () => {
+    const providers = createProviders([{ id: '1', title: 'A' }, { id: '2', title: 'B' }], [{ id: '1', attachment: 'old' }]);
+    const provider = createBifurcatedProvider<any>({ ...providers, contentFields });
+    const one = await provider.getOne('1');
+    await expect(provider.updateMany(['1', '2'], { title: 'New', attachment: one.attachment })).rejects.toThrow(TypeError);
+    expect((await providers.metadataProvider.getList({})).data.map((d) => d.title)).toEqual(['A', 'B']);
+    // Missing items do not count: they are skipped.
+    await provider.updateMany(['1', 'gone'], { title: 'New', attachment: one.attachment });
+    expect((await provider.getOne('1')).title).toBe('New');
+  });
+
+  it('a save that sends an item back needs no reference to be made, also from a generator with its own names', async () => {
+    const providers = createProviders([{ id: '1', title: 'A' }, { id: '2', title: 'B' }], [{ id: '1', attachment: 'old' }]);
+    let isDown = false;
+    const toContentRef = async (id: string, field: string) => {
+      if (isDown) throw new Error('signer is down');
+      return { _tag: 'ContentRef' as const, field, itemId: `docs/${id}` };
+    };
+    const provider = createBifurcatedProvider<any>({ ...providers, contentFields, toContentRef });
+    const [one, two] = await Promise.all([provider.getOne('1'), provider.getOne('2')]);
+    isDown = true;
+    await provider.update('1', { ...one, title: 'New' });
+    expect((await providers.metadataProvider.getOne('1')).title).toBe('New');
+    expect(await provider.getContent!('1', 'attachment')).toBe('old');
+    // One it does not know is still asked for, and another item's is not taken for its own.
+    await expect(provider.update('1', { attachment: two.attachment })).rejects.toThrow('signer is down');
+    isDown = false;
+    await expect(provider.update('1', { attachment: two.attachment })).rejects.toThrow(TypeError);
+  });
+});

@@ -11,7 +11,8 @@
  * call completes it. `delete` deletes the content first: when that fails the item stays.
  *
  * What `getOne` gives for a content field is a `ContentRef`. Written back to the same item, it means
- * "unchanged". Any other `ContentRef` in a write is refused: a reference is not content.
+ * "unchanged". Any other `ContentRef` in a write is refused: a reference is not content. The answer to
+ * a write is the item as `getOne` gives it, so a cache may keep it.
  */
 
 import { isNotFound } from './not-found.js';
@@ -164,7 +165,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     // Refs for one item are independent — build them concurrently, so a signing
     // round-trip per field doesn't serialize.
     const refs = await Promise.all(
-      contentFields.map((field) => toContentRef(id, field)),
+      contentFields.map((field) => refTo(id, field)),
     );
     contentFields.forEach((field, i) => {
       result[field] = refs[i];
@@ -191,10 +192,54 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     return new Set((await getManyByField(metadataProvider, idField, ids)).keys());
   }
 
+  /**
+   * The references given out that name the item or the field in the generator's own way, each with the
+   * item and field it stands for: one that is written back is then known without asking the generator,
+   * which may fail.
+   */
+  const givenNames = new Set<string>();
+  const nameOf = (ref: ContentRef, id: string, field: string) => JSON.stringify([ref.itemId, ref.field, id, field].map(String));
+  const isDefaultName = (ref: ContentRef, id: string, field: string) => String(ref.itemId) === String(id) && ref.field === field;
+
+  /** The reference to give out for this field of this item. */
+  async function refTo(id: string, field: string): Promise<ContentRef> {
+    const ref = await toContentRef(id, field);
+    if (ref && !isDefaultName(ref, id, field)) givenNames.add(nameOf(ref, id, field));
+    return ref;
+  }
+
   /** Is `ref` what a read of this field of this item gives? */
   async function isOwnRef(ref: ContentRef, id: string, field: string): Promise<boolean> {
-    const same = (own: ContentRef) => String(ref.itemId) === String(own.itemId) && ref.field === own.field;
-    return same(defaultContentRef(id, field)) || same(await toContentRef(id, field));
+    if (isDefaultName(ref, id, field) || givenNames.has(nameOf(ref, id, field))) return true;
+    const own = await refTo(id, field);
+    return String(ref.itemId) === String(own.itemId) && ref.field === own.field;
+  }
+
+  /** An item of the metadata store as `getOne` gives it. `known`: its whole content, when it need not be read. */
+  async function detail(metaItem: Record<string, any>, known?: Record<string, any>): Promise<T> {
+    if (detailStrategy === 'eager') {
+      try {
+        const contentItem = known ?? (await contentProvider.getOne(String(metaItem[idField])));
+        // The metadata side's id: a content store may keep a number as a string.
+        return { ...metaItem, ...contentItem, [idField]: metaItem[idField] } as T;
+      } catch (err) {
+        if (!isNotFound(err)) throw err;
+        // No content yet: metadata with refs
+      }
+    }
+    return (await replaceContentWithRefs(metaItem)) as T;
+  }
+
+  /**
+   * The answer to a write that is done. A failure to read its content, or to make a reference, must not
+   * reject it: plain references then, which `getContent` takes as well.
+   */
+  async function answer(metaItem: Record<string, any>, written: Record<string, any>): Promise<T> {
+    const isWhole = contentFields.every((field) => written[field] !== undefined);
+    return detail(metaItem, isWhole ? written : undefined).catch(() => {
+      const id = String(metaItem[idField]);
+      return { ...metaItem, ...Object.fromEntries(contentFields.map((field) => [field, defaultContentRef(id, field)])) } as T;
+    });
   }
 
   /** The content to write, without the fields given as the item's own reference (`id`: none for a new item). */
@@ -280,21 +325,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     },
 
     async getOne(id: string): Promise<T> {
-      const metaItem = await metadataProvider.getOne(id);
-
-      if (detailStrategy === 'eager') {
-        try {
-          const contentItem = await contentProvider.getOne(id);
-          // The metadata side's id: a content store may keep a number as a string.
-          return { ...metaItem, ...contentItem, [idField]: (metaItem as Record<string, any>)[idField] } as T;
-        } catch (err) {
-          if (!isNotFound(err)) throw err;
-          // No content yet; return metadata with refs
-          return (await replaceContentWithRefs(metaItem as Record<string, any>)) as T;
-        }
-      }
-
-      return (await replaceContentWithRefs(metaItem as Record<string, any>)) as T;
+      return detail(await metadataProvider.getOne(id));
     },
 
     // ---- Writes ----
@@ -317,7 +348,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
         }
       }
 
-      return created as T;
+      return answer(created, content);
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
@@ -334,7 +365,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
           throw changesMetadata ? halfDone(`Item ${id}: the content (${Object.keys(content).join(', ')}) was not updated, the other fields were`, err) : err;
         }
       }
-      return item as T;
+      return answer(item, content);
     },
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
@@ -342,6 +373,9 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
       // metadata side, which holds every item.
       const present = await existingIds(ids);
       const todo = [...new Set(ids.map(String))].filter((id) => present.has(id));
+      // Before any is written: a reference that belongs to one of the items is refused for the others.
+      const { content } = splitFields(data as Record<string, any>, contentFields);
+      await Promise.all(todo.map((id) => contentToWrite(content, id)));
       return allDone(todo.map((id) => provider.update(id, data)));
     },
 
@@ -417,7 +451,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
         if (existing) return existing;
       }
       if (hasContentData(toWrite)) await writeContent(id, toWrite);
-      return withInit(await toContentRef(id, field), init);
+      return withInit(await refTo(id, field), init);
     },
 
     async headContent(id: string, field: string): Promise<ContentRef | null> {
@@ -427,7 +461,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
       // A store of bytes may answer `getOne` without reading them, and with no word of a failure: its
       // `headContent` says whether they are there, or fails. `null` from it is not yet "absent", since
       // `setContent` here writes the field of the record, which it may not look at.
-      if (contentProvider.headContent && (await contentProvider.headContent(id, field)) !== null) return await toContentRef(id, field);
+      if (contentProvider.headContent && (await contentProvider.headContent(id, field)) !== null) return await refTo(id, field);
       let item: Record<string, any>;
       try {
         item = (await contentProvider.getOne(id)) as Record<string, any>;
@@ -438,7 +472,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
         throw err;
       }
       if (item[field] === undefined || item[field] === null) return null;
-      return await toContentRef(id, field);
+      return await refTo(id, field);
     },
 
     async getUrl(id: string, field: string): Promise<string | null> {
@@ -451,7 +485,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
       }
       // Otherwise a caller-supplied `toContentRef` may still know the URL (this is
       // how pre-signing is wired in). `null` means "no URL — fall back to getContent".
-      const ref = await toContentRef(id, field);
+      const ref = await refTo(id, field);
       return ref.url ?? null;
     },
   };
