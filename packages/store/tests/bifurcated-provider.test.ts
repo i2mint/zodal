@@ -580,14 +580,29 @@ describe('BifurcatedProvider — a failure of the content store is never passed 
     expect((await contentProvider.getOne('1')).attachment).toBe('old');
   });
 
-  it('update of both leaves the other fields as they were, and can be repeated', async () => {
+  it('update of both says which half was written, and can be repeated', async () => {
     const { metadataProvider, contentProvider, state, make } = failing('update');
     const provider = make();
-    await expect(provider.update('1', { title: 'A2', attachment: 'new' })).rejects.toMatchObject({ status: 503 });
-    expect((await metadataProvider.getOne('1')).title).toBe('A');
+    const error = await provider.update('1', { title: 'A2', attachment: 'new' }).then(() => undefined, (e: Error) => e);
+    expect(error).toMatchObject({ message: 'Item 1: the content (attachment) was not updated, the other fields were: 503 slow down', status: 503, cause: { status: 503 } });
+    expect((await metadataProvider.getOne('1')).title).toBe('A2');
     state.broken = false;
     expect(await provider.update('1', { title: 'A2', attachment: 'new' })).toMatchObject({ id: '1', title: 'A2' });
     expect((await contentProvider.getOne('1')).attachment).toBe('new');
+  });
+
+  it('update keeps the old content when the metadata store refuses', async () => {
+    const { metadataProvider, contentProvider } = createProviders([{ id: '1', title: 'A' }], [{ id: '1', attachment: 'old' }]);
+    const refusing = { ...metadataProvider, update: () => Promise.reject(Object.assign(new Error('no title'), { status: 422 })) };
+    const provider = createBifurcatedProvider<Doc>({ metadataProvider: refusing, contentProvider, contentFields });
+    await expect(provider.update('1', { title: '', attachment: 'new' })).rejects.toMatchObject({ message: 'no title', status: 422 });
+    expect((await contentProvider.getOne('1')).attachment).toBe('old');
+  });
+
+  it('a first write that fails everywhere rejects', async () => {
+    const { make } = failing('create', undefined, []);
+    await expect(make().update('1', { attachment: 'new' })).rejects.toMatchObject({ status: 503 });
+    await expect(make().setContent!('1', 'attachment', 'new')).rejects.toMatchObject({ status: 503 });
   });
 
   it('delete rejects and keeps the item, so it can be repeated', async () => {
@@ -663,6 +678,8 @@ describe('BifurcatedProvider — a failure of the content store is never passed 
     const provider = createBifurcatedProvider<Doc>({ metadataProvider, contentProvider: store, contentFields });
     await expect(provider.setContent!('9', 'attachment', 'ghost')).rejects.toMatchObject({ name: 'NotFound' });
     expect([...blobs]).toEqual([]);
+    blobs.set('9/attachment', 'left over');
+    await expect(provider.setContent!('9', 'attachment', 'ghost', { ifAbsent: true })).rejects.toMatchObject({ name: 'NotFound' });
   });
 
   it('a create that fails halfway through its content leaves none of it', async () => {
@@ -690,9 +707,28 @@ describe('BifurcatedProvider — a failure of the content store is never passed 
     for (const id of ['1', '2']) await provider.update(id, { ...(await provider.getOne(id)), title: 'New' });
     expect(await provider.getContent!('1', 'attachment')).toBe('old');
     expect(await provider.headContent!('2', 'attachment')).toBeNull();
-    await provider.create({ ...(await provider.getOne('1')), id: '3' });
-    expect(await provider.headContent!('3', 'attachment')).toBeNull();
+    await provider.setContent!('1', 'attachment', (await provider.getOne('1')).attachment);
+    expect(await provider.getContent!('1', 'attachment')).toBe('old');
     expect((await metadataProvider.getOne('1')).title).toBe('New');
+  });
+
+  it('knows its own reference from a generator that names items in its own way', async () => {
+    const { metadataProvider, contentProvider } = createProviders([{ id: '1', title: 'A' }], [{ id: '1', attachment: 'old' }]);
+    const toContentRef = async (id: string, field: string) => ({ _tag: 'ContentRef' as const, field, itemId: `docs/${id}` });
+    const provider = createBifurcatedProvider<any>({ metadataProvider, contentProvider, contentFields, toContentRef });
+    await provider.update('1', { ...(await provider.getOne('1')), title: 'New' });
+    expect(await provider.getContent!('1', 'attachment')).toBe('old');
+  });
+
+  it('refuses a reference that is not the item\'s own, before writing anything', async () => {
+    const { metadataProvider, contentProvider } = createProviders([{ id: '1', title: 'A' }, { id: '2', title: 'B' }], [{ id: '1', attachment: 'old' }]);
+    const provider = createBifurcatedProvider<any>({ metadataProvider, contentProvider, contentFields });
+    const one = await provider.getOne('1');
+    await expect(provider.create({ ...one, id: '3' })).rejects.toThrow("Read it with getContent('1', 'attachment') first");
+    await expect(provider.update('2', { title: 'New', attachment: one.attachment })).rejects.toThrow(TypeError);
+    await expect(provider.setContent!('2', 'attachment', one.attachment)).rejects.toThrow(TypeError);
+    expect((await metadataProvider.getList({})).data.map((d) => d.title)).toEqual(['A', 'B']);
+    expect((await contentProvider.getList({})).total).toBe(1);
   });
 
   it('two first writes at once both land', async () => {
@@ -709,14 +745,29 @@ describe('BifurcatedProvider — a failure of the content store is never passed 
     expect(await provider.getOne('1')).toMatchObject({ id: 1, attachment: 'x' });
   });
 
-  it('a cache over it follows a bulk write that failed for some items', async () => {
-    for (const op of ['update', 'delete'] as const) {
-      const { make } = failing(op, ['1']);
-      const tier = createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold: make(), residency: createInMemoryProvider<any>([]) } as any);
+  it('a cache over it serves nothing out of date after a write that failed in part', async () => {
+    const writes: Record<string, (tier: DataProvider<any>) => Promise<unknown>> = {
+      update: (tier) => tier.update('1', { title: 'New', attachment: 'new' }),
+      updateMany: (tier) => tier.updateMany(['1', '2'], { title: 'New', attachment: 'new' }),
+      deleteMany: (tier) => tier.deleteMany(['1', '2']),
+    };
+    for (const [name, write] of Object.entries(writes)) {
+      const { metadataProvider, make } = failing(name === 'deleteMany' ? 'delete' : 'update', ['1']);
+      let offline = false;
+      const reads = make();
+      const cold = { ...reads, getOne: (id: string) => (offline ? Promise.reject(down()) : reads.getOne(id)), getList: (p: any) => (offline ? Promise.reject(down()) : reads.getList(p)) };
+      const tier = createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold, residency: createInMemoryProvider<any>([]) } as any);
       for (const id of ['1', '2']) await tier.getOne(id);
-      const write = op === 'update' ? tier.updateMany(['1', '2'], { title: 'New', attachment: 'new' }) : tier.deleteMany(['1', '2']);
-      await expect(write).rejects.toMatchObject({ status: 503 });
-      expect((await tier.cached()).map((d) => [d.id, d.title]).sort()).toEqual(op === 'update' ? [['1', 'A'], ['2', 'New']] : [['1', 'A']]);
+      offline = true;
+      await expect(write(tier)).rejects.toMatchObject({ status: 503 });
+      expect((await tier.cached()).length, name).toBe(2); // no answer: kept, to be read offline
+      offline = false;
+      await expect(write(tier)).rejects.toMatchObject({ status: 503 });
+      const stored = new Map((await metadataProvider.getList({})).data.map((d) => [d.id, d.title]));
+      for (const id of ['1', '2']) {
+        const shown = await tier.getOne(id).then((d) => d.title, () => undefined);
+        expect(shown, `${name} ${id}`).toBe(stored.get(id));
+      }
     }
   });
 });

@@ -82,8 +82,8 @@ Collections with both metadata (small/queryable) and content (large/opaque) fiel
 - `createBifurcatedProvider()` in `packages/store/src/bifurcated-provider.ts`
 - `splitFields()` utility: partition an object into metadata + content portions
 - `create`: metadata first (commit point), then content; takes both back on failure
-- `update` and `delete`: content first, so a content failure leaves the metadata as it was; nothing is taken back
-- A `ContentRef` in a write means "unchanged"
+- `update`: metadata first, then content (replaced content cannot be brought back); `delete`: content first. Nothing is taken back: the error says what was done
+- A `ContentRef` in an `update` of the same item means "unchanged"; any other in a write is refused
 - Reads: `getList` queries metadata provider only; content fields become `ContentRef`
 - Capabilities: query caps from metadata provider, CRUD caps intersected
 

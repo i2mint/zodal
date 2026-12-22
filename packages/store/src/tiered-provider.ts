@@ -23,7 +23,6 @@
  */
 
 import { isNotFound } from './not-found.js';
-import { getManyByField } from './by-ids.js';
 import type { DataProvider, GetListParams, GetListResult, DataChangeEvent } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
@@ -231,29 +230,16 @@ export function createTieredProvider<T extends Record<string, any>>(
     await residency.deleteMany(ids);
   }
 
-  /** Run a write; when the cold tier says the item is gone, drop the cached copy too, then rethrow. */
-  async function goneForgotten<R>(id: string, write: () => Promise<R>): Promise<R> {
-    try {
-      return await write();
-    } catch (error) {
-      if (isNotFound(error)) await cacheJob(() => forget([id]));
-      throw error;
-    }
-  }
-
   /**
-   * Run a write of several items. One that fails may have been done for some of them, so the cached
-   * copies are brought in line with what the cold tier holds now (left as they are if it does not answer).
+   * Run a write. One that fails may have been done in part, or for some of the items: drop their cached
+   * copies, so the next read asks the cold tier. A cold tier that does not answer leaves them, to be read offline.
    */
-  async function resynced<R>(ids: string[], write: () => Promise<R>): Promise<R> {
+  async function forgottenOnFailure<R>(ids: string[], write: () => Promise<R>): Promise<R> {
     try {
       return await write();
     } catch (error) {
-      const held = await getManyByField(cold, idField, ids).catch(() => undefined);
-      if (held) {
-        await refresh([...held.values()]);
-        await cacheJob(() => forget(ids.filter((id) => !held.has(String(id)))));
-      }
+      const answers = isNotFound(error) || (await cold.getList({ pagination: { page: 1, pageSize: 1 } }).then(() => true, () => false));
+      if (answers) await cacheJob(() => forget(ids));
       throw error;
     }
   }
@@ -394,24 +380,24 @@ export function createTieredProvider<T extends Record<string, any>>(
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
-      const item = await goneForgotten(id, () => cold.update(id, data));
+      const item = await forgottenOnFailure([id], () => cold.update(id, data));
       await refresh([item]);
       return item;
     },
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
-      const items = await resynced(ids, () => cold.updateMany(ids, data));
+      const items = await forgottenOnFailure(ids, () => cold.updateMany(ids, data));
       await refresh(items);
       return items;
     },
 
     async delete(id: string): Promise<void> {
-      await goneForgotten(id, () => cold.delete(id));
+      await forgottenOnFailure([id], () => cold.delete(id));
       await cacheJob(() => forget([id]));
     },
 
     async deleteMany(ids: string[]): Promise<void> {
-      await resynced(ids, () => cold.deleteMany(ids));
+      await forgottenOnFailure(ids, () => cold.deleteMany(ids));
       await cacheJob(() => forget(ids));
     },
 
