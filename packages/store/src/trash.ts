@@ -174,13 +174,14 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
    * The query asks for live items only, and is trusted only for what it finds. Any other id is read by
    * itself before it is skipped: the list may lag, come from a cache while the store is offline, or
    * not know the ids. So is every id when the query fails. A failure to read one rejects: never
-   * "nothing to trash". (A list that still shows an item trashed a moment ago as live gives it a new mark.)
+   * "nothing to trash". (A list that shows a trashed item as live, because it lags
+   * or neither filters on the mark nor shows it, gives that item a new mark.)
    */
   async function liveAmong(ids: readonly ItemId[]): Promise<ItemId[]> {
     const byQuery = ids.length > 1 && queriesLive()
       ? await getManyByField<T>({ getList: scoped(live) }, idField!, ids).catch(() => new Map<string, T>())
       : new Map<string, T>();
-    // A store that skips an operator it does not know, or keeps the mark under another name, gives trashed ones too.
+    // A store that skips an operator it does not know gives trashed ones too.
     for (const [id, item] of byQuery) if (markOf(item) != null) byQuery.delete(id);
     const byOne = await fetchByIds(provider, [...new Set(ids)].filter((id) => !byQuery.has(String(id))), { concurrency });
     return ids.filter((id) => {
