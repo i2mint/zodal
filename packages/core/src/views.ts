@@ -360,6 +360,14 @@ export function forgetSelected(selection: Selection, ids: readonly ItemId[]): Se
   return { ...selection, include: selection.include?.filter((x) => !gone.has(x)), exclude: selection.exclude?.filter((x) => !gone.has(x)) };
 }
 
+/** A selection with the item `from` now named `to` (its id was assigned when it was stored). */
+export function renameSelected(selection: Selection, from: ItemId, to: ItemId): Selection {
+  const rename = <L extends readonly ItemId[] | undefined>(ids: L): L =>
+    (ids?.includes(from) ? [...new Set(ids.map((x) => (x === from ? to : x)))] : ids) as L;
+  if (selection.kind === 'ids') return { kind: 'ids', ids: rename(selection.ids) };
+  return { ...selection, include: rename(selection.include), exclude: rename(selection.exclude) };
+}
+
 /** Structural equality of two JSON values (objects by key, not key order; `undefined` keys ignored). */
 export function jsonEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;

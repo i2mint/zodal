@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   FilterExpressionSchema, QuerySchema, SelectionSchema, OrderingSchema, MembershipSchema,
   EMPTY_SELECTION, selectIds, selectMatching, isSelectionEmpty, isSelected, toggleSelected, setSelected,
-  selectRange, forgetSelected, compareSortKeys, applyOrdering, filterConditions, missingFieldClauses,
+  selectRange, forgetSelected, renameSelected, compareSortKeys, applyOrdering, filterConditions, missingFieldClauses,
   resolveSelection, resolveMembership, resolveView, freezeSelection, queryMatcher, toSortingState, ViewSchema,
   FILTER_OPERATORS, compareValues,
 } from '../src/index.js';
@@ -87,6 +87,8 @@ describe('changing a selection', () => {
 
   it('forgets deleted ids', () => {
     expect(forgetSelected(selectIds(['a', 'b']), ['a'])).toEqual({ kind: 'ids', ids: ['b'] });
+    expect(renameSelected(selectIds(['a', 'b', 'c']), 'a', 'c')).toEqual({ kind: 'ids', ids: ['c', 'b'] });
+    expect(renameSelected({ kind: 'query', query: xs, include: ['b'], exclude: ['d'] }, 'd', 'e')).toEqual({ kind: 'query', query: xs, include: ['b'], exclude: ['e'] });
     expect(forgetSelected({ kind: 'query', query: xs, include: ['b', 'd'] }, ['d'])).toMatchObject({ include: ['b'] });
   });
 });

@@ -21,7 +21,8 @@
  *   next to its old neighbour, only if it is still gone; a create removes only its own row.
  * - **One record, one queue**: every mutation joins its item's queue when called, so sends for one
  *   item go in call order (an undoable mutation holds its place while its window runs).
- * - **A provider may assign the id**: a created row is re-keyed to the id the provider answers.
+ * - **A provider may assign the id**: a created row is re-keyed to the id the provider answers, and
+ *   stays selected, or not, as it was.
  * - **Promises are optional**: the returned promise rejects on failure (and resolves with
  *   `undefined` after Undo), but is never an unhandled rejection; drive the UI from `onFeedback`.
  */
@@ -125,6 +126,10 @@ export interface ItemKeys {
   keyOf: (itemId: string) => string | undefined;
   /** The item with this key is gone for good. */
   forget: (key: string) => void;
+  /** The item with the key `from` has the key `to` now: the provider gave it another id. */
+  rename?: (from: string, to: string) => void;
+  /** What the host names now (its selection): whether a key was in it, asked later. */
+  remember?: () => (key: string) => boolean;
 }
 
 /** Build the mutation runner over a state holder and a provider. */
@@ -134,7 +139,7 @@ export function createMutations<T extends Record<string, any>>(
   set: (fn: (s: State<T>) => Partial<State<T>> | State<T>) => void,
   options: MutationOptions = {},
   /** How the host names items, when it keeps their names (a selection), and what to call when one is gone for good. */
-  { keyOf, forget }: ItemKeys = { keyOf: () => undefined, forget: () => {} },
+  { keyOf, forget, rename = () => {}, remember = () => () => false }: ItemKeys = { keyOf: () => undefined, forget: () => {} },
 ): Mutations<T> {
   const {
     mode: defaultMode = 'pessimistic',
@@ -157,7 +162,9 @@ export function createMutations<T extends Record<string, any>>(
   /** Unsettled mutations' list transforms, in call order (re-applied after a refetch). */
   const overlays = new Map<string, (items: T[]) => T[]>();
   /** Undoable mutations in their window: release (send now) or cancel (undo). */
-  const windows = new Map<string, { release: () => void; cancel: () => void; hold: (on: boolean) => void; itemId: string }>();
+  const windows = new Map<string, { release: () => void; cancel: () => void; hold: (on: boolean) => void; itemId: string; isOwn?: () => boolean; madeBy?: string }>();
+  /** The keys of deleted items, in order: a create open then no longer takes one for another item's. */
+  const deletedKeys: string[] = [];
 
   const feedback = (f: MutationFeedback) => {
     try {
@@ -182,8 +189,8 @@ export function createMutations<T extends Record<string, any>>(
     setPending(null, id);
   };
   /** The key of an item now, or as the last mutation on it that is still open, or failed, noted it. */
-  const keyNow = (itemId: string, counts: (mutationId: string) => boolean = () => true): string | undefined =>
-    keyOf(itemId) ?? [...noted].reverse().find(([id, n]) => n.itemId === itemId && counts(id))?.[1].key;
+  const keyNow = (itemId: string): string | undefined =>
+    keyOf(itemId) ?? [...noted.values()].reverse().find((n) => n.itemId === itemId)?.key;
   /** Replace the list, keeping `totalCount` in step with rows added or removed. */
   const edit = (fn: (items: T[]) => T[]) =>
     set((s) => {
@@ -221,8 +228,8 @@ export function createMutations<T extends Record<string, any>>(
     answer: (r: R) => void;
     /** Of a delete: the key of its item, noted when it was asked for, so a retry forgets the same item. */
     key?: string;
-    /** Of a create: the key of the item that had this id already, if one did. */
-    keyBefore?: string;
+    /** Of a create: whether the row with its id is the one it made (not one that was there). */
+    isOwn?: () => boolean;
   }
 
   function run<R>(spec: Spec<R>, mode: MutationMode): Promise<R | undefined> {
@@ -235,12 +242,24 @@ export function createMutations<T extends Record<string, any>>(
       ...(error === undefined ? {} : { error }),
     });
     const local = mode !== 'pessimistic';
+    // A key the host named before the create is another item's, which has the id too: shown or not,
+    // or being deleted. It stays as it is.
+    const named = local && spec.kind === 'create' ? remember() : () => false;
+    const deletedBefore = deletedKeys.length;
+    const wasNamed = (key: string) => named(key) && !deletedKeys.includes(key, deletedBefore);
+    let made = false;
+    /** The key of the row this create made, as it is now (it may have been renamed), or as it was if the list shows another page. */
+    const madeKey = (): string | undefined => (spec.isOwn?.() ? keyNow(spec.itemId) : made ? noted.get(id)?.key : undefined);
+    /** Take the local effect back; the item of a create that came to nothing leaves the selection too. */
+    const takeBack = () => {
+      overlays.delete(id);
+      const key = madeKey();
+      spec.rollback();
+      if (key !== undefined && !wasNamed(key)) forget(key);
+    };
 
     const fail = (error: unknown) => {
-      if (local) {
-        overlays.delete(id);
-        spec.rollback();
-      }
+      if (local) takeBack();
       setPending(mutation('failed', error), id);
       feedback({
         kind: 'failed',
@@ -257,8 +276,16 @@ export function createMutations<T extends Record<string, any>>(
       try {
         const r = await spec.send();
         overlays.delete(id);
+        const from = local ? madeKey() : undefined;
         spec.answer(r);
-        if (spec.key !== undefined) forget(spec.key);
+        const storedId = from === undefined ? spec.itemId : idOf(r as unknown as T);
+        // Only for another id: with a key of its own, an answer may show a value that a later change replaces.
+        const to = storedId === spec.itemId ? undefined : keyOf(storedId);
+        if (from !== undefined && to !== undefined && from !== to && !wasNamed(from)) rename(from, to);
+        if (spec.key !== undefined) {
+          forget(spec.key);
+          deletedKeys.push(spec.key);
+        }
         settle(id);
         feedback({ kind: 'committed', mutation: mutation('pending') });
         return r;
@@ -271,6 +298,7 @@ export function createMutations<T extends Record<string, any>>(
     if (local) {
       overlays.set(id, spec.overlay);
       edit(spec.overlay);
+      made = spec.isOwn?.() ?? false;
     }
     const key = spec.key ?? (spec.kind === 'create' ? keyOf(spec.itemId) : undefined);
     if (key !== undefined) noted.set(id, { itemId: spec.itemId, key });
@@ -301,8 +329,13 @@ export function createMutations<T extends Record<string, any>>(
       windows.delete(id);
     };
     start();
+    // The open create that made the row this is asked of, if one did: undoing it takes this back too.
+    // Another create is asked of no row.
+    const madeBy = spec.isOwn ? undefined : [...windows].reverse().find(([, w]) => w.itemId === spec.itemId && w.isOwn?.())?.[0];
     windows.set(id, {
       itemId: spec.itemId,
+      ...(spec.isOwn ? { isOwn: spec.isOwn } : {}),
+      ...(madeBy !== undefined ? { madeBy } : {}),
       hold: (flag) => {
         const on = Boolean(flag);
         if (on === held) return;
@@ -333,16 +366,12 @@ export function createMutations<T extends Record<string, any>>(
       const w = windows.get(id);
       if (!w) return false; // already sent: too late to undo
       w.cancel();
-      overlays.delete(id);
-      const key = spec.kind === 'create' ? keyNow(spec.itemId) : undefined; // as it is now: it may have been renamed
-      spec.rollback();
-      if (key !== undefined && key !== spec.keyBefore) forget(key);
+      takeBack();
       settle(id);
       feedback({ kind: 'undone', mutation: mutation('scheduled') });
-      // Undoing a create also drops what was scheduled on the item it created.
-      if (spec.kind === 'create') {
-        for (const [mid, other] of [...windows]) if (other.itemId === spec.itemId) cancelScheduled(mid);
-      }
+      // Undoing a create also drops what was scheduled on the item it made; not what was asked of
+      // another item that had its id.
+      for (const [mid, other] of [...windows]) if (other.madeBy === id) cancelScheduled(mid);
       return true;
     };
     feedback({ kind: 'scheduled', mutation: mutation('scheduled'), seconds, undo, hold });
@@ -367,23 +396,27 @@ export function createMutations<T extends Record<string, any>>(
       const item = (given == null && local ? { ...data, [idField]: newId() } : { ...data }) as T;
       // Key the queue by the item when it has an id, else by this call (unrelated creates run apart).
       const itemId = given == null && !local ? `(new:${++mutationSeq})` : idOf(item);
+      let isOwn = false;
       return run<T>(
         {
           kind: 'create',
           itemId,
-          // Not what a failed mutation noted: no item came of it, or it is gone from the list.
-          keyBefore: keyNow(itemId, (id) => get().pending?.[id]?.status !== 'failed'),
-          overlay: (items) => (indexOf(items, itemId) === -1 ? [...items, item] : items),
-          rollback: () => edit((items) => items.filter((x) => idOf(x) !== itemId)),
+          isOwn: () => isOwn,
+          overlay: (items) => {
+            isOwn = indexOf(items, itemId) === -1;
+            return isOwn ? [...items, item] : items;
+          },
+          rollback: () => {
+            if (isOwn) edit((items) => items.filter((x) => idOf(x) !== itemId));
+          },
           send: () => provider.create(item),
           answer: (created) =>
             edit((items) => {
               // The provider may assign its own id: re-key our row rather than append a second one.
-              const at = indexOf(items, local ? itemId : idOf(created));
+              const at = indexOf(items, isOwn ? itemId : idOf(created));
               if (at === -1) return [...items, created];
-              const out = [...items];
-              out[at] = created;
-              return out;
+              // A refetch meanwhile may have brought it under its stored id already.
+              return items.flatMap((x, i) => (i === at ? [created] : idOf(x) === idOf(created) ? [] : [x]));
             }),
         },
         mode,

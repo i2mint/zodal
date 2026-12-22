@@ -19,6 +19,7 @@
 import {
   EMPTY_SELECTION,
   isSelectionEmpty,
+  renameSelected as renameSelectedCore,
   selectionPredicate,
   selectMatching as selectMatchingCore,
   selectRange as selectRangeCore,
@@ -105,6 +106,19 @@ export function unselectAllShown<S extends SelectionState>(state: S, ctx: ShownC
 export function selectAllMatching<S extends SelectionState>(state: S, query: Query, expectedCount?: number): S {
   return { ...state, selection: selectMatchingCore(query, expectedCount), selectionAnchor: null };
 }
+
+/** The item `from` is now named `to` (its id was assigned when it was stored): it stays selected, or not, as it was. */
+export function renameSelected<S extends SelectionState>(state: S, from: ItemId, to: ItemId): S {
+  return {
+    ...state,
+    selection: renameSelectedCore(state.selection, from, to),
+    selectionAnchor: state.selectionAnchor === from ? to : state.selectionAnchor,
+  };
+}
+
+/** Whether the selection names `id` itself: chosen, or an exception of a query. */
+export const namesItem = (selection: Selection, id: ItemId): boolean =>
+  selection.kind === 'ids' ? selection.ids.includes(id) : !!(selection.include?.includes(id) || selection.exclude?.includes(id));
 
 /** Nothing selected, and out of select mode. */
 export function clearSelection<S extends SelectionState>(state: S): S {
