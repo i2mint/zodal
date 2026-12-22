@@ -491,6 +491,7 @@ describe('SchemaForm', () => {
         ['a click beside it', () => document.body.dispatchEvent(at(150)), true],
         ['a click there much later', () => { const e = at(50); Object.defineProperty(e, 'timeStamp', { value: e.timeStamp + 5000 }); document.body.dispatchEvent(e); }, true],
         ['Tab on the button', (send: Element) => press(send, 'keydown', { key: 'Tab' }), true],
+        ['a second Enter, on the page', () => press(document.body, 'keydown', { key: 'Enter' }), false],
         ['Enter on the button', (send: Element) => press(send, 'keydown', { key: 'Enter' }), false],
       ] as [string, (send: Element) => void, boolean][]) {
         const { el, field, setErrors } = mountHost({ validate: () => ({}) });
@@ -516,11 +517,8 @@ describe('SchemaForm', () => {
         await new Promise((done) => setTimeout(done));
       });
       await act(async () => {
-        const e = new Event('submit', { bubbles: true, cancelable: true });
-        el.querySelector('form')!.dispatchEvent(e);
-        const key = new KeyboardEvent('keydown', { bubbles: true, key: 'Tab' });
-        Object.defineProperty(key, 'timeStamp', { value: e.timeStamp + 1 });
-        document.body.dispatchEvent(key);
+        el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Tab' }));
         await new Promise((done) => setTimeout(done, 5));
       });
       setErrors({ count: 'Too small' });
@@ -540,6 +538,59 @@ describe('SchemaForm', () => {
         expect(document.activeElement, `around ${around}`).toBe(field('count'));
         cover.remove();
       }
+    });
+
+    it('a cover that still has the focus when the errors arrive: it moves once the cover is gone or gives it back (#212)', async () => {
+      for (const how of ['removed', 'gives it back', 'clicked away']) {
+        const { el, submit, field, setErrors, button } = mountHost({ validate: () => ({}) });
+        const cover = document.body.appendChild(document.createElement('button'));
+        button.focus();
+        const done = submit();
+        cover.focus();
+        await done;
+        setErrors({ count: 'Too small' });
+        expect(document.activeElement, how).toBe(cover);
+        if (how === 'removed') {
+          cover.remove();
+          setErrors({ count: 'Too small' }); // any render of the form
+        } else {
+          if (how === 'clicked away') press(cover, 'pointerdown');
+          act(() => button.focus());
+        }
+        expect(document.activeElement, how).toBe(how === 'clicked away' ? button : field('count'));
+        cover.remove();
+        el.remove();
+      }
+    });
+
+    it("the form's own invalid control gets the focus when only its error is new; an iframe the user went into keeps it (#212)", async () => {
+      const el = document.body.appendChild(document.createElement('div'));
+      const root = createRoot(el);
+      const render = (errors: Errors) =>
+        act(async () =>
+          root.render(
+            createElement('form', null, createElement('input', { id: 'own', 'aria-invalid': errors.own ? true : undefined }), createElement('iframe', { tabIndex: 0 }), createElement('button', { type: 'submit' }), createElement(SchemaForm, { collection, value: {}, onChange: () => {}, registry: makeRegistry(), fields: ['name'], errors })),
+          ),
+        );
+      const submit = () =>
+        act(async () => {
+          el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+          await new Promise((done) => setTimeout(done, 5));
+        });
+      await render({});
+      el.querySelector('button')!.focus();
+      await submit();
+      await render({ own: 'Required' });
+      expect(document.activeElement?.id).toBe('own');
+      el.querySelector('button')!.focus();
+      await render({});
+      await submit();
+      el.querySelector('iframe')!.focus();
+      expect(document.activeElement?.tagName).toBe('IFRAME');
+      await render({ own: 'Required' });
+      expect(document.activeElement?.tagName).toBe('IFRAME');
+      await act(async () => root.unmount());
+      el.remove();
     });
 
     it('two sections with fields of the same names keep their edits apart (#212)', async () => {

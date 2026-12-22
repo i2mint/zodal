@@ -366,16 +366,16 @@ export function SchemaForm<T extends Record<string, unknown>>({
 
 /** What the `SchemaForm`s of one `<form>` know together about its last submit. */
 interface SubmitFocus {
-  /** A submit ended, and the user did nothing since: errors that arrive are its own. */
+  /** There was a submit, and the user did nothing since: errors that arrive are its own. */
   awaiting: boolean;
-  /** Each `SchemaForm` the form has now, by its element's ref: its fields edited since its `errors` last changed (their error may be an old one). */
-  sections: Map<RefObject<HTMLElement | null>, Set<string>>;
+  /** Something outside the form had the focus when it was to be moved: look again when that changes. */
+  held: boolean;
+  /** Each `SchemaForm` the form has now, by its element's ref: its errors, and its fields edited since those last changed (their error may be an old one). */
+  sections: Map<RefObject<HTMLElement | null>, { errors: Errors; edited: Set<string> }>;
   /** What had the focus at the submit (a button outside the form, say). */
   from: Element | null;
   /** The button that submitted, where it was, and when (as `Event.timeStamp`). */
   submitted: { by: Element | null; box?: DOMRect; at: number };
-  /** When the user last did something. */
-  actedAt: number;
   /** The control focused for this submit. */
   control: HTMLElement | null;
   /** The element that then had the focus: the control, or one inside it. */
@@ -400,16 +400,18 @@ function isWithin(control: Element, node: Node | null): boolean {
 
 /** What a person does to move the focus. */
 const USER_ACTS = ['pointerdown', 'keydown'] as const;
-/** How soon a second click counts as the same one, in ms. */
-const DOUBLE_CLICK = 500;
+/** How soon a second click, or a second Enter, counts as the same one, in ms. */
+const DOUBLE_PRESS = 500;
 /** Keys that do nothing alone: the start of a switch to another window, for one. */
 const MODIFIERS = new Set(['Alt', 'AltGraph', 'CapsLock', 'Control', 'Fn', 'Meta', 'OS', 'Shift']);
-/** Is this another press of the button that submitted (a double click), which says nothing of the user going on? */
+/** Is this the submit's own click or Enter once more, which says nothing of the user going on? */
 function isSamePress({ by, box, at }: SubmitFocus['submitted'], event: Event): boolean {
   const { key, clientX: x, clientY: y } = event as KeyboardEvent & PointerEvent;
+  const isSoon = event.timeStamp - at < DOUBLE_PRESS;
+  if (key === 'Enter' && isSoon) return true;
   if (by && isWithin(by, (event.composedPath()[0] ?? event.target) as Node | null)) return key === undefined || key === 'Enter' || key === ' ';
   // A button the host has disabled may let the pointer through to what is behind it, or be gone.
-  return !!box?.width && event.timeStamp - at < DOUBLE_CLICK && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
+  return !!box?.width && isSoon && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom;
 }
 /** Has nothing in particular the focus: the page, or an element around the form, such as a dialog that keeps the focus in? */
 const isNowhere = (form: Element, active: Element | null): boolean => !active || isWithin(active, form);
@@ -435,9 +437,9 @@ function useFocusOnFailedSubmit(errors: Errors, as: string) {
   const formOf = useCallback((): { form: HTMLElement; state: SubmitFocus } | undefined => {
     const form = rootRef.current?.closest('form');
     if (!form) return undefined;
-    const state = submitFocus.get(form) ?? { awaiting: false, sections: new Map(), from: null, submitted: { by: null, at: 0 }, actedAt: 0, control: null, placed: null, placing: false };
+    const state = submitFocus.get(form) ?? { awaiting: false, held: false, sections: new Map(), from: null, submitted: { by: null, at: 0 }, control: null, placed: null, placing: false };
     submitFocus.set(form, state);
-    if (!state.sections.has(rootRef)) state.sections.set(rootRef, new Set());
+    if (!state.sections.has(rootRef)) state.sections.set(rootRef, { errors: latest.current, edited: new Set() });
     return { form, state };
   }, []);
 
@@ -446,17 +448,20 @@ function useFocusOnFailedSubmit(errors: Errors, as: string) {
     if (!form || !state?.awaiting) return;
     const active = focused(form);
     if (isHandedOn(state, active)) state.placed = active;
-    if (state.placed && !isNowhere(form, active) && active !== state.placed) {
-      state.awaiting = false; // the user moved on where no `focusin` is seen: inside a shadow root, into an iframe
+    const isMoved = !isNowhere(form, active) && active !== (state.placed ?? state.from);
+    // The user moved on where no event is seen: inside a shadow root, or into an iframe.
+    if (isMoved && (state.placed || (active!.tagName === 'IFRAME' && isWithin(form, active)))) {
+      state.awaiting = false;
       return;
     }
     // Something outside the form took the focus since the submit: a dialog it opened keeps it, a
     // "Saving..." cover may give it back.
-    if (!isNowhere(form, active) && active !== state.from && !isWithin(form, active)) return;
+    state.held = isMoved && !isWithin(form, active);
+    if (state.held) return;
+    if (![...state.sections.values()].some(({ errors: e, edited }) => Object.entries(e ?? {}).some(([name, message]) => message && !edited.has(name)))) return;
     /** An old error: its field was edited, in the section it is in, since that one's errors changed. */
     const isStale = (name: string, wrapper: HTMLElement): boolean =>
-      [...state.sections].some(([section, edited]) => edited.has(name) && !!section.current?.contains(wrapper));
-    if (![...form.querySelectorAll<HTMLElement>(INVALID_FIELD)].some((field) => !isStale(field.dataset.field!, field))) return;
+      [...state.sections].some(([section, { edited }]) => edited.has(name) && !!section.current?.contains(wrapper));
     // From the form, so that two sections of one form agree on which control is first.
     state.placing = true;
     const control = focusFirstInvalid(form, { skip: isStale });
@@ -465,10 +470,15 @@ function useFocusOnFailedSubmit(errors: Errors, as: string) {
   }, [formOf]);
 
   useEffect(() => {
-    if (latest.current !== errors) formOf()?.state.sections.set(rootRef, new Set()); // not when a section mounts
+    if (latest.current !== errors) formOf()?.state.sections.set(rootRef, { errors, edited: new Set() }); // not when a section mounts
     latest.current = errors;
     tryFocus();
   }, [errors, formOf, tryFocus]);
+
+  // A cover that goes away tells only by the render that removes it.
+  useEffect(() => {
+    if (formOf()?.state.held) tryFocus();
+  });
 
   useEffect(() => {
     const { form, state } = formOf() ?? {};
@@ -480,27 +490,26 @@ function useFocusOnFailedSubmit(errors: Errors, as: string) {
       // A script that submits names no button: then the one that has the focus, as after a click on it.
       const by = (event as SubmitEvent).submitter ?? (state.from?.matches('button, [role="button"], input[type="submit"]') ? state.from : null);
       state.submitted = { by, box: by?.getBoundingClientRect(), at: event.timeStamp };
+      state.awaiting = true; // from here on, whatever the user does ends it
+      state.held = false;
       clearTimeout(timer);
-      timer = setTimeout(() => {
-        state.awaiting = !(state.actedAt > state.submitted.at); // a slow host: the user has gone on already
-        tryFocus();
-      });
+      timer = setTimeout(tryFocus);
     };
     // Typing anywhere in the form ends the wait: errors that come of it never take the focus.
     const onInput = (): void => void (state.awaiting = false);
     const onFocus = (): void => {
+      if (state.held) tryFocus(); // given back?
       if (!state.placed || state.placing) return;
       const active = focused(form);
       if (isHandedOn(state, active)) state.placed = active;
       else if (!isNowhere(form, active)) state.awaiting = false; // the user moved on
     };
     // So does pressing a key or the pointer: the user goes on. Not a key held down since the submit,
-    // nor a second click on the button that submitted.
+    // nor the submit's own click or Enter once more.
     const onAct = (event: Event): void => {
       const { key, repeat } = event as KeyboardEvent;
       if (repeat || MODIFIERS.has(key) || isSamePress(state.submitted, event)) return;
       state.awaiting = false;
-      state.actedAt = event.timeStamp;
     };
     const doc = form.ownerDocument;
     doc.addEventListener('focusin', onFocus);
@@ -522,7 +531,7 @@ function useFocusOnFailedSubmit(errors: Errors, as: string) {
     const state = formOf()?.state;
     if (!state) return;
     state.awaiting = false;
-    state.sections.get(rootRef)!.add(name);
+    state.sections.get(rootRef)!.edited.add(name);
   };
   return { rootRef, onEdit };
 }
