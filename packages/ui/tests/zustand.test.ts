@@ -188,6 +188,35 @@ describe('createZustandStoreSlice: selection', () => {
     expect(store.getState().selection).toEqual({ kind: 'ids', ids: [] });
   });
 
+  it('an undone delete stays selected though its page is no longer loaded; a delete that commits, by a retry too, does not', async () => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const seen: any[] = [];
+    let fail = false;
+    const remove = provider.delete;
+    provider.delete = (id) => (fail ? Promise.reject(new Error('offline')) : remove(id));
+    const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { key: (x) => x.name, mode: 'undoable', undoSeconds: 60, onFeedback: (f) => seen.push(f) }));
+    await store.getState().fetchData!();
+    store.getState().setSelection({ kind: 'ids', ids: ['Alpha', 'Beta'] });
+
+    const undone = store.getState().deleteItem!('1');
+    store.getState().setPagination({ pageIndex: 1, pageSize: 2 });
+    await store.getState().fetchData!(); // page 2: neither is loaded
+    expect(seen.at(-1).undo()).toBe(true);
+    await undone;
+    expect(store.getState().selection).toEqual({ kind: 'ids', ids: ['Alpha', 'Beta'] });
+
+    store.getState().setPagination({ pageIndex: 0, pageSize: 3 });
+    await store.getState().fetchData!();
+    fail = true;
+    const failed = store.getState().deleteItem!('2');
+    await store.getState().flushMutations!();
+    await expect(failed).rejects.toThrow('offline');
+    expect(store.getState().selection).toEqual({ kind: 'ids', ids: ['Alpha', 'Beta'] });
+    fail = false;
+    await seen.at(-1).retry();
+    expect(store.getState().selection).toEqual({ kind: 'ids', ids: ['Alpha'] });
+  });
+
   it('a failed delete that nobody awaits is not an unhandled rejection, and keeps the selection', async () => {
     const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
     provider.delete = async () => { throw new Error('boom-delete'); };

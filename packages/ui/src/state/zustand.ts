@@ -109,9 +109,23 @@ export function createZustandStoreSlice<T>(
       // A local change to the items: the rows it changes stop counting as the provider's answer.
       return patch && 'items' in patch ? store.actions.replaceItems({ ...s, ...patch, items: s.items }, patch.items as T[], patch.totalCount) : patch;
     });
-  const idFieldName = typeof collection.idField === 'string' ? collection.idField : 'id';
+  const rowOf = (id: string) => (get() as CollectionState<T>).items.findIndex((item: any) => String(item?.[collection.idField]) === id);
+  /** The selection's key (the store's, which may differ from the provider's id) of each item being deleted. */
+  const deleting = new Map<string, string>();
+  // A deleted item leaves the selection when its delete is done, by a retry too; one undone or
+  // failed keeps its place there, also when its page is no longer loaded.
+  const onFeedback: MutationOptions['onFeedback'] = (f) => {
+    const { kind, itemId } = f.mutation;
+    const selected = kind === 'delete' ? deleting.get(itemId) : undefined;
+    if (selected !== undefined && (f.kind === 'committed' || f.kind === 'undone')) {
+      deleting.delete(itemId);
+      const gone = f.kind === 'committed' && rowOf(itemId) === -1; // else created again meanwhile
+      if (gone) set((s: CollectionState<T>) => store.actions.syncSelection(s, [selected]));
+    }
+    mutations.onFeedback?.(f);
+  };
   // Mutations in the slice's mode (zodal#110); their overlays survive a refetch.
-  const m = provider ? createMutations<any>(provider as DataProvider<any>, get, setSynced, { ...mutations, idField: collection.idField }) : undefined;
+  const m = provider ? createMutations<any>(provider as DataProvider<any>, get, setSynced, { ...mutations, onFeedback, idField: collection.idField }) : undefined;
   return {
     ...store.initialState,
     getCollectionStore: () => store,
@@ -187,6 +201,7 @@ export function createZustandStoreSlice<T>(
     },
     reset() {
       m?.cancelAll(); // scheduled (undoable) mutations are dropped, not sent after a reset
+      deleting.clear();
       set((s: CollectionState<T>) => store.actions.reset(s));
     },
     setContentLoading(itemId: string, field: string, loading: boolean) {
@@ -197,19 +212,11 @@ export function createZustandStoreSlice<T>(
     ...(m ? {
       createItem: (data: Partial<T>, options?: MutationCallOptions) => m.create(data as any, options),
       updateItem: (id: string, data: Partial<T>, options?: MutationCallOptions) => m.update(id, data as any, options),
-      // A deleted item leaves the selection once it is gone from the list (an undone delete keeps
-      // it). The selection names items by the store's key, which may differ from the provider id.
       deleteItem: (id: string, options?: MutationCallOptions) => {
-        const items = (get() as CollectionState<T>).items;
-        const at = items.findIndex((item: any) => String(item?.[idFieldName]) === id);
-        const selectionKey = at >= 0 ? store.keyOf(items[at]!, at) : id;
-        const done = m.delete(id, options).then((r) => {
-          const gone = !(get() as CollectionState<T>).items.some((item: any) => String(item?.[idFieldName]) === id);
-          if (gone) set((s: CollectionState<T>) => store.actions.syncSelection(s, [selectionKey]));
-          return r;
-        });
-        done.catch(() => {}); // as the mutations' own promises: never an unhandled rejection
-        return done;
+        const at = rowOf(id);
+        if (at >= 0) deleting.set(id, store.keyOf((get() as CollectionState<T>).items[at]!, at));
+        else if (!deleting.has(id)) deleting.set(id, id);
+        return m.delete(id, options);
       },
       flushMutations: () => m.flush(),
       dismissMutation: (mutationId: string) => m.dismiss(mutationId),

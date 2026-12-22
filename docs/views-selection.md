@@ -47,7 +47,7 @@ Each has a Zod schema (`QuerySchema`, `SelectionSchema`, `OrderingSchema`, `Memb
 | Select all matching | `selectMatching(query, count)`, then `toggleSelected` records exceptions |
 | Shift-click | `selectRange(selection, anchor, id, shownIds, matches)` |
 | Save the selection as a playlist | `freezeSelection(selection, items)` gives the ids of the items given; for "all matching" with only a page loaded, take them from `resolveSelectionIds(provider, selection, { idOf })` |
-| Do X to the selection | `resolveSelectionItems(provider, selection, { idOf })` for the items (acture's `resolve` seam: `{ items, matched, missing }`), or `resolveSelectionIds` for the ids (the provider runs the query; `countChanged` says if the matches moved since the user chose; `missing` lists chosen ids whose item is gone; `idOf` must name items as the selection does: `store.keyOf` when the store has its own `key`) |
+| Do X to the selection | `resolveSelectionItems(provider, selection, { idOf })` for the items (acture's `resolve` seam: `{ items, matched, missing }`), or `resolveSelectionIds` for the ids (the provider runs the query; `countChanged` says if the matches moved since the user chose; `missing` lists chosen ids whose item is gone; `idOf` must name items as the selection does: `store.keyOf` when the store has its own `key`). An item whose delete waits out its Undo window stays selected, so that Undo gives it back as it was, and the provider still has it: leave out the ids whose delete is in `pending`, or call `flushMutations()` first |
 
 ## Functions
 
