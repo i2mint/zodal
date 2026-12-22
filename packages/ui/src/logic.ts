@@ -2,11 +2,11 @@
 /**
  * `@zodal/ui/logic`: the framework-free logic that needs no schema, on its own entry.
  *
- * This is the only path to the label and swipe modules (the root entry does not repeat them).
+ * This is the only path to the label, swipe and calendar modules (the root entry does not repeat them).
  * Nothing in it imports `zod` or `@zodal/core` at run time, so a renderer can bundle it into one
  * small file for a page that has no bundler and no Zod (a test keeps it that way). Today: label
- * families, the headless controller of a labelled list, the row swipe gesture, and the action
- * feedback a button shows (also on the root entry, the same functions).
+ * families, the headless controller of a labelled list, the row swipe gesture, the month grid of a
+ * calendar, and the action feedback a button shows (also on the root entry, the same functions).
  */
 
 export {
@@ -94,6 +94,32 @@ export type {
   LabelledChange,
   UndoOffer,
 } from './logic/label-controller.js';
+
+export {
+  addDays,
+  addMonths,
+  dayLabel,
+  dayOf,
+  daysBetween,
+  isDay,
+  monthGrid,
+  monthLabel,
+  monthOf,
+  weekdayLabels,
+} from './logic/calendar.js';
+export type {
+  CalendarBar,
+  CalendarDay,
+  CalendarWeek,
+  Day,
+  ItemDates,
+  Month,
+  MonthGrid,
+  MonthGridOptions,
+  MonthGridSettings,
+  PlacedItem,
+  Weekday,
+} from './logic/calendar.js';
 
 export { FEEDBACK_MS, feedbackFor, createActionFeedback, isCommandFailure } from './logic/feedback.js';
 export type { ActionFeedback, ActionFeedbackOptions, ActionFeedbackState, ActionStatus, FeedbackClock, FeedbackLevel } from './logic/feedback.js';
