@@ -16,7 +16,7 @@
  * or no reference be made, does it hold plain references: the write is done.
  */
 
-import { isNotFound } from './not-found.js';
+import { isNotFound, NotFound } from './not-found.js';
 import { isContentRef, type ContentRef } from '@zodal/core';
 import type { ContentWriteInit, DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
@@ -208,6 +208,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
   async function refTo(id: string, field: string): Promise<ContentRef> {
     const ref = await toContentRef(id, field);
     if (ref && !isSameContent(ref, { itemId: id, field })) lastGiven.set(givenKey(id, field), ref);
+    else lastGiven.delete(givenKey(id, field));
     return ref;
   }
 
@@ -335,7 +336,9 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     },
 
     async getOne(id: string): Promise<T> {
-      return detail(id, await metadataProvider.getOne(id));
+      const row = await metadataProvider.getOne(id);
+      if (row == null) throw new NotFound(id);
+      return detail(String(id), row);
     },
 
     // ---- Writes ----
@@ -346,7 +349,11 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
 
       // Metadata first — this is the "commit point"
       const created = await metadataProvider.create(metadata);
-      const createdId = String((created as Record<string, any>)[idField]);
+      const newId = created?.[idField] ?? (metadata as Record<string, any>)[idField];
+      if (newId === undefined && hasContentData(content)) {
+        throw new Error(`An item was created, but the metadata provider did not say its ${idField}, so its content (${Object.keys(content).join(', ')}) was not stored.`);
+      }
+      const createdId = String(newId);
 
       // Then content (if any)
       if (hasContentData(content)) {

@@ -882,6 +882,28 @@ describe('what the metadata store answers to a write', () => {
     });
   }
 
+  it('a create that does not repeat the id stores the content under the one given, or says that it cannot', async () => {
+    const base = createProviders([], []);
+    const metadataProvider = { ...base.metadataProvider, create: async (data: any) => { const { id: _, ...row } = await base.metadataProvider.create(data); return row; } };
+    const provider = createBifurcatedProvider<any>({ ...base, metadataProvider, contentFields });
+    expect((await provider.create({ id: '7', title: 'A', attachment: 'x' })).attachment).toMatchObject({ itemId: '7' });
+    expect(await provider.getContent!('7', 'attachment')).toBe('x');
+    await expect(provider.create({ title: 'B', attachment: 'x' })).rejects.toThrow(/did not say its id/);
+  });
+
+  it('a read answered with nothing is a missing item, and a numeric id reaches the generator as text', async () => {
+    const base = createProviders([{ id: 1, title: 'A' }]);
+    const asked: unknown[] = [];
+    const toContentRef = (itemId: string, field: string) => { asked.push(itemId); return { _tag: 'ContentRef' as const, itemId, field }; };
+    for (const detailStrategy of ['reference', 'eager'] as const) {
+      const metadataProvider = { ...base.metadataProvider, getOne: async (id: any) => (await base.metadataProvider.getList({})).data.find((row) => row.id === id) as any };
+      const provider = createBifurcatedProvider<any>({ ...base, metadataProvider, contentFields, detailStrategy, toContentRef });
+      await expect(provider.getOne('gone')).rejects.toMatchObject({ name: 'NotFound' });
+      await provider.getOne(1 as any);
+    }
+    expect(new Set(asked)).toEqual(new Set(['1']));
+  });
+
   it('an eager read of a row that does not repeat its id gives its content', async () => {
     const base = createProviders([{ id: '1', title: 'A' }], [{ id: '1', attachment: 'x' }]);
     const metadataProvider = { ...base.metadataProvider, getOne: async (id: string) => { const { id: _, ...row } = await base.metadataProvider.getOne(id); return row; } };

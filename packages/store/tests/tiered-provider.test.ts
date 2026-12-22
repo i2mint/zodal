@@ -321,6 +321,69 @@ describe('writes of one item that overlap', () => {
     expect([(await tier.getOne('1')).title, (await tier.getOne('2')).title]).toEqual(['third', 'fourth']);
   });
 
+  /** A tier over a store that answers an update when it is told to. */
+  const held = async (more: Record<string, any> = {}) => {
+    const base = createInMemoryProvider<any>([{ id: '1', title: 'v0' }]);
+    const answers: (() => void)[] = [];
+    let emit: (event: any) => void = () => {};
+    const cold = {
+      ...base,
+      update: async (id: string, data: any) => { const item = await base.update(id, data); await new Promise<void>((resolve) => answers.push(resolve)); return item; },
+      subscribe: (callback: (event: any) => void) => { emit = callback; return () => {}; },
+      ...more,
+    } as any;
+    const tier = createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold });
+    tier.subscribe!(() => {});
+    await tier.getOne('1');
+    const update = async (title: string) => { const n = answers.length; const done = tier.update('1', { title }); while (answers.length === n) await Promise.resolve(); return { answer: async () => { answers[n]!(); await done; } }; };
+    return { base, cold, tier, update, emit: (event: any) => emit(event), title: async () => (await tier.getOne('1')).title };
+  };
+
+  it.each<[string, (h: Awaited<ReturnType<typeof held>>) => Promise<unknown>]>([
+    ['an upsert', (h) => h.tier.upsert!({ id: '1', title: 'v2' })],
+    ['a change event', async (h) => { h.emit({ type: 'updated', item: await h.base.update('1', { title: 'v2' }) }); }],
+    ['a delete and a create', async (h) => { await h.tier.delete('1'); await h.tier.create({ id: '1', title: 'v2' }); }],
+  ])('%s during an update counts as one', async (_what, change) => {
+    const h = await held();
+    const first = await h.update('v1');
+    await change(h);
+    await first.answer();
+    expect(await h.title()).toBe('v2');
+  });
+
+  it('a read that fails leaves the doubt; one that never comes holds up no write', async () => {
+    const h = await held();
+    const [first, second] = [await h.update('v1'), await h.update('v2')];
+    const { getOne } = h.cold;
+    h.cold.getOne = () => new Promise(() => {});
+    await second.answer();
+    await first.answer();
+    h.cold.getOne = async () => { throw new Error('offline'); };
+    expect(await h.title()).toBe('v1'); // what there is, offline
+    h.cold.getOne = getOne;
+    expect(await h.title()).toBe('v2');
+    h.cold.getOne = async () => { throw new Error('offline'); };
+    expect(await h.title()).toBe('v2'); // and it is known now: no fallback
+  });
+
+  it('an update that answers nothing, or a row without its id, leaves no old copy', async () => {
+    for (const reply of [undefined, null, { title: 'new' }]) {
+      const base = createInMemoryProvider<any>([{ id: '1', title: 'old' }, { id: '2', title: 'old' }]);
+      const errors: unknown[] = [];
+      const cold = {
+        ...base,
+        update: async (id: string, data: any) => { await base.update(id, data); return reply as any; },
+        updateMany: async (ids: string[], data: any) => { await base.updateMany(ids, data); return (reply && [reply]) as any; },
+      };
+      const tier = createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold, onCacheError: (e) => errors.push(e) });
+      for (const id of ['1', '2']) await tier.getOne(id);
+      expect(await tier.update('1', { title: 'new' })).toBe(reply);
+      await tier.updateMany(['2'], { title: 'new' });
+      expect([(await tier.getOne('1')).title, (await tier.getOne('2')).title]).toEqual(['new', 'new']);
+      expect(errors).toEqual([]);
+    }
+  });
+
   it('one write alone reads nothing again', async () => {
     const base = createInMemoryProvider<any>([{ id: '1', title: 'A' }]);
     let reads = 0;
