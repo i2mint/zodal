@@ -69,7 +69,14 @@ const TOKEN_COUNTS = /^tokens? (?:count|limit|budget|usage|used)$/;
 /** What ends a segment of a path-like key: `a.b`, `a/b`, `a:b`, `a__b`. */
 const SEGMENT_END = '(?:[.:/]|__)';
 /** Is this name a path, past what it starts and ends with? */
-const isPath = (key: string): boolean => new RegExp(SEGMENT_END).test(key.replace(/^[\s._\-/:]+/, '').replace(/[\s._\-/:]+$/, ''));
+const isPath = (key: string): boolean => {
+  // By hand: a `[...]+$` takes the square of a long run of these characters.
+  const isEdge = (i: number) => /[\s._\-/:]/.test(key.charAt(i));
+  let [start, end] = [0, key.length];
+  while (start < end && isEdge(start)) start++;
+  while (end > start && isEdge(end - 1)) end--;
+  return new RegExp(SEGMENT_END).test(key.slice(start, end));
+};
 const CONNECTION_STRING_SEGMENT = new RegExp(`(conn(?:ection)?[ _-]?string)(?=${SEGMENT_END})`, 'gi');
 
 /** Split a dotted/snake/colon/camelCase key into lowercased, space-separated words. */

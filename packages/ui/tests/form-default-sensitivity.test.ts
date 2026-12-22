@@ -22,10 +22,11 @@ describe('a form default and a secret-sounding name', () => {
       plain: headers.default({ openaiApiKey: 'x' }),
       fine: headers.default({ accept: 'json' }),
       widths: z.record(z.string(), z.number().meta({ sensitivity: 'public' })).default({ key: 120, name: 80 }),
+      either: z.union([z.record(z.string(), z.number().meta({ sensitivity: 'public' })), headers]).default({ openaiApiKey: 'x' }),
       methods: z.array(z.enum(['password', 'otp'])).default(['password', 'otp']),
       mode: z.object({ credentials: z.string().meta({ sensitivity: 'public' }) }).default({ credentials: 'include' }),
     });
-    expect(got).toMatchObject({ marked: undefined, plain: undefined, fine: { accept: 'json' }, widths: { key: 120, name: 80 }, methods: ['password', 'otp'], mode: { credentials: 'include' } });
+    expect(got).toMatchObject({ either: undefined, marked: undefined, plain: undefined, fine: { accept: 'json' }, widths: { key: 120, name: 80 }, methods: ['password', 'otp'], mode: { credentials: 'include' } });
   });
 
   it('the same in an options form, for a group of fields too', () => {

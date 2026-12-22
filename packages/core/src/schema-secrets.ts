@@ -115,7 +115,7 @@ export interface SecretInspection {
   paths: SecretPath[];
   /** The subset of `paths` marked explicitly (`.meta({ sensitivity: 'secret' })`), not matched by name. */
   marked: SecretPath[];
-  /** Fields whose names look secret but are declared `.meta({ sensitivity: 'public' })`, and the entries (`'*'`) of a record whose values are: never redacted by name. */
+  /** Fields whose names look secret but are declared `.meta({ sensitivity: 'public' })`, and the entries (`'*'`) of a record whose values are, where nothing else the schema allows there could hold a secret: never redacted by name. */
   publicPaths: SecretPath[];
   /**
    * Secrets whose value would be published with the schema: a default, catch
@@ -128,12 +128,24 @@ export interface SecretInspection {
 
 const key = (p: SecretPath) => JSON.stringify(p);
 
+/** Schemas whose values hold no names of their own, or that only step to another schema. Any other may hold any name. */
+const NAMELESS = new Set([
+  'string', 'number', 'int', 'bigint', 'boolean', 'date', 'symbol', 'undefined', 'null', 'void', 'never', 'nan', 'enum', 'literal', 'template_literal', 'file',
+  'array', 'set', 'tuple', 'union', 'intersection', 'pipe', 'transform', 'lazy',
+]);
+
 /** {@link secretPaths}, plus which are marked, and which would leak through the schema itself. */
 export function inspectSecrets(schema: unknown): SecretInspection {
   const paths = new Map<string, SecretPath>();
   const marked = new Map<string, SecretPath>();
   const publicPaths = new Map<string, SecretPath>();
   const containers: { path: SecretPath; values: unknown[] }[] = [];
+  /** The records whose values are marked public, and what else may hold any name, by where it is. */
+  const publicRecords: SecretPath[] = [];
+  const unvouched: { path: SecretPath; except: typeof declared }[] = [];
+  /** Inside the catchall of an object: the names it declares, which the catchall is not about. */
+  let declared: readonly { at: number; names: ReadonlySet<string> }[] = [];
+  const doubt = (path: SecretPath) => unvouched.push({ path: [...path], except: declared });
 
   const walk = (s: unknown, path: (string | number)[], depth: number, byName: boolean): void => {
     if (depth > MAX_DEPTH) {
@@ -164,6 +176,7 @@ export function inspectSecrets(schema: unknown): SecretInspection {
       return;
     }
     if (ZOD_WRAPPER_TYPES.has(def.type)) return walk(def.innerType, path, depth + 1, false);
+    if (!NAMELESS.has(def.type) && !['object', 'record', 'map'].includes(def.type)) doubt(path);
     switch (def.type) {
       case 'pipe':
         walk(def.in, path, depth + 1, false);
@@ -177,9 +190,16 @@ export function inspectSecrets(schema: unknown): SecretInspection {
         for (const [k, field] of Object.entries(shape ?? {})) {
           const declaredPublic = isSecretName(k) && isMarkedPublic(field);
           if (declaredPublic) publicPaths.set(key([...path, k]), [...path, k]);
+          else if (isSecretName(k)) doubt(path);
           walk(field, [...path, k], depth + 1, isSecretName(k) && !declaredPublic);
         }
-        if (def.catchall) walk(def.catchall, [...path, '*'], depth + 1, false);
+        if (def.catchall && def.catchall._zod?.def?.type !== 'never') {
+          const outer = declared;
+          declared = [...outer, { at: path.length, names: new Set(Object.keys(shape ?? {})) }];
+          doubt(path);
+          walk(def.catchall, [...path, '*'], depth + 1, false);
+          declared = outer;
+        }
         return;
       }
       case 'array': case 'set':
@@ -192,7 +212,8 @@ export function inspectSecrets(schema: unknown): SecretInspection {
           return;
         }
         // Its keys are names no schema declares: values marked public make them all ordinary ones.
-        if (isMarkedPublic(def.valueType)) publicPaths.set(key([...path, '*']), [...path, '*']);
+        if (isMarkedPublic(def.valueType)) publicRecords.push([...path]);
+        else doubt(path);
         return walk(def.valueType, [...path, '*'], depth + 1, false);
       case 'tuple':
         (def.items ?? []).forEach((item: unknown, i: number) => walk(item, [...path, i], depth + 1, false));
@@ -210,6 +231,18 @@ export function inspectSecrets(schema: unknown): SecretInspection {
   };
 
   walk(schema, [], 0, false);
+
+  // A public record vouches for its own keys only: not for those of another schema that may stand in
+  // the same place (another option of a union, the other side of an intersection), there or above it.
+  for (const path of publicRecords) {
+    const isDoubted = unvouched.some(
+      ({ path: other, except }) =>
+        other.length <= path.length &&
+        other.every((seg, i) => seg === path[i] || seg === '*' || path[i] === '*') &&
+        !except.some(({ at, names }) => at < path.length && names.has(String(path[at]))),
+    );
+    if (!isDoubted) publicPaths.set(key([...path, '*']), [...path, '*']);
+  }
 
   // A published value (default, catch, example) on a node leaks every secret beneath it.
   const published = new Map<string, SecretPath>();

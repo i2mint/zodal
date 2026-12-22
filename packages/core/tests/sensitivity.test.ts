@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { readFileSync } from 'node:fs';
 import { isSecretName, holdsSecretName, redact, secretValues, scrubSecrets, REDACTED } from '../src/sensitivity.js';
-import { secretPaths, SchemaIntrospectionError, hasDefault } from '../src/schema-secrets.js';
+import { inspectSecrets, secretPaths, SchemaIntrospectionError, hasDefault } from '../src/schema-secrets.js';
 
 const secret = z.string().meta({ sensitivity: 'secret' });
 
@@ -154,7 +154,7 @@ describe('round 4: the name rule, calibrated', () => {
 });
 
 describe('names a dependent could not rely on (#202)', () => {
-  it.each(['privateKeyFormat', 'privateKeyAlgorithm', 'private_key_type', 'privateKeyBits', 'privateKeysEnabled', 'privateKeyEncoding'])('%s only describes a private key', (name) => {
+  it.each(['privateKeyHint', 'privateKeyTitle', 'private_key.help', 'privateKeyFormat', 'privateKeyAlgorithm', 'private_key_type', 'privateKeyBits', 'privateKeysEnabled', 'privateKeyEncoding'])('%s only describes a private key', (name) => {
     expect(isSecretName(name)).toBe(false);
   });
 
@@ -222,4 +222,45 @@ describe('holdsSecretName', () => {
     expect(holdsSecretName({ get x() { throw new Error('no'); } })).toBe(true);
     expect(holdsSecretName(new Map([[Object.create(null), 'x']]), [['a']])).toBe(false);
   });
+});
+
+describe('a record whose values are marked public (#210)', () => {
+  const open = z.record(z.string(), z.number().meta({ sensitivity: 'public' }));
+  const texts = z.record(z.string(), z.string());
+  const shown = (schema: z.ZodType, value: unknown) => {
+    const { paths, publicPaths } = inspectSecrets(schema);
+    return redact(value, paths, publicPaths);
+  };
+
+  it('its keys are ordinary names; a secret inside a value stays one', () => {
+    expect(shown(z.object({ widths: open }), { widths: { key: 120 } })).toEqual({ widths: { key: 120 } });
+    expect(shown(z.looseObject({ widths: open, other: z.string() }), { widths: { key: 120 }, apiKey: 'x' })).toEqual({ widths: { key: 120 }, apiKey: REDACTED });
+    expect(shown(z.object({ widths: z.union([open, z.string(), z.null()]).optional() }), { widths: { key: 120 } })).toEqual({ widths: { key: 120 } });
+    expect(shown(z.object({ widths: z.preprocess((v) => v, open) }), { widths: { key: 120 } })).toEqual({ widths: { key: 120 } });
+    const nested = z.record(z.string(), z.object({ label: z.string(), pw: z.string().meta({ sensitivity: 'secret' }) }).meta({ sensitivity: 'public' }));
+    expect(shown(nested, { key: { label: 'a', pw: 'b' } })).toEqual({ key: { label: 'a', pw: REDACTED } });
+  });
+
+  it.each<[string, z.ZodType, unknown]>([
+    ['another record', z.object({ extra: z.union([open, texts]) }), { extra: { openaiApiKey: 'x' } }],
+    ['a loose object', z.object({ extra: z.union([open, z.looseObject({})]) }), { extra: { openaiApiKey: 'x' } }],
+    ['the other side of an intersection', z.object({ extra: z.intersection(open, z.looseObject({ name: z.string() })) }), { extra: { openaiApiKey: 'x' } }],
+    ['anything', z.object({ extra: z.union([open, z.unknown()]) }), { extra: { openaiApiKey: 'x' } }],
+    ['a variant with the same field', z.discriminatedUnion('kind', [z.object({ kind: z.literal('a'), extra: open }), z.object({ kind: z.literal('b'), extra: texts })]), { kind: 'b', extra: { openaiApiKey: 'x' } }],
+    ['a variant that allows any field', z.union([z.object({ extra: open }), z.looseObject({ kind: z.string() })]), { kind: 'b', extra: { openaiApiKey: 'x' } }],
+    ['a list beside a tuple', z.union([z.array(open), z.tuple([texts])]), [{ openaiApiKey: 'x' }]],
+  ])('does not vouch for %s in its place', (_what, schema, value) => {
+    expect(JSON.stringify(shown(schema, value))).not.toContain('"x"');
+  });
+
+  it('nor for a group of fields under a secret name', () => {
+    const schema = z.object({ extra: z.union([open, z.object({ credentials: z.object({ user: z.string(), password: z.string() }) })]) });
+    expect(shown(schema, { extra: { credentials: { user: 'u', password: 'p' } } })).toEqual({ extra: { credentials: REDACTED } });
+  });
+});
+
+it('a very long name is read in no time', () => {
+  const started = performance.now();
+  isSecretName(`use${':'.repeat(100_000)}b`);
+  expect(performance.now() - started).toBeLessThan(1000);
 });
