@@ -110,17 +110,21 @@ export function createZustandStoreSlice<T>(
       return patch && 'items' in patch ? store.actions.replaceItems({ ...s, ...patch, items: s.items }, patch.items as T[], patch.totalCount) : patch;
     });
   const rowOf = (id: string) => (get() as CollectionState<T>).items.findIndex((item: any) => String(item?.[collection.idField]) === id);
-  /** The selection's key (the store's, which may differ from the provider's id) of each item being deleted. */
-  const deleting = new Map<string, string>();
-  // A deleted item leaves the selection when its delete is done, by a retry too; one undone or
-  // failed keeps its place there, also when its page is no longer loaded.
+  /** The selection's key (the store's, which may differ from the provider's id) of items that may go. */
+  const keys = new Map<string, string>();
+  const noteKey = (id: string) => {
+    const at = rowOf(id);
+    if (at >= 0) keys.set(id, store.keyOf((get() as CollectionState<T>).items[at]!, at));
+  };
+  // An item leaves the selection when its delete is done, by a retry too, or its create undone. One
+  // whose delete is undone or failed keeps its place there, also when its page is no longer loaded.
   const onFeedback: MutationOptions['onFeedback'] = (f) => {
     const { kind, itemId } = f.mutation;
-    const selected = kind === 'delete' ? deleting.get(itemId) : undefined;
-    if (selected !== undefined && (f.kind === 'committed' || f.kind === 'undone')) {
-      deleting.delete(itemId);
-      const gone = f.kind === 'committed' && rowOf(itemId) === -1; // else created again meanwhile
-      if (gone) set((s: CollectionState<T>) => store.actions.syncSelection(s, [selected]));
+    if (kind === 'create' && f.kind === 'scheduled') noteKey(itemId);
+    if ((kind === 'delete' && f.kind === 'committed') || (kind === 'create' && f.kind === 'undone')) {
+      const key = keys.get(itemId) ?? itemId;
+      keys.delete(itemId);
+      set((s: CollectionState<T>) => store.actions.syncSelection(s, [key]));
     }
     mutations.onFeedback?.(f);
   };
@@ -201,7 +205,6 @@ export function createZustandStoreSlice<T>(
     },
     reset() {
       m?.cancelAll(); // scheduled (undoable) mutations are dropped, not sent after a reset
-      deleting.clear();
       set((s: CollectionState<T>) => store.actions.reset(s));
     },
     setContentLoading(itemId: string, field: string, loading: boolean) {
@@ -213,9 +216,7 @@ export function createZustandStoreSlice<T>(
       createItem: (data: Partial<T>, options?: MutationCallOptions) => m.create(data as any, options),
       updateItem: (id: string, data: Partial<T>, options?: MutationCallOptions) => m.update(id, data as any, options),
       deleteItem: (id: string, options?: MutationCallOptions) => {
-        const at = rowOf(id);
-        if (at >= 0) deleting.set(id, store.keyOf((get() as CollectionState<T>).items[at]!, at));
-        else if (!deleting.has(id)) deleting.set(id, id);
+        noteKey(id);
         return m.delete(id, options);
       },
       flushMutations: () => m.flush(),
