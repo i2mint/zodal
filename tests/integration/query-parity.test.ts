@@ -11,8 +11,14 @@ import { applyQuery } from '@zodal/store';
 const path = fileURLToPath(new URL('../fixtures/query-parity.json', import.meta.url));
 const fixture = JSON.parse(readFileSync(path, 'utf8'));
 const answer = (params: any) => {
-  const { data, total } = applyQuery(fixture.rows, params, { compare: compareSortKeys });
-  return { ids: data.map((r: any) => r.id), total };
+  try {
+    const { data, total } = applyQuery(fixture.rows, params, { compare: compareSortKeys });
+    return { ids: data.map((r: any) => r.id), total };
+  } catch (e) {
+    const throws = ['unknown operator', 'not a filter condition'].find((text) => (e as Error).message.toLowerCase().includes(text));
+    if (throws) return { throws };
+    throw e;
+  }
 };
 
 if (process.env.UPDATE_PARITY) {

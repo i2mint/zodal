@@ -164,20 +164,17 @@ export type {
 } from './commands.js';
 
 // Sensitivity: where secrets are in a schema, and how to keep them out of output
+export { isSecretName, redact, secretValues, scrubSecrets, REDACTED } from './sensitivity.js';
+export type { SecretPath } from './sensitivity.js';
 export {
-  isSecretName,
   isMarkedSecret,
   isMarkedPublic,
   hasDefault,
   secretPaths,
   inspectSecrets,
-  redact,
-  secretValues,
-  scrubSecrets,
-  REDACTED,
   SchemaIntrospectionError,
-} from './sensitivity.js';
-export type { SecretPath, SecretInspection } from './sensitivity.js';
+} from './schema-secrets.js';
+export type { SecretInspection } from './schema-secrets.js';
 
 // Evaluating the query language in memory (moved from @zodal/store, which re-exports them)
 export { FILTER_OPERATORS } from './types.js';
