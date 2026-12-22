@@ -95,7 +95,7 @@ const { text, leftOut } = toICalendar(events, {
 });
 ```
 
-`text` is the content of the `.ics` file (all-day events). Keep each `uid` the same from one export to the next, and a second import updates the events rather than adding them again.
+`text` is the content of the `.ics` file (all-day events). Keep each `uid` the same from one export to the next, so that a calendar app can update the events rather than add them again.
 
 ## What's Inside
 

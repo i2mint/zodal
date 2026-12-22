@@ -9,8 +9,8 @@ import { addDays, placeItem, type Day, type ItemDates } from './calendar.js';
 /** What a calendar app shows for an event. */
 export interface ICalendarEvent extends ItemDates {
   /**
-   * What tells this event from every other, in any calendar: `<record id>@<your domain>`. Importing the
-   * file again then updates the event, rather than adding a second one.
+   * What tells this event from every other, in any calendar: `<record id>@<your domain>`. Kept the same
+   * from one export to the next, it lets a calendar app update the event rather than add a second one.
    */
   uid: string;
   /** Its title. */
@@ -32,7 +32,10 @@ export interface ICalendarOptions<T> {
 }
 
 export interface ICalendarFile<T> {
-  /** The file's content: save it as `.ics`, type `text/calendar;charset=utf-8`. */
+  /**
+   * The file's content: save it as `.ics`, type `text/calendar;charset=utf-8`. With no event in it (every
+   * item left out) some apps refuse it: do not offer it then.
+   */
   text: string;
   /** Items that are not in it: with no `start`, or whose dates are no days or end before they start. */
   leftOut: { undated: T[]; invalid: T[] };
@@ -62,14 +65,16 @@ const fold = (line: string): string => {
   return out;
 };
 /** A text value: a line break in it is written `\n`, and no other control character is allowed. */
-const escapeText = (text: string): string =>
-  text
+const escapeText = (text: unknown): string =>
+  String(text ?? '')
     .replace(/\r\n?|[\u0085\u2028\u2029]/g, '\n') // some readers end a line at the last three too
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
     .replace(/[\\;,]/g, '\\$&')
     .replace(/\n/g, '\\n');
 /** An address is not escaped as text is: what would end the line, or is no part of an address, is percent-encoded. */
-const cleanUrl = (url: string): string => url.trim().replace(/[\u0000-\u0020\u007f\u0085\u2028\u2029]/g, encodeURIComponent);
+const cleanUrl = (url: unknown): string => String(url).trim().replace(/[\u0000-\u0020\u007f\u0085\u2028\u2029"<>\\^`{|}]/g, encodeURIComponent);
+/** `NAME:value`, or nothing for a value that is absent or empty. */
+const line = (name: string, value: string): string[] => (value ? [`${name}:${value}`] : []);
 const compact = (day: Day): string => day.replace(/-/g, '');
 
 /**
@@ -96,6 +101,7 @@ export function toICalendar<T>(items: readonly T[], { eventOf, prodId = DEFAULT_
       leftOut[of].push(item);
       continue;
     }
+    if (!event.uid) throw new TypeError(`toICalendar: the event ${JSON.stringify(event.summary)} (${of.start}) has no uid`);
     lines.push(
       'BEGIN:VEVENT',
       `UID:${escapeText(event.uid)}`,
@@ -103,15 +109,15 @@ export function toICalendar<T>(items: readonly T[], { eventOf, prodId = DEFAULT_
       `DTSTART;VALUE=DATE:${compact(of.start)}`,
       // The end is the day after the last; there is none after the last day of all ("for ever").
       ...(of.end < LAST_DAY ? [`DTEND;VALUE=DATE:${compact(addDays(of.end, 1))}`] : of.start < LAST_DAY ? [`DTEND;VALUE=DATE:${compact(LAST_DAY)}`] : []),
-      `SUMMARY:${escapeText(event.summary)}`,
-      ...(event.description ? [`DESCRIPTION:${escapeText(event.description)}`] : []),
-      ...(event.location ? [`LOCATION:${escapeText(event.location)}`] : []),
-      ...(event.url ? [`URL:${cleanUrl(event.url)}`] : []),
+      ...line('SUMMARY', escapeText(event.summary)),
+      ...line('DESCRIPTION', escapeText(event.description)),
+      ...line('LOCATION', escapeText(event.location)),
+      ...line('URL', cleanUrl(event.url ?? '')),
       `STATUS:${of.approximate ? 'TENTATIVE' : 'CONFIRMED'}`,
       'TRANSP:TRANSPARENT', // it does not make the day busy
       'END:VEVENT',
     );
   }
   lines.push('END:VCALENDAR');
-  return { text: lines.map((line) => `${fold(line)}\r\n`).join(''), leftOut };
+  return { text: lines.map((l) => `${fold(l)}\r\n`).join(''), leftOut };
 }

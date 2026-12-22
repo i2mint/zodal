@@ -212,7 +212,7 @@ export function weekdayLabels(
 export function placeItem<T>(item: T, datesOf: (item: T) => ItemDates): PlacedItem<T> | 'undated' | 'invalid' {
   const { start, end, approximate = false } = datesOf(item);
   if (start == null || start === '') return 'undated';
-  const last = end || start;
+  const last = end == null || end === '' ? start : end;
   return isDay(start) && isDay(last) && last >= start ? { item, start, end: last, approximate } : 'invalid';
 }
 const ownDates = (item: unknown): ItemDates => item as ItemDates;

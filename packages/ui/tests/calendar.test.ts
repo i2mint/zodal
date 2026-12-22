@@ -268,6 +268,20 @@ describe('toICalendar', () => {
     expect(read(text)).toContain(`SUMMARY:${title}`);
   });
 
+  it('untyped rows: a missing title or a number does not lose the file, a missing uid is named', () => {
+    const rows = [{ id: '1', title: null, from: TODAY, note: 5, link: new URL('https://example.org/x') }, { id: '2', title: 'Odd end', from: TODAY, to: 0 }];
+    const { text, leftOut } = file(rows as never);
+    expect(read(text)).toEqual(expect.arrayContaining(['UID:1@example.org', 'DESCRIPTION:5', 'URL:https://example.org/x']));
+    expect(text).not.toMatch(/SUMMARY|null/);
+    expect(leftOut.invalid).toHaveLength(1);
+    expect(() => toICalendar([{ t: 'Fair' }], { eventOf: (r) => ({ uid: '', summary: r.t, start: TODAY }) })).toThrow(/"Fair" \(2026-12-22\) has no uid/);
+  });
+
+  it('what is no part of an address is encoded, and an address of spaces is none', () => {
+    const { text } = file([{ id: '1', title: 'A', from: TODAY, link: 'https://example.org/a\\nb "c"?q=1,2;3' }, { id: '2', title: 'B', from: TODAY, link: '  ' }]);
+    expect(read(text).filter((l) => l.startsWith('URL'))).toEqual(['URL:https://example.org/a%5Cnb%20%22c%22?q=1,2;3']);
+  });
+
   it('an end that means "for ever" has no day after it', () => {
     const { text } = file([{ id: '1', title: 'Open', from: TODAY, to: '9999-12-31' }, { id: '2', title: 'Last', from: '9999-12-31' }]);
     expect(read(text).filter((line) => /^DT(START|END)/.test(line))).toEqual(['DTSTART;VALUE=DATE:20261222', 'DTEND;VALUE=DATE:99991231', 'DTSTART;VALUE=DATE:99991231']);
