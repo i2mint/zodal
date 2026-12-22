@@ -76,7 +76,7 @@ export interface TrashProvider<T> extends DataProvider<T> {
   restore(target: readonly ItemId[] | Selection): Promise<ItemId[]>;
   /** Delete permanently: ids that are named, trashed or not; of what a query finds, only what is in the Trash. Returns the ids purged. */
   purge(target: readonly ItemId[] | Selection): Promise<ItemId[]>;
-  /** Delete everything in the Trash permanently; returns how many. */
+  /** Delete everything in the Trash permanently; returns how many. An item whose mark says "no" (`false`, `''`) is listed there and stays: `restore` takes it out. */
   emptyTrash(): Promise<number>;
   /** Purge what has been in the Trash longer than `retentionDays` (nothing when unset); returns how many. */
   purgeExpired(): Promise<number>;

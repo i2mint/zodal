@@ -1,6 +1,6 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { createInMemoryProvider } from '../src/in-memory.js';
-import { createAuthAwareProvider, isMergeIncomplete, mergeByUpdatedAt } from '../src/auth-aware-provider.js';
+import { createAuthAwareProvider, isMergeIncomplete, mergeByUpdatedAt, MergeIncomplete } from '../src/auth-aware-provider.js';
 import { createBifurcatedProvider } from '../src/bifurcated-provider.js';
 import { createTieredProvider } from '../src/tiered-provider.js';
 import { NotFound } from '../src/not-found.js';
@@ -428,11 +428,98 @@ describe('what a merge leaves out is merged later, and nothing else is taken for
       const { errors, account } = signIn(local, provider);
       await account.getList({});
       expect(errors).toHaveLength(1);
-      expect((await provider.getOne('a')).name).toBe('account'); // not the new title over the old body
+      expect((await provider.getOne('a')).updatedAt).toBe(p('a', '').updatedAt); // not yet the edit of the device
       isBroken = false;
       await account.refresh();
       expect([(await provider.getOne('a')).name, await provider.getContent!('a', 'body')], String(status)).toEqual(['device', 'new']);
     }
+  });
+
+  /** A device and an account that store the body apart, and whether the account's stores fail. */
+  const apart = (items: any[] = [], contents: any[] = []) => {
+    const down = { content: false, metadata: undefined as unknown, undo: false };
+    const contentProvider = createInMemoryProvider<any>(contents);
+    const metadataProvider = createInMemoryProvider<any>(items);
+    const failing = (base: DataProvider<any>, error: (name: string, args: any[]) => unknown) =>
+      Object.fromEntries(Object.entries(base).map(([k, f]) => [k, ['create', 'update', 'upsert', 'delete'].includes(k) ? async (...args: any[]) => { const e = error(k, args); if (e) throw e; return (f as any)(...args); } : f])) as unknown as DataProvider<any>;
+    const provider = createBifurcatedProvider<any>({
+      metadataProvider: failing(metadataProvider, (name, [, data]) => (name === 'delete' ? down.undo && refusal() : name === 'update' && down.metadata && data ? down.metadata : undefined)),
+      contentProvider: failing(contentProvider, () => down.content && refusal()),
+      contentFields: ['body'],
+    });
+    return { provider, down };
+  };
+
+  it('content of a new record that was lost half-way, also its undo, is sent the next time', async () => {
+    const { provider: local } = apart([p('a', 'A'), p('b', 'B')], [{ id: 'a', body: 'mine' }]);
+    const { provider, down } = apart();
+    down.content = down.undo = true;
+    const { errors, account } = signIn(local, provider);
+    await account.getList({});
+    expect(errors).toMatchObject([{ failed: [{ id: 'a' }] }]);
+    expect((await provider.getOne('a')).name).toBe('A'); // the row is there, its content not
+    down.content = down.undo = false;
+    await account.getList({});
+    expect(await provider.getContent!('a', 'body')).toBe('mine');
+    // One that is whole is only asked about, and one whose content the account changed later stays.
+    const asked: string[] = [];
+    const spy: DataProvider<any> = { ...local, getContent: (id, field) => { asked.push(id); return local.getContent!(id, field); } };
+    expect((await mergeByUpdatedAt<any>()((await local.getList({})).data, provider, spy)).written).toEqual([]);
+    expect(asked).toEqual([]);
+    await provider.update('a', { updatedAt: '2030-01-01T00:00:00Z' });
+    await provider.setContent!('a', 'body', 'theirs');
+    expect((await mergeByUpdatedAt<any>()((await local.getList({})).data, provider, local)).written).toEqual([]);
+    expect(await provider.getContent!('a', 'body')).toBe('theirs');
+  });
+
+  it('a record whose fields the account refuses leaves its content as it is', async () => {
+    const { provider: local } = apart([p('a', 'device', '2030-01-01T00:00:00Z')], [{ id: 'a', body: 'device' }]);
+    const { provider, down } = apart([p('a', 'account')], [{ id: 'a', body: 'account' }]);
+    down.metadata = refusal(422);
+    const { errors, account } = signIn(local, provider);
+    await account.getList({});
+    expect(errors).toMatchObject([{ failed: [{ id: 'a', isRefused: true }] }]);
+    expect(await provider.getContent!('a', 'body')).toBe('account');
+  });
+
+  it('an account that stores a record in one piece is written in one call, also one with content', async () => {
+    const { provider: local } = apart([p('a', 'device', '2030-01-01T00:00:00Z')], [{ id: 'a', body: 'device' }]);
+    const base = createInMemoryProvider<any>([{ ...p('a', 'account'), old: 1 }]);
+    const calls: string[] = [];
+    const provider: DataProvider<any> = { ...base, update: async (id, x) => { calls.push('update'); return base.update(id, x); }, upsert: async (x) => { calls.push('upsert'); return base.upsert!(x); } };
+    await mergeByUpdatedAt<any>()((await local.getList({})).data, provider, local);
+    expect(calls).toEqual(['upsert']);
+    expect(await base.getOne('a')).toEqual({ ...p('a', 'device', '2030-01-01T00:00:00Z'), body: 'device' });
+  });
+
+  it('slow failures and refusals at the front do not keep the others out', async () => {
+    for (const [status, ms, bad] of [[504, 11_000, 1], [422, 60, 200], [undefined, 4000, 5]] as const) {
+      vi.useFakeTimers({ toFake: ['Date'], now: 0 });
+      const base = createInMemoryProvider<any>([]);
+      const provider: DataProvider<any> = { ...base, upsert: async (x) => { if (x.name !== 'bad') return base.upsert!(x); vi.setSystemTime(Date.now() + ms); throw refusal(status); } };
+      const { account } = signIn(createInMemoryProvider<any>([...Array.from({ length: bad }, (_, n) => p(`x${n}`, 'bad')), p('good', 'good')]), provider);
+      for (let n = 0; n < 4; n++) {
+        await account.getList({});
+        vi.setSystemTime(Date.now() + 600_000);
+      }
+      expect(await ids(base), String(status)).toEqual(['good']);
+      vi.useRealTimers();
+    }
+  });
+
+  it('an account that cannot say what it can do yet is merged into all the same', async () => {
+    const base = createInMemoryProvider<any>([]);
+    await mergeByUpdatedAt<any>()([p('a', 'A')], { ...base, getCapabilities: () => { throw new Error('not connected'); } });
+    expect(await ids(base)).toEqual(['a']);
+  });
+
+  it("a merge of one's own that leaves records out without a word is run again", async () => {
+    const seen: string[][] = [];
+    const merge = async (records: any[]) => { seen.push(records.map((x) => x.id)); throw new MergeIncomplete({ written: [records[0].id], kept: [] }, []); };
+    const { account } = signIn(createInMemoryProvider<any>([p('a', 'A'), p('b', 'B')]), createInMemoryProvider<any>([]), { merge });
+    await account.getList({});
+    await account.getList({});
+    expect(seen).toEqual([['a', 'b'], ['b']]);
   });
 
   it("a merge of one's own, in parts or under other ids: only what it says was merged is", async () => {
@@ -492,7 +579,8 @@ describe('what a merge leaves out is merged later, and nothing else is taken for
     const account: DataProvider<any> = { ...createInMemoryProvider<any>([]), upsert: async () => { writes += 1; vi.setSystemTime(Date.now() + 4000); throw new TypeError('timeout'); } };
     const error = await mergeByUpdatedAt<any>()(Array.from({ length: 30 }, (_, n) => p(`r${n}`, 'R')), account).catch((e) => e);
     expect(writes).toBe(3);
-    expect(error.failed.map((f: any) => f.id)).toEqual(Array.from({ length: 30 }, (_, n) => `r${n}`));
+    expect(error.failed.map((f: any) => f.id)).toEqual(['r0', 'r1', 'r2']);
+    expect(error.message).toContain('27 more were not tried yet');
   });
 
   it("the device's own failure to read content stops no other record", async () => {
@@ -523,7 +611,7 @@ describe('what a merge leaves out is merged later, and nothing else is taken for
     const first = account.getList({});
     await new Promise((r) => setTimeout(r, 1));
     await Promise.all([first, account.refresh()]);
-    expect(calls).toEqual(['x', 'n']);
+    expect(calls).toEqual(['n', 'x']); // each once; the one that failed before goes last
     expect(errors).toHaveLength(1);
   });
 
