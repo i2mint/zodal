@@ -530,6 +530,7 @@ describe('secrets in header pairs, a Map or a Headers', () => {
     ['one pair', z.tuple([z.string(), z.string()]), ['Authorization', S]],
     ['a Map', z.map(z.string(), z.string()), new Map([['Accept', 'json'], ['Authorization', S]])],
     ['a Headers', z.instanceof(Headers), new Headers({ Accept: 'json', Authorization: S })],
+    ['an object with no prototype', z.any(), Object.assign(Object.create(null), { Authorization: S })],
     ['a Map of records', z.map(z.string(), z.record(z.string(), z.string())), new Map([['eu', { Authorization: S }]])],
   ];
   it.each(shapes)('%s: no error shows one, at creation or later', async (_, headers, value) => {
@@ -542,6 +543,24 @@ describe('secrets in header pairs, a Map or a Headers', () => {
     );
     const late = await rejectionOf(provider.getList({}));
     expect(late.message).toBe('401 for [secret] at json');
+  });
+
+  it('an option marked as secret is hidden whole, whatever holds it', async () => {
+    const { password } = new URL('https://me:s3cret-pw@host/x');
+    const held: [unknown, string][] = [
+      [new Headers({ 'X-Foo': 'opaque-value' }), 'opaque-value'],
+      [new URLSearchParams({ q: 'opaque-value' }), 'opaque-value'],
+      [new URL('https://me:s3cret-pw@host/x'), 'https://me:s3cret-pw@host/x'],
+      [new URL('https://me:s3cret-pw@host/x'), password],
+    ];
+    for (const [value, text] of held) {
+      const marked = withOptions('marked', z.object({ how: z.any().meta({ sensitivity: 'secret' }) }), {
+        capabilities: undefined,
+        create: () => ({ ...createInMemoryProvider([]), getList: async () => { throw new Error(`401 for ${text}`); } }) as never,
+      });
+      const provider = await createFromDescriptor(marked, { how: value });
+      expect((await rejectionOf(provider.getList({}))).message).toBe('401 for [secret]');
+    }
   });
 
   it('a pair that names no secret hides nothing', async () => {

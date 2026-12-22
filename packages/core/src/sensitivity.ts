@@ -222,6 +222,15 @@ export function secretValues(value: unknown, paths: readonly SecretPath[]): stri
   return [...found].filter((s) => s.length > 0);
 }
 
+/** The values in an object, those that a `Map`, a `Headers`, a `URLSearchParams` or a `URL` keeps to itself included. */
+function contentsOf(node: object): unknown[] {
+  if (node instanceof Map) return [...node.keys(), ...node.values()];
+  if (typeof Headers === 'function' && node instanceof Headers) return [...node.values()];
+  if (typeof URLSearchParams === 'function' && node instanceof URLSearchParams) return [...node.values()];
+  if (typeof URL === 'function' && node instanceof URL) return [node.href, node.password];
+  return [...childrenOf(node)];
+}
+
 function collectPrimitives(node: unknown, into: Set<string>, depth: number, seen: WeakSet<object>): void {
   if (depth > MAX_DEPTH) return;
   if (typeof node === 'string' || typeof node === 'number' || typeof node === 'bigint') {
@@ -231,8 +240,7 @@ function collectPrimitives(node: unknown, into: Set<string>, depth: number, seen
   if (node && typeof node === 'object') {
     if (seen.has(node)) return;
     seen.add(node);
-    const kids = node instanceof Map ? [...node.keys(), ...node.values()] : childrenOf(node);
-    for (const v of kids) collectPrimitives(v, into, depth + 1, seen);
+    for (const v of contentsOf(node)) collectPrimitives(v, into, depth + 1, seen);
   }
 }
 

@@ -412,7 +412,7 @@ function namedEntries(value: object): [unknown, unknown][] {
 function* secretNamedValues(value: unknown, plainOnly: boolean, depth = 0, seen = new WeakSet<object>()): Generator<unknown> {
   if (value === null || typeof value !== 'object' || depth > 32 || seen.has(value)) return;
   seen.add(value);
-  const isPlain = Array.isArray(value) || value instanceof Map || Object.getPrototypeOf(value) === Object.prototype
+  const isPlain = Array.isArray(value) || value instanceof Map || [Object.prototype, null].includes(Object.getPrototypeOf(value))
     || (typeof Headers === 'function' && value instanceof Headers);
   if (plainOnly && !isPlain) return;
   for (const [k, v] of namedEntries(value)) {
