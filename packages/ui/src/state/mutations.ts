@@ -15,7 +15,7 @@
  *
  * - **The list shown is the provider's list with the open mutations applied to it**, in call order
  *   (`local-changes.ts`). A mutation that fails or is undone is left out; the others stay as they
- *   are. A refetch keeps them visible: `overlay(items)`, as `createZustandStoreSlice`'s `fetchData` does.
+ *   are. A refetch keeps them visible (`startRead`, as `createZustandStoreSlice`'s `fetchData` does, or `overlay`).
  * - **A mutation is asked of an item, not of an id**. One asked of the row of an open create goes to
  *   the item that create stores, under whatever id the provider gives it. When the create is
  *   refused or undone it is not sent: another item may have that id.
@@ -129,6 +129,19 @@ let seq = 0;
 const defaultNewId = (): string =>
   typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID() : `tmp-${Date.now().toString(36)}-${++seq}`;
 
+/** Do each step, also when one before it throws (a listener of the host may): then the first error is thrown. */
+function all(...steps: (() => unknown)[]): void {
+  const errors: unknown[] = [];
+  for (const step of steps) {
+    try {
+      step();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) throw errors[0];
+}
+
 /** The names a host gives items (the keys of a selection), which may differ from the provider's ids. */
 export interface ItemKeys<T> {
   /** The key of an item, at its place in the list (-1: not shown); none when it has no key of its own there. */
@@ -241,7 +254,6 @@ export function createMutations<T extends Record<string, any>>(
     const items = listNow();
     changes.shown(items);
     set((s) => ({ items, totalCount: Math.max(0, s.totalCount + items.length - s.items.length) }));
-    changes.shown(get().items); // a store may keep a copy
   };
 
   /** What a mutation asked of `id` is asked of. */
@@ -338,30 +350,37 @@ export function createMutations<T extends Record<string, any>>(
     };
 
     const fail = (error: unknown) => {
-      takeBack();
-      setPending(mutation('failed', error), id);
-      // What was asked of the item is not sent: its turn comes now, and says so.
-      for (const other of askedOfIt()) other.window?.end(true);
-      feedback({
+      const failed = () => feedback({
         kind: 'failed',
         mutation: mutation('failed', error),
         error,
         retry: async () => {
           settle(id);
-          await run(spec, mode === 'undoable' ? 'optimistic' : mode);
+          // Stored since, by another retry: this one makes another item.
+          const again = kind === 'create' && target.storedId !== undefined ? { ...spec, target: changes.newTarget(target.id) } : spec;
+          await run(again, mode === 'undoable' ? 'optimistic' : mode);
         },
       });
+      all(
+        takeBack,
+        () => setPending(mutation('failed', error), id),
+        // What was asked of the item is not sent: its turn comes now, and says so.
+        () => askedOfIt().forEach((other) => other.window?.end(true)),
+        failed,
+      );
     };
     /** Show what the provider answered, and move what is known of the item to the id it was stored with. */
     const answered = (item: T | undefined) => {
-      show(() => changes.answered(self, item));
-      if (kind === 'create' && idNow(target) !== target.id) {
+      const before = idNow(target);
+      const rekey = () => {
+        const to = idNow(target);
+        if (to === before) return;
         if (spec.isNamedHere) renamed.set(target.id, target);
         // One queue still, whichever id a mutation is asked under.
-        const queue = chains.get(target.id);
-        if (queue) follow(idNow(target), Promise.all([queue, chains.get(idNow(target))]));
-      }
-      if (kind === 'create') moveKey(item);
+        const queue = chains.get(before);
+        if (queue) follow(to, Promise.all([queue, chains.get(to)]));
+      };
+      all(() => show(() => changes.answered(self, item)), rekey, () => kind === 'create' && moveKey(item));
     };
     /** The host's name for the item just created, and what is pending on it, follow it to the id it was stored with. */
     const moveKey = (item: T | undefined) => {
@@ -413,23 +432,19 @@ export function createMutations<T extends Record<string, any>>(
         throw error;
       }
       const item = r && typeof r === 'object' ? r : undefined;
-      try {
-        answered(item);
-        if (spec.item) {
+      // It is stored, also when a listener of the host throws while it is shown.
+      all(
+        () => answered(item),
+        () => {
+          if (!spec.item) return;
           const { key } = spec.item;
           // A create may have made a row with this key since: a tick made on it is the new item's.
           const isNew = running().some((other) => madeKeys.get(other.target) === key && other.isOthers?.(key) === false);
-          if (!isNew) forget(key);
-          deletedKeys.push(key);
-        }
-      } finally {
-        // It is stored, also when a listener of the host throws while it is shown.
-        try {
-          settle(id);
-        } finally {
-          feedback({ kind: 'committed', mutation: mutation('pending') });
-        }
-      }
+          all(() => !isNew && forget(key), () => deletedKeys.push(key));
+        },
+        () => settle(id),
+        () => feedback({ kind: 'committed', mutation: mutation('pending') }),
+      );
       return r as T | undefined;
     };
 

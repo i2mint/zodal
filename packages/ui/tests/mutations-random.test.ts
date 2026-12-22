@@ -105,6 +105,8 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
   const ticked = new Set<string>();
   /** The tokens of the items whose create has not been answered. */
   const unanswered = new Set<string>();
+  /** The tokens of the items whose create was undone. */
+  const undone = new Set<string>();
   let ids = 0;
   let state: any;
   const slice = createZustandStoreSlice<Row>(collection, provider, {
@@ -168,7 +170,9 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
     undo() {
       if (!scheduled.length) return;
       const [f] = scheduled.splice(Math.floor(random() * scheduled.length), 1);
-      story.push(`undo ${f!.mutation.kind} ${f!.mutation.itemId}: ${f!.undo()}`);
+      const isUndone = f!.undo();
+      story.push(`undo ${f!.mutation.kind} ${f!.mutation.itemId}: ${isUndone}`);
+      if (isUndone && f!.mutation.kind === 'create') undone.add(held.get(f!.mutation.itemId) ?? '');
     },
     flush() {
       story.push('flush');
@@ -200,6 +204,31 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
       state.replaceItems(order);
       expect(state.items.map((x: Row) => x.token), fails('the order')).toEqual(order.map((x: Row) => x.token));
     },
+    /** The host hides some rows, something else happens, and it shows them again as they were. */
+    hide() {
+      if (givesIds) return; // a new item may have the id of a hidden one: this host tells rows apart by id
+      const before = [...state.items] as Row[];
+      const hidden = before.filter(() => random() < 0.4);
+      story.push(`hide ${hidden.map((x) => x.id)}`);
+      state.replaceItems(before.filter((x) => !hidden.includes(x)));
+      if (random() < 0.5) steps.update!();
+      else {
+        steps.undo!();
+        isCounted = false;
+      }
+      const now = new Map((state.items as Row[]).map((x) => [x.id, x]));
+      const back = before.flatMap((x) => now.get(x.id) ?? (hidden.includes(x) ? [x] : []));
+      const others = (state.items as Row[]).filter((x) => !before.some((y) => y.id === x.id));
+      story.push('show');
+      state.replaceItems([...back, ...others]);
+      // What the host shows again of a change taken back meanwhile goes with the next mutation.
+      const row = (state.items as Row[]).find((x) => now.has(x.id));
+      if (!row) return void state.replaceItems(back.filter((x) => !undone.has(x.token)));
+      const value = `u${++count}`;
+      askedOf.set(value, row.token);
+      story.push(`update ${row.id} (${row.token}) ${value}`);
+      void state.updateItem(row.id, { tag: value }, { mode: 'optimistic' }).catch(() => {});
+    },
     /** The host hands the list back, copied. */
     copy() {
       story.push('copy');
@@ -215,7 +244,9 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
       if (!ticked.delete(row.token)) ticked.add(row.token);
     },
   };
-  const names = ['create', 'create', 'update', 'update', 'update', 'delete', 'delete', 'undo', 'undo', 'flush', 'answer', 'answer', 'answer', 'answer', 'retry', 'fetch', 'copy', 'sort', 'tick'];
+  /** A row that came or went while the host hid it is not in its count. */
+  let isCounted = true;
+  const names = ['create', 'create', 'update', 'update', 'update', 'delete', 'delete', 'undo', 'undo', 'flush', 'answer', 'answer', 'answer', 'answer', 'retry', 'fetch', 'copy', 'sort', 'hide', 'tick'];
   const fails = (what: string) => `seed ${seed} ${JSON.stringify({ assignsIds, reusesIds, givesIds, pageSize })}: ${what}\n${story.join('\n')}`;
   const check = () => {
     expect(wrong, fails('a change reached another item')).toEqual([]);
@@ -230,7 +261,7 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
     check();
     // Rows may come and go; those that stay keep their order, unless the list is read again or sorted.
     const after: string[] = state.items.map((x: Row) => x.token);
-    const isRead = name === 'sort' || (name === 'answer' && story.at(-1)?.startsWith('answer list'));
+    const isRead = name === 'sort' || name === 'hide' || (name === 'answer' && story.at(-1)?.startsWith('answer list'));
     // An item read before its create is answered is there twice for that long: left out.
     const once = (x: string) => [before, after].every((list) => list.filter((y) => y === x).length === 1);
     if (!isRead) expect(after.filter(once), fails('the order')).toEqual(before.filter(once));
@@ -244,7 +275,7 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
     await tick();
     check();
   }
-  return { state, server, ticked, fails };
+  return { state, server, ticked, fails, isCounted };
 }
 
 const FIRST = Number(process.env.FIRST ?? 1);
@@ -256,7 +287,7 @@ describe('random runs (#242, #236, #239)', () => {
 
   it.each(cases)('the whole list: %o', async (options) => {
     for (let seed = FIRST; seed < FIRST + RUNS; seed++) {
-      const { state, server, ticked, fails } = await play(seed, options);
+      const { state, server, ticked, fails, isCounted } = await play(seed, options);
       const tokens = (rows: Iterable<Row>) => [...rows].map((x) => `${x.id}:${x.token}:${x.note}:${x.tag}`).sort();
       const [shown, there] = [tokens(state.items), tokens(server.values())];
       if (options.reusesIds) {
@@ -267,7 +298,7 @@ describe('random runs (#242, #236, #239)', () => {
       expect(shown, fails(`the list is not what the server has: ${shown.filter((x) => !there.includes(x))} / ${there.filter((x) => !shown.includes(x))}`)).toEqual(there);
       const byId = (rows: Iterable<Row>) => [...rows].sort((a, b) => (a.id < b.id ? -1 : 1));
       expect(byId(state.items), fails('the list is not what the server has')).toEqual(byId(server.values()));
-      expect(state.totalCount, fails('the count')).toBe(server.size);
+      if (isCounted) expect(state.totalCount, fails('the count')).toBe(server.size);
       if (options.givesIds || options.reusesIds) continue; // the host names items by id: one used again names the new item too
       const expected = [...server.values()].filter((x) => ticked.has(x.token)).map((x) => x.id);
       expect([...state.selection.ids].sort(), fails(`the selection; ticked: ${[...ticked]}`)).toEqual(expected.sort());
