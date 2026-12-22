@@ -21,3 +21,8 @@ def test_parity(case):
     result = apply_query(_FIXTURE['rows'], case['params'])
     assert [r['id'] for r in result['data']] == case['expected']['ids']
     assert result['total'] == case['expected']['total']
+
+
+@pytest.mark.parametrize('none', [None, False, 0, ''])
+def test_what_javascript_calls_falsy_is_no_filter(none):
+    assert apply_query([{'id': 'a'}], {'filter': none})['total'] == 1

@@ -8,7 +8,7 @@
 
 ## An unknown filter operator throws (behaviour change)
 
-**Change**: `filterToFunction` throws when it compiles a condition whose operator is not in `FILTER_OPERATORS`, naming the operator, the field and the known list (i2mint/zodal#197); before, such a condition matched every item. It affects the in-memory provider, every adapter that filters with it, and the Python evaluator (`ValueError`). Check a filter from outside (a link, a file, a newer version) with `FilterExpressionSchema.safeParse` before using it.
+**Change**: `filterToFunction` throws when it compiles a condition whose operator is not in `FILTER_OPERATORS`, naming the operator, the field and the known list (i2mint/zodal#197); before, such a condition matched every item. A condition with no `field` throws too, `{}` included: "no filter" is `undefined` (`None` in Python), not `{}`. It affects the in-memory provider, every adapter that filters with it, and the Python evaluator (`ValueError`). Check a filter from outside (a link, a file, a newer version) with `FilterExpressionSchema.safeParse` before using it.
 
 ## Dates in filters
 
@@ -84,7 +84,7 @@ Also since 0.2.1, `create` with an id that already exists rejects (it used to ad
 ## Secret handling: what is not covered
 
 **Issue**: `@zodal/core`'s secret detection (`sensitivity.ts` for names and values, `schema-secrets.ts` for schemas) and `@zodal/store`'s provider descriptors keep option values out of every display, log, share link, code export and error they produce (zodal#24, #27). Three limits remain:
-- **Field names are a heuristic.** `isSecretName` flags `apiKey`, `password`, `…Token` and friends and fails closed on unknown `…Key` names. A miss or a false alarm is fixed by `.meta({ sensitivity: 'secret' | 'public' })` on the field; add the case to `packages/core/tests/sensitivity.test.ts`. Since 0.3.0 it also flags `connectionString` and what holds a private key (`privateKeyPath`): a descriptor option or a `history` field with such a name and a default now throws at definition; mark it `'public'` if it is not a secret.
+- **Field names are a heuristic.** `isSecretName` flags `apiKey`, `password`, `…Token` and friends and fails closed on unknown `…Key` names. A miss or a false alarm is fixed by `.meta({ sensitivity: 'secret' | 'public' })` on the field; add the case to `packages/core/tests/sensitivity.test.ts`. Since 0.3.0 it also flags `connectionString` and what holds a private key (`privateKeyPath`): a descriptor option with such a name and a default, or a `history` field with such a name, now throws at definition; mark it `'public'` if it is not a secret.
 - **Description text is not scanned.** A secret pasted into `.describe('…')` or `.meta({ description })` ships with `toJSONSchema` and `toPrompt`. Never put a value in a description.
 - **Errors of a created provider** are scrubbed of the secret option values, raw, URL-encoded and form-encoded, when the options hold secrets. A value the adapter transforms another way (hashed, base64, truncated) before putting it in a message is not recognised: adapters keep option values out of their messages.
 

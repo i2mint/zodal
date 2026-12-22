@@ -12,7 +12,7 @@ describe('filterToFunction: an unknown operator (#197)', () => {
     }
     expect(() => filterToFunction({ field: 'n' } as never)).toThrow(/unknown operator 'undefined'/);
     expect(() => filterToFunction({ field: 'n', operator: 1n } as never)).toThrow(/unknown operator '1'/);
-    expect(() => filterToFunction({} as never)).toThrow(/not a filter condition/);
+    for (const none of [{}, [], { feild: 'n', operator: 'isNull' }, { operator: 'eq' }]) expect(() => filterToFunction(none as never)).toThrow(/not a filter condition/);
   });
 
   it('compiles every known operator', () => {

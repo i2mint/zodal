@@ -519,6 +519,27 @@
    }
   },
   {
+   "name": "a list is not a filter",
+   "params": {
+    "filter": []
+   },
+   "expected": {
+    "throws": "not a filter condition"
+   }
+  },
+  {
+   "name": "a condition with a misspelt field is not a filter",
+   "params": {
+    "filter": {
+     "feild": "tags",
+     "operator": "isNull"
+    }
+   },
+   "expected": {
+    "throws": "not a filter condition"
+   }
+  },
+  {
    "name": "and or",
    "params": {
     "filter": {

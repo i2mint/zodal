@@ -18,7 +18,8 @@ export type { SecretPath } from './value-paths.js';
 // How a key is judged (on its de-camelCased, separator-normalized words):
 // 1. A flag is never a secret: `withCredentials`, `useCookie`, `isPin`, `hasToken`.
 // 2. A private key is, whatever follows it (`privateKeyPath`: where it is, or often the key itself),
-//    except a word that only describes it (`privateKeyFormat`, `privateKeyAlgorithm`).
+//    except a word that only describes it (`privateKeyFormat`, `privateKeyAlgorithm`). So are named
+//    connection strings (.NET's `ConnectionStrings:Default`, `ConnectionStrings__Default`).
 // 3. Format suffixes are dropped first: `privateKeyPem`, `credentialsJson`, `authHeader`
 //    (unless the name with its suffix names a secret: `connectionString`).
 // 4. `...key` is secret unless a non-secret qualifier precedes it (sortKey,
@@ -57,16 +58,17 @@ const SECRET_ENDING = new RegExp(
     ].join('|') +
     ')$',
 );
-const PRIVATE_KEY = /(?:^| )private ?keys?(?! (?:format|algorithm|type|size|bits|length|encoding|count|enabled|label)$)(?: |$)/;
+const SECRET_WHATEVER_FOLLOWS =
+  /(?:^| )(?:private ?keys?|conn(?:ection)? ?strings)(?! (?:format|algorithm|type|size|bits|length|encoding|count|enabled|label)$)(?: |$)/;
 const SECRET_WHOLE = /^(?:pwd|key|pin|sas)$/;
 const TOKEN_COUNTS = /^tokens? (?:count|limit|budget|usage|used)$/;
 
-/** Split a dotted/snake/camelCase key into lowercased, space-separated words. */
+/** Split a dotted/snake/colon/camelCase key into lowercased, space-separated words. */
 function normalizeKey(key: string): string {
   return key
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
-    .replace(/[._\-/]+/g, ' ')
+    .replace(/[._\-/:]+/g, ' ')
     .toLowerCase();
 }
 
@@ -81,7 +83,7 @@ export function isSecretName(key: string): boolean {
   if (words.length === 0) return false;
   if (words.length > 1 && FLAG_PREFIX.has(words[0])) return false;
   let k = words.join(' ');
-  if (PRIVATE_KEY.test(k)) return true;
+  if (SECRET_WHATEVER_FOLLOWS.test(k)) return true;
   while (words.length > 1 && FORMAT_SUFFIX.has(words[words.length - 1])) {
     if (SECRET_ENDING.test(k)) return true;
     words = words.slice(0, -1);

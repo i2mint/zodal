@@ -21,6 +21,7 @@ Lower-casing follows each runtime's Unicode version, so a few recently added let
 
 import math
 import re
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cmp_to_key
@@ -253,17 +254,22 @@ FILTER_OPERATORS = (
 )  # fmt: skip
 
 
+_NOT_A_CONDITION = 'Not a filter condition ({field, operator, value}, or and / or / not)'
+
+
 def filter_to_function(expression):
     """Compile a zodal ``FilterExpression`` into a predicate over rows.
 
-    Raises ``ValueError``, when compiling, on an unknown operator: matching every row
-    would widen the filter without a word.
+    Raises ``ValueError``, when compiling, on an unknown operator or a condition with no
+    field (``{}`` included): matching every row would widen the filter without a word.
 
     >>> filter_to_function({'field': 'n', 'operator': 'gtx', 'value': 1})  # doctest: +ELLIPSIS
     Traceback (most recent call last):
       ...
     ValueError: Unknown operator 'gtx' on field 'n'; known operators: eq, ne, ...
     """
+    if not isinstance(expression, Mapping):
+        raise ValueError(_NOT_A_CONDITION)
     if 'and' in expression:
         parts = [filter_to_function(e) for e in expression['and']]
         return lambda row: all(p(row) for p in parts)
@@ -273,12 +279,10 @@ def filter_to_function(expression):
     if 'not' in expression:
         inner = filter_to_function(expression['not'])
         return lambda row: not inner(row)
-    if 'field' not in expression and 'operator' not in expression:
-        # ``{}`` too: "no filter" is ``None``, not an empty one that would match every row.
-        raise ValueError(
-            'Not a filter condition ({field, operator, value}, or and / or / not)'
-        )
     field, operator = expression.get('field'), expression.get('operator')
+    if not isinstance(field, str):
+        # ``{}`` too: "no filter" is ``None``, not an empty one that would match every row.
+        raise ValueError(_NOT_A_CONDITION)
     if operator not in FILTER_OPERATORS:
         raise ValueError(
             f'Unknown operator {operator!r} on field {field!r}; '
@@ -345,8 +349,9 @@ def apply_query(rows, params=None, *, search_fields=None, exclude_from_search=()
     """
     params = params or {}
     result = list(rows)
-    if params.get('filter') is not None:
-        result = list(filter(filter_to_function(params['filter']), result))
+    expression = params.get('filter')
+    if expression or isinstance(expression, (dict, list)):  # what JavaScript calls truthy
+        result = list(filter(filter_to_function(expression), result))
     if params.get('search'):
         result = [
             r

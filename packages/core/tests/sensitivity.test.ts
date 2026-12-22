@@ -159,7 +159,8 @@ describe('names a dependent could not rely on (#202)', () => {
   });
 
   it.each(['privateKeyPath', 'ssh.privateKeyPath', 'private_key_file', 'sshPrivateKey', 'privateKeys', 'PRIVATE_KEY_PASSPHRASE',
-    'connectionString', 'connection_string', 'dbConnectionString', 'CONNECTION_STRING', 'connectionStrings', 'ConnectionStrings', 'connStr', 'conn_string', 'jdbcUrl', 'connectionStringValue'])(
+    'connectionString', 'connection_string', 'dbConnectionString', 'CONNECTION_STRING', 'connectionStrings', 'ConnectionStrings', 'connStr', 'conn_string', 'jdbcUrl', 'connectionStringValue',
+    'ConnectionStrings:Default', 'ConnectionStrings__DefaultConnection', 'connectionStrings.default', 'Jwt:Key', 'Db:Password'])(
     '%s is secret', (k) => expect(isSecretName(k)).toBe(true));
   it.each(['hasPrivateKey', 'usePrivateKey', 'isPrivate', 'private', 'publicKeyPath', 'keyPath', 'connection', 'connectionData',
     'connectionName', 'queryString', 'maxTokens', 'tokenCount'])('%s is not', (k) => expect(isSecretName(k)).toBe(false));

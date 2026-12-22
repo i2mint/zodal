@@ -14,7 +14,8 @@ import { FILTER_OPERATORS, type FilterCondition, type FilterExpression } from '.
  *
  * Throws, when compiling, on an operator that is not one of {@link FILTER_OPERATORS} (a typo, or a
  * filter written by a newer version): it cannot say which items match, and matching every item
- * would widen the filter without a word.
+ * would widen the filter without a word. So does a condition with no `field`, `{}` included: "no
+ * filter" is `undefined`.
  */
 export function filterToFunction<T extends Record<string, any>>(
   filter: FilterExpression,
@@ -52,8 +53,8 @@ function evaluateCondition<T extends Record<string, any>>(
   condition: FilterCondition,
 ): (item: T) => boolean {
   const { field, operator, value } = condition;
-  if (field === undefined && operator === undefined) {
-    // `{}` too: "no filter" is no filter at all, not an empty one that would match every item.
+  if (typeof field !== 'string') {
+    // `{}` or a misspelt `field`. "No filter" is `undefined`, not an empty one that would match every item.
     throw new Error('filterToFunction: not a filter condition ({ field, operator, value }, or and / or / not)');
   }
   if (!(FILTER_OPERATORS as readonly unknown[]).includes(operator)) {
