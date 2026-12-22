@@ -112,6 +112,9 @@ describe('createTieredProvider', () => {
     await createTieredProvider({ cold, hot, isFresh: () => false }).getOne('s1');
     const unauthorized = createTieredProvider({ cold: failing(cold, httpError(401)), hot });
     await expect(unauthorized.getList({})).rejects.toThrow('401');
+    const noRoute = createTieredProvider({ cold: failing(cold, httpError(404)), hot, isFresh: () => false });
+    await expect(noRoute.getOne('s1')).rejects.toThrow('404');
+    expect((await hot.getOne('s1')).title).toBe('Song 1'); // a bare 404 may be a wrong route: the copy stays
     const gone = createTieredProvider({ cold: failing(cold, new NotFound('s1')), hot, isFresh: () => false });
     await expect(gone.getOne('s1')).rejects.toThrow('not found: s1');
     await expect(hot.getOne('s1')).rejects.toThrow();
@@ -130,6 +133,21 @@ describe('createTieredProvider', () => {
     const created = await tier.create({ id: 'n', title: 'New' });
     expect(await cold.getOne('n')).toEqual(created);
     expect(onCacheError).toHaveBeenCalled();
+  });
+
+  it('a cache that cannot be read is not an empty one: a write still replaces the copy it may hold', async () => {
+    const { cold, hot } = setup(songs(1));
+    const onCacheError = vi.fn();
+    let broken = false;
+    const flaky: DataProvider<Song> = { ...hot, getOne: (id) => (broken ? Promise.reject(new Error('IDB closed')) : hot.getOne(id)) };
+    const tier = createTieredProvider<Song>({ cold, hot: flaky, onCacheError });
+    await tier.getOne('s0');
+    broken = true;
+    await tier.update('s0', { title: 'New' });
+    expect(onCacheError).toHaveBeenCalledTimes(1);
+    expect((await tier.getOne('s0')).title).toBe('New'); // from the cold tier
+    broken = false;
+    expect((await tier.getOne('s0')).title).toBe('New');
   });
 
   it('writes through: created items are cached only after the cold tier accepts them', async () => {

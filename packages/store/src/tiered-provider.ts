@@ -183,18 +183,15 @@ export function createTieredProvider<T extends Record<string, any>>(
     return serial(job).catch(onCacheError);
   }
 
-  async function tryGet<V>(provider: DataProvider<V>, id: string): Promise<V | undefined> {
+  /** The cached copy, `undefined` when there is none. A failed read is reported, and is `'unknown'`. */
+  async function cachedCopy(id: string): Promise<{ item: T | undefined } | 'unknown'> {
     try {
-      return await provider.getOne(id);
-    } catch {
-      return undefined;
+      return { item: await hot.getOne(id) };
+    } catch (error) {
+      if (isNotFound(error)) return { item: undefined };
+      onCacheError(error);
+      return 'unknown';
     }
-  }
-
-  async function put<V extends Record<string, any>>(provider: DataProvider<V>, id: string, value: V) {
-    if (provider.upsert) await provider.upsert(value);
-    else if ((await tryGet(provider, id)) !== undefined) await provider.update(id, value);
-    else await provider.create(value);
   }
 
   /** Write many records in one operation when the provider can (`upsertMany`), else one by one. */
@@ -291,13 +288,14 @@ export function createTieredProvider<T extends Record<string, any>>(
     await putMany(hot, unique, idOf);
     if (!checkedIds) {
       const id = ids[0]!;
-      if ((await tryGet(hot, id)) === undefined) {
+      const copy = await cachedCopy(id);
+      if (copy !== 'unknown' && copy.item === undefined) {
         throw new Error(
           `zodal tiered provider: the hot tier does not find an item by its '${idField}' ` +
             `(${id}); give hot, cold and the tier the same idField`,
         );
       }
-      checkedIds = true;
+      checkedIds = copy !== 'unknown';
     }
     await enforceBudget();
   }
@@ -311,7 +309,11 @@ export function createTieredProvider<T extends Record<string, any>>(
   function refresh(items: T[]): Promise<void> {
     return cacheJob(async () => {
       const cachedOnes: T[] = [];
-      for (const item of items) if ((await tryGet(hot, idOf(item))) !== undefined) cachedOnes.push(item);
+      for (const item of items) {
+        const copy = await cachedCopy(idOf(item));
+        // Unknown: written too, for a copy left as it was would be served in place of the new item.
+        if (copy === 'unknown' || copy.item !== undefined) cachedOnes.push(item);
+      }
       await store(cachedOnes, { touchThem: false });
     });
   }
@@ -342,7 +344,8 @@ export function createTieredProvider<T extends Record<string, any>>(
 
     async getOne(id: string): Promise<T> {
       await ready;
-      const cachedItem = await tryGet(hot, id);
+      const copy = await cachedCopy(id);
+      const cachedItem = copy === 'unknown' ? undefined : copy.item;
       if (cachedItem !== undefined && isFresh(cachedItem)) {
         await cacheJob(() => touch(id));
         return cachedItem;

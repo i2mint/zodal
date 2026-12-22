@@ -76,6 +76,18 @@ describe('content write options through composites', () => {
     const working = createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider([{ id: '1' }]), contentProvider: content, contentFields: ['body'] });
     expect(await working.headContent!('2', 'body')).toBeNull();
   });
+  it('bifurcated headContent asks a store of bytes itself: its getOne may hide a failed read', async () => {
+    const setContent = { calls: 0 };
+    const blobs = {
+      ...createInMemoryBlobProvider([]),
+      getOne: async (id: string) => ({ id }), // as the http, fs, s3 and supabase ones answer whatever went wrong
+      headContent: () => Promise.reject(new Error('503')),
+      update: async () => (setContent.calls++, {}),
+    };
+    const p = createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider([{ id: '1' }]), contentProvider: blobs as never, contentFields: ['body'] });
+    await expect(p.setContent!('1', 'body', 'new', { ifAbsent: true })).rejects.toThrow('503');
+    expect(setContent.calls).toBe(0);
+  });
   it('content-only deletes and dispose drop content', async () => {
     const p = createInMemoryBlobProvider([]);
     await p.setContent('orphan', 'f', 'x');

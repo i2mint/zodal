@@ -86,6 +86,12 @@ describe('createViewStateStore', () => {
     expect(await createViewStateStore(grouped(), old, { key: 'things', migrate }).hydrate()).toMatchObject({ viewMode: 'grid', collapsedGroups: ['air'] });
     const gone = memory({ things: { id: 'things', viewMode: 'kanban' } });
     expect((await createViewStateStore(grouped(), gone, { key: 'things' }).hydrate()).viewMode).toBe('list');
+    const half = memory({ things: { id: 'things', viewMode: 'grid', sorting: null, savedViews: [{ id: 'v', name: 'V' }] } });
+    const view = createViewStateStore(grouped(), half, { key: 'things' });
+    await view.hydrate();
+    view.set({ globalFilter: 'x' });
+    await flush();
+    expect(half.rows.get('things')).toMatchObject({ viewMode: 'grid', sorting: [], savedViews: [{ id: 'v', name: 'V' }] }); // one bad field costs that field
     const bad = memory({ things: { id: 'things', collapsedGroups: 'nope' } });
     expect(await createViewStateStore(grouped(), bad, { key: 'things' }).hydrate()).toMatchObject({ viewMode: 'list', collapsedGroups: [] });
   });

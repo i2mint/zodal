@@ -96,7 +96,7 @@ import { createViewStateStore } from '@zodal/ui';
 import { createLocalStorageProvider } from '@zodal/store-localstorage';
 
 const view = createViewStateStore(products, createLocalStorageProvider({ storageKey: 'app.views', idField: 'id' }), { key: 'products' });
-await view.hydrate({ groups: categoryIds }); // the stored choices, or the collection's defaults
+await view.hydrate({ groups: categoryIds }); // the stored choices, or the collection's defaults; rejects when the store cannot be read (call it again)
 view.set({ viewMode: 'grid' });              // written through
 view.toggleGroup('archived');
 const off = view.subscribe((state) => render(state));

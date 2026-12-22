@@ -316,6 +316,10 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
       if (!contentSet.has(field)) {
         throw new Error(`Field '${field}' is not a content field. Content fields: ${contentFields.join(', ')}`);
       }
+      // A store of bytes may answer `getOne` without reading them, and with no word of a failure.
+      if (contentProvider.headContent) {
+        return (await contentProvider.headContent(id, field)) === null ? null : await toContentRef(id, field);
+      }
       let item: Record<string, any>;
       try {
         item = (await contentProvider.getOne(id)) as Record<string, any>;

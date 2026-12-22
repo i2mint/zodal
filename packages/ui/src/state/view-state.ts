@@ -271,7 +271,7 @@ export function createViewStateStore(
         .then(
           (raw) => {
             try {
-              return offered(parseStored(migrate(raw), key));
+              return offered(parseStored(migrate(raw), defaultViewState(collection, { key, groups })));
             } catch {
               return defaultViewState(collection, { key, groups });
             }
@@ -357,12 +357,19 @@ export function createViewStateStore(
 }
 
 /** Parse a stored record, dropping only the saved views that do not parse (not the whole record). */
-function parseStored(raw: unknown, key: string): ViewState {
-  const record = { ...(raw as object), id: key } as { savedViews?: unknown };
+function parseStored(raw: unknown, defaults: ViewState): ViewState {
+  const record = { ...(raw as object), id: defaults.id } as { savedViews?: unknown };
   const savedViews = Array.isArray(record.savedViews)
     ? record.savedViews.filter((v) => SavedViewSchema.safeParse(v).success)
     : record.savedViews;
-  return ViewStateSchema.parse({ ...record, savedViews });
+  const whole = ViewStateSchema.safeParse({ ...record, savedViews });
+  if (whole.success) return whole.data;
+  // One field that does not parse takes its default, not the others with it (the saved views above all).
+  const fields = Object.entries(ViewStateSchema.shape).flatMap(([name, schema]) => {
+    const field = schema.safeParse(({ ...record, savedViews } as Record<string, unknown>)[name]);
+    return field.success && field.data !== undefined ? [[name, field.data]] : [];
+  });
+  return ViewStateSchema.parse({ ...defaults, ...Object.fromEntries(fields) });
 }
 
 /** The view fields of a state or a saved view: what a saved view snapshots. */
