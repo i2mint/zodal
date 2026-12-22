@@ -58,6 +58,27 @@ swipeActions(scheme, [], 'trailing').map(a => a.name);  // ['More', 'Done', 'Arc
 
 The gesture is a pure state machine (`swipeStart`, `swipeMove`, `swipeEnd`, `DEFAULT_SWIPE_SETTINGS`): a renderer feeds it pointer positions and draws the offset it returns. `@zodal/ui-vanilla` has the DOM renderer. Swipe is a shortcut: a renderer must also give every row a visible menu. Decision and research: [ADR 0003](https://github.com/i2mint/zodal/blob/main/docs/adr/0003-labelled-rows-and-swipe-actions.md).
 
+## A month of dated items: `monthGrid` in `@zodal/ui/logic`
+
+Lays out items with a start and an optional end in the week rows of a month, as plain data for any renderer. No date library: a day is a `YYYY-MM-DD` string, ends are inclusive.
+
+```typescript
+import { dayOf, monthGrid, monthLabel, weekdayLabels } from '@zodal/ui/logic';
+
+const grid = monthGrid(events, {
+  month: '2026-12',
+  datesOf: (e) => ({ start: e.from, end: e.to, approximate: e.tentative }),
+  maxDays: 60, // leave out what lasts longer
+});
+monthLabel(grid.month, 'en-US');  // 'December 2026'
+weekdayLabels('en-US');           // ['Mon', 'Tue', ...]
+grid.weeks[0].bars;               // { item, start, end, approximate, lane, column, span, continuesBefore, continuesAfter }
+grid.weeks[0].days[2].hidden;     // { item, start, end, approximate } of each item behind that day's "+n" (more than maxLanes, 3 by default)
+grid.leftOut;                     // of all items, those `undated` or `invalid`; of these weeks', those too `long`: say so beside the grid
+```
+
+For a timestamp or a `Date`, `dayOf(value, timeZone)` gives its day, and `undefined` for what is no date (such an item is then `undated`; pass a text as it is to have it reported as `invalid`). Draw an `approximate` bar so that it differs by more than its colour.
+
 ## What's Inside
 
 - **Generators** -- `toColumnDefs()`, `toFormConfig()`, `toFilterConfig()` (headless, framework-agnostic)
