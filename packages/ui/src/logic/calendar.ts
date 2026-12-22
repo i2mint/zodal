@@ -231,8 +231,8 @@ export function datesFrom(fields: DateFields, { timeZone }: { timeZone?: string 
   const read = (item: unknown, field: string | null | undefined): Day | null => {
     const value = field ? (item as Record<string, unknown> | null | undefined)?.[field] : undefined;
     if (value === undefined || value === null || value === '' || value === false) return null;
-    const readable = value instanceof Date || typeof value === 'number' || typeof value === 'string';
-    return (readable ? dayOf(value, timeZone) : undefined) ?? String(value);
+    if (value instanceof Date || typeof value === 'number' || typeof value === 'string') return dayOf(value, timeZone) ?? String(value);
+    return Object.prototype.toString.call(value); // never a day: `String(['2026-12-24'])` would be one
   };
   return (item) => ({
     start: read(item, fields.start),

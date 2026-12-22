@@ -412,7 +412,8 @@ describe('calendar (#192)', () => {
   it('says what is wrong with a declaration', () => {
     expect(() => toViewConfig(make(undefined), 'calendar')).toThrow(/declare affordances.calendar or pass/);
     expect(() => toViewConfig(make({ start: 'form' }), 'calendar')).toThrow(/calendar.start field 'form' is not a field/);
-    expect(() => toViewConfig(make({ start: 'isGuess' }), 'calendar')).toThrow(/holds no date/);
+    for (const start of ['isGuess', 'kind']) expect(() => toViewConfig(make({ start }), 'calendar')).toThrow(/holds no date/);
+    expect(() => toViewConfig(make({ start: 'toString' }), 'calendar')).toThrow(/is not a field/);
     expect(() => toViewConfig(make({ start: 'from', approximate: 'place' }), 'calendar')).toThrow(/holds no yes or no/);
   });
 

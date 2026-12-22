@@ -233,9 +233,9 @@ describe('datesFrom', () => {
     const datesOf = datesFrom({ start: 'from', end: 'to', approximate: 'guess' }, { timeZone: 'UTC' });
     expect(datesOf({ from: '2026-12-24', to: new Date('2026-12-26T23:30:00Z'), guess: true })).toEqual({ start: '2026-12-24', end: '2026-12-26', approximate: true });
     expect(datesFrom({ start: 'at' }, { timeZone: 'Asia/Tokyo' })({ at: '2026-12-24T20:00:00Z' })).toEqual({ start: '2026-12-25', end: null, approximate: false });
-    const items = [{ from: null }, { from: '' }, { from: 'soon' }, {}, { from: '2026-12-30', to: false, guess: 'no' }, { from: false }, { from: true }, { from: 5n }, { from: {} }];
+    const items = [{ from: null }, { from: '' }, { from: 'soon' }, {}, { from: '2026-12-30', to: false, guess: 'no' }, { from: false }, { from: true }, { from: 5n }, { from: Object.create(null) }, { from: ['2026-12-24'] }];
     const { leftOut, weeks } = monthGrid(items, { month: '2026-12', datesOf });
-    expect(leftOut).toMatchObject({ undated: [items[0], items[1], items[3], items[5]], invalid: [items[2], items[6], items[7], items[8]] });
+    expect(leftOut).toMatchObject({ undated: [items[0], items[1], items[3], items[5]], invalid: [items[2], items[6], items[7], items[8], items[9]] });
     expect(weeks.flatMap((w) => w.bars).map((b) => [b.start, b.approximate])).toEqual([['2026-12-30', false]]);
   });
 });

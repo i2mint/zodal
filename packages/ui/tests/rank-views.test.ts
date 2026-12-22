@@ -116,7 +116,13 @@ describe('rankViews', () => {
         [{ startsOn: day, endsOn: day.optional() }, { start: 'startsOn', end: 'endsOn' }],
         [{ until: z.date(), from: z.date() }, { start: 'from', end: 'until' }],
         [{ endedAt: day, startedAt: day }, { start: 'startedAt', end: 'endedAt' }],
-        [{ registrationStart: day, registrationEndsOn: day, startsOn: day, endDate: day }, { start: 'registrationStart', end: 'registrationEndsOn' }],
+        [{ registrationStart: day, registrationEndsOn: day, startsOn: day, endDate: day }, { start: 'startsOn', end: 'endDate' }],
+        [{ registrationStart: day, registrationEndsOn: day, startsOn: day }, { start: 'startsOn' }],
+        [{ registrationStart: day, eventEnd: day, eventStart: day }, { start: 'eventStart', end: 'eventEnd' }],
+        [{ completedAt: day, startDate: day, endDate: day }, { start: 'startDate', end: 'endDate' }],
+        [{ completedAt: day, startedAt: day }, { start: 'startedAt', end: 'completedAt' }],
+        [{ startedAt: day, finishedAt: day }, { start: 'startedAt', end: 'finishedAt' }],
+        [{ UTCEndTime: day, UTCStart: day }, { start: 'UTCStart', end: 'UTCEndTime' }],
         [{ registrationStart: day, startsOn: day, endDate: day }, { start: 'startsOn', end: 'endDate' }],
         [{ registrationEnd: day, startsOn: day }, { start: 'startsOn' }],
         [{ end1: day, start1: day }, { start: 'start1', end: 'end1' }],
@@ -135,19 +141,22 @@ describe('rankViews', () => {
 
     it('is a fallback over a date that may mean something else', () => {
       const day = z.iso.date();
-      const shapes: z.ZodRawShape[] = [{ createdAt: z.date(), dueDate: z.iso.datetime() }, { endDate: day, addedAt: day, creationDate: day, lastLoginAt: day, dueDate: day }];
+      const shapes: z.ZodRawShape[] = [{ createdAt: z.date(), dueDate: z.iso.datetime() }, { endDate: day, addedAt: day, creationDate: day, lastLoginAt: day, lastUpdate: day, modificationDate: day, completedAt: day, dueDate: day }];
       for (const shape of shapes) {
         const { found } = calendar(shape);
         expect(found).toMatchObject({ applicable: true, score: VIEW_FIT.fallback, gaps: [{ code: 'dateField', blocking: false }] });
         expect(found.options).toEqual({ dates: { start: 'dueDate' } });
       }
       expect(calendar({ trashedOn: day, day }, { trash: { field: 'trashedOn' } }).found.options).toEqual({ dates: { start: 'day' } });
+      expect(calendar({ trialStart: day }).found).toMatchObject({ score: VIEW_FIT.fallback, options: { dates: { start: 'trialStart' } } });
       const unreadable = defineCollection(z.object({ ...base, day }), { fields: { day: { readable: false } } } as never);
       expect(row(rankViews(unreadable), 'calendar').applicable).toBe(false);
     });
 
     it('is blocked with no date to place items by, and when the declaration is wrong', () => {
       expect(calendar({ createdAt: z.date(), note: z.string() }).found).toMatchObject({ applicable: false, gaps: [{ code: 'dateField', blocking: true }] });
+      const itself: z.ZodType = z.lazy(() => z.union([z.date(), itself]));
+      for (const startsOn of [z.union([z.null(), z.undefined()]), itself, z.union([z.date(), z.number()])]) expect(calendar({ startsOn }).found.applicable).toBe(false);
       const { found } = calendar({ day: z.iso.date() }, { calendar: { start: 'dya' } });
       expect(found.applicable).toBe(false);
       expect(found.gaps[0].reason).toContain("'dya' is not a field");

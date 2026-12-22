@@ -458,7 +458,9 @@ const kanbanTester: ViewTester = (collection) => {
 /** Dates of the record, not of what it is about. */
 const RECORD_DATE = /(^|_)(created|creation|added|updated?|modified|modification|deleted|archived|synced|imported|indexed|seen|accessed|viewed|login)(_|$)/;
 const START_DATE = /(^|_)(starts?|started|begins?|began|from)(_|$)/;
-const END_DATE = /(^|_)(ends?|ended|finish|finishes|finished|completed|until|to|through)(_|$)/;
+const END_DATE = /(^|_)(ends?|ended|finish|finishes|finished|until|to|through)(_|$)/;
+/** Says when an item was done, which is its end only when no field says so better. */
+const DONE_DATE = /(^|_)completed(_|$)/;
 /** Words that tell nothing apart: `startsOn` and `endDate` belong together. */
 const FILLER = /(^|_)(at|on|date|day|time)(?=_|$)/g;
 
@@ -466,6 +468,7 @@ const FILLER = /(^|_)(at|on|date|day|time)(?=_|$)/g;
 const wordsOf = (key: string): string =>
   key
     .replace(/([a-z\d])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z])([A-Z][a-z])/g, '$1_$2')
     .replace(/([a-z])(\d)/gi, '$1_$2')
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, '_')
@@ -489,10 +492,16 @@ const calendarTester: ViewTester = (collection) => {
     .getVisibleFields()
     .filter((k) => showable(collection.fieldAffordances[k]) && isDateField(shape[k]) && k !== trashField && !RECORD_DATE.test(wordsOf(k)));
   const starts = candidates.filter((k) => START_DATE.test(wordsOf(k)));
-  const ends = candidates.filter((k) => !starts.includes(k) && END_DATE.test(wordsOf(k)));
+  const endsBy = (role: RegExp) => candidates.filter((k) => !starts.includes(k) && role.test(wordsOf(k)));
+  const [ends, done] = [endsBy(END_DATE), endsBy(DONE_DATE)];
   // An end of something else (`registrationEnd`) is not the end of the item.
-  const endOf = (start: string) => ends.find((k) => subjectOf(k, END_DATE) === subjectOf(start, START_DATE));
-  const named = starts.find(endOf) ?? starts[0];
+  const endOf = (start: string) => {
+    const subject = subjectOf(start, START_DATE);
+    return ends.find((k) => subjectOf(k, END_DATE) === subject) ?? done.find((k) => subjectOf(k, DONE_DATE) === subject);
+  };
+  // Nor is a start of something else its start, when it has one of its own.
+  const own = starts.filter((k) => !subjectOf(k, START_DATE));
+  const named = own.find(endOf) ?? own[0] ?? starts.find(endOf);
   if (named) {
     const end = endOf(named);
     return {
@@ -502,7 +511,7 @@ const calendarTester: ViewTester = (collection) => {
       options: { dates: { start: named, ...(end ? { end } : {}) } },
     };
   }
-  const start = candidates.find((k) => !ends.includes(k));
+  const start = candidates.find((k) => !ends.includes(k) && !done.includes(k));
   if (!start) {
     return {
       score: VIEW_FIT.none,
@@ -747,12 +756,14 @@ const knownIn = (collection: CollectionDefinition<any>): Known => (key, role) =>
 
 /** A field declared to hold a day or an instant: a date, a string in an ISO format, or a union of these. */
 const isDateField = (schema: z.ZodType): boolean => {
+  const isDay = (s: z.ZodType) => getZodBaseType(s) === 'date' || ['date', 'datetime'].includes(getStringFormat(s) ?? '');
   const { type, options } = (unwrapZodSchema(schema) as any)._zod?.def ?? {};
-  if (type === 'union') return options.filter((o: z.ZodType) => !['null', 'undefined'].includes(getZodBaseType(o))).every(isDateField);
-  return type === 'date' || ['date', 'datetime'].includes(getStringFormat(schema) ?? '');
+  if (type !== 'union') return isDay(schema);
+  const members = options.filter((o: z.ZodType) => !['null', 'undefined'].includes(getZodBaseType(o)));
+  return members.length > 0 && members.every(isDay); // one level: a union may hold itself
 };
 /** Zod types that never hold a day. Others may: a string, a timestamp, a union, a custom type. */
-const NO_DAY_TYPES = new Set(['boolean', 'bigint', 'symbol', 'array', 'tuple', 'set', 'object', 'record', 'map', 'function', 'promise', 'file']);
+const NO_DAY_TYPES = new Set(['boolean', 'bigint', 'symbol', 'enum', 'null', 'undefined', 'void', 'never', 'nan', 'array', 'tuple', 'set', 'object', 'record', 'map', 'function', 'promise', 'file']);
 /** Zod types that may hold `true`. */
 const FLAG_TYPES = new Set(['boolean', 'literal', 'union', 'custom', 'any', 'unknown']);
 
