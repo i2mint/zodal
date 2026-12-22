@@ -1760,6 +1760,62 @@ describe('saved-view store: edge cases (#221)', () => {
     }
   });
 
+  it('a view picked while saveAs runs keeps what is shown when the base turned unreadable', async () => {
+    for (const to of ['team', 'other']) {
+      const { storage, views } = await opened([over('team', 'jazz'), over('other', undefined, { base: 'team' })]);
+      views.select('team');
+      views.edit({ ordering: byPlays });
+      await storage.update('team', { version: 2, overlay: { values: { 'membership.rule.filter': { field: 'genre', operator: 'soundsLike', value: 'jazz' } }, unset: [] } } as never);
+      const create = storage.create;
+      let go!: () => void;
+      const gate = new Promise<void>((done) => (go = done));
+      storage.create = async (x: never) => (await gate, create(x));
+      const saving = views.saveAs('Mine');
+      views.select(to);
+      go();
+      await saving;
+      expect(views.get().draft.membership, to).toEqual(jazzRule);
+    }
+  });
+
+  it('a refused saveAs leaves nothing behind, also for a refresh in flight', async () => {
+    const { storage, views } = await opened([over('team', 'jazz')]);
+    views.select('team');
+    views.edit({ ordering: byPlays });
+    await storage.create(over('below', 'rock') as never);
+    await storage.update('team', { version: 2, base: 'below', overlay: { values: {}, unset: [] } } as never);
+    const { create, getList } = storage;
+    let list!: () => void;
+    const listed = new Promise<void>((done) => (list = done));
+    storage.getList = async (q) => { const got = structuredClone(await getList(q)); await listed; return got; };
+    let refuse!: () => void;
+    const refused = new Promise<void>((done) => (refuse = done));
+    let asked!: () => void;
+    const creating = new Promise<void>((done) => (asked = done));
+    storage.create = async () => { asked(); await refused; throw new Error('refused'); };
+    const refreshing = views.refresh();
+    const saving = views.saveAs('Mine').catch((e: Error) => e.message);
+    await creating;
+    list();
+    await refreshing;
+    refuse();
+    expect(await saving).toBe('refused');
+    storage.create = create;
+    expect(views.get().views.map((v) => v.id)).toEqual(expect.arrayContaining(['team', 'below']));
+    expect(views.get()).toMatchObject({ activeId: 'team', unreadable: {} });
+  });
+
+  it('saveAs says a default ordering outright over a base whose ordering only a newer version reads', async () => {
+    const { storage, views } = await opened([over('team', 'jazz')]);
+    views.select('team');
+    views.edit({ presentation: { mode: 'grid' } } as never);
+    await storage.update('team', { version: 2, overlay: { values: { 'membership.rule.filter': jazzRule.rule.filter, ordering: { kind: 'random' } }, unset: [] } } as never);
+    await views.saveAs('Mine');
+    const mine = (await storage.getOne('mine')) as StoredView;
+    expect(mine.base).toBe('team');
+    expect('ordering' in mine.overlay.values || mine.overlay.unset.includes('ordering' as never)).toBe(true);
+  });
+
   it('saveAs over a view whose new filter cannot be read, with none shown, rests on nothing', async () => {
     const { storage, views } = await opened([over('team', undefined)]);
     views.select('team');

@@ -350,9 +350,9 @@ export interface ViewStore {
   /**
    * Save the draft as a new view, and show it; unless the person went to another view meanwhile
    * (they stay there), or the view it rests on was rewritten meanwhile with a filter this version
-   * cannot read: then what was shown stays, as changes over "All". The new view looks as
-   * what is shown, also when the view it rests on changed elsewhere since it was read; when that one
-   * is gone, or cannot be read, the new one is saved whole.
+   * cannot read: then what was shown stays, as changes over "All". The new view looks as what is
+   * shown (with `kind: 'filter'`, only its membership does), also when the view it rests on changed
+   * elsewhere since it was read; when that one is gone, or cannot be read, the new one is saved whole.
    */
   saveAs(name: string, options?: SaveAsOptions): Promise<View>;
   rename(id: string, name: string): Promise<View>;
@@ -1001,7 +1001,7 @@ export function createViewStore(
   const saveAsNow = async (
     name: string,
     { scope = 'personal', id, base, kind = 'view' }: SaveAsOptions,
-    shown: { draft: ViewShape; activeId: string; chosen: Set<string>; moves: number },
+    shown: { draft: ViewShape; activeId: string; chosen: Set<string>; unread: readonly string[]; moves: number },
   ): Promise<View> => {
     if (!hydrated) throw new Error('saveAs: call hydrate() first, so a new id never collides with a stored view not yet read');
     if (kind === 'view' && affordances.savedViews === false) throw new Error('saveAs: this collection does not offer saved views (affordances.savedViews: false)');
@@ -1019,7 +1019,9 @@ export function createViewStore(
     const overlayOn = (below: string | undefined) => {
       const under = below !== undefined ? resolve(below).view : defaults;
       const target: ViewShape = kind === 'filter' ? { ...under, membership: shown.draft.membership } : shown.draft;
-      const overlay = overlayOver(below, target, chosen);
+      // A part shown here that the view below now holds in a form only a newer version reads: said outright, or it would show there.
+      const newer = below === undefined || kind === 'filter' ? [] : unreadableIn(below).filter((part) => !isMembershipPart(part) && !shown.unread.includes(part));
+      const overlay = overlayOver(below, target, new Set([...chosen, ...newer]));
       if (below !== undefined && !coversMembership(below, overlay)) {
         throw new Error(`saveAs: the membership of '${below}' cannot be read by this version, so a view over it could not be shown`);
       }
@@ -1057,7 +1059,7 @@ export function createViewStore(
         const shownNow = isThere || modified ? draft : shown.draft;
         changes = changesFor(viewId, shownNow);
         keepShownIfUnreadable(shownNow);
-      } // else the person went to another view meanwhile: they stay there
+      } else settleActive(draft); // the person went to another view meanwhile: they stay there, as it is stored now
       emit();
       return viewOrThrow(viewId);
     };
@@ -1173,7 +1175,6 @@ export function createViewStore(
       if (later) reload(id, later);
     }
   };
-  /** The views made over `id` (not itself, which a damaged record may name). */
   /** A record read by itself, and what this store held for its id when the read started. */
   type ReadAlone = { rec: StoredView; raw: ReadRecord; held: StoredView | undefined };
   /** The views `id` rests on, itself first, as stored now. `undefined` when one is gone or cannot be read: nothing can rest on `id` then. */
@@ -1188,13 +1189,13 @@ export function createViewStore(
     return read;
   };
   /** Take records read by themselves, except where this store wrote or read another since. */
-  const adopt = (read: ReadonlyMap<string, ReadAlone>) => {
+  const adopt = (read: ReadonlyMap<string, ReadAlone>, isTrial = false) => {
     for (const [id, { rec, raw, held }] of read) {
       if (stored.get(id) !== held) continue;
       take(rec, held);
       noteSetAside(rec, raw);
       unreadableIds.delete(id);
-      touch(id);
+      if (!isTrial) touch(id); // a trial tells a read in flight nothing
     }
     reindex();
   };
@@ -1203,13 +1204,14 @@ export function createViewStore(
     const before = [stored, setAside, unreadableIds] as const;
     [stored, setAside, unreadableIds] = [new Map(stored), new Map(setAside), new Map(unreadableIds)];
     try {
-      adopt(read);
+      adopt(read, true);
       return job();
     } finally {
       [stored, setAside, unreadableIds] = before;
       reindex();
     }
   };
+  /** The views made over `id` (not itself, which a damaged record may name). */
   const childrenOf = (id: string) => [...stored.values()].filter((s) => s.base === id && s.id !== id);
   const forget = (id: string) => {
     stored.delete(id);
@@ -1336,7 +1338,7 @@ export function createViewStore(
     saveAs(name, options = {}) {
       // What is shown now is what gets saved, even when an earlier saveAs is still running; a double
       // click makes two views, never a collision.
-      const now = { draft: state.draft, activeId, chosen: chosenIn(activeId, changes), moves };
+      const now = { draft: state.draft, activeId, chosen: chosenIn(activeId, changes), unread: unreadable[activeId]?.parts ?? [], moves };
       return serial('\u0000saveAs', () => saveAsNow(name, options, now));
     },
     refresh,
