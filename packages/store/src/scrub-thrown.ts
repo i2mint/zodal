@@ -27,7 +27,8 @@
  *   unless it gave a function: that one is asked again on the copy, for one bound to it. The answer
  *   is `undefined` when the accessor throws there, or gives anything but a function, a function whose
  *   source holds a secret, or the original's again and that is no method of the class: one bound once
- *   and kept, or one shared by all, which look the same.
+ *   and kept, or one shared by all, which look the same. (A method there is a non-enumerable field:
+ *   one assigned to the prototype, as in a class compiled to ES5, looks like one kept, and is not given.)
  * - The methods a logger calls (`toJSON`, `toString`, `valueOf`, `Symbol.toPrimitive`, Node's
  *   `inspect.custom`) are guarded: once the class's own has thrown, a standard one answers (for
  *   JSON: the fields that hold no object, so also one the class left out), and a text it returns is
@@ -70,8 +71,10 @@
  *   `arguments` or `length`, or a `name` that is no text;
  * - the functions of an object used as a prototype (`Object.create(client)`): their source, their
  *   fields, what they close over;
+ * - the source of a class that a listed class extends;
  * - the class of an object: its name and source, its methods and theirs, a function an accessor
  *   bound once and hid there as a method is;
+ * - the name of an inherited field, and what an own getter throws when it is read;
  * - private state that no field, accessor or entry shows (also when a method, such as `toJSON`,
  *   shows it).
  */
@@ -82,7 +85,7 @@ export const TOO_DEEP = '[withheld: too large to scrub]';
 export interface ScrubThrownOptions {
   /** The text with its secrets replaced. */
   clean: (text: string) => string;
-  /** The same for the name of a field or a header. Default: names are kept (a `clean` that withholds every text would merge them). */
+  /** The same for the name of a field or a header, and for the name and the source of a function. Default: names are kept (a `clean` that withholds every text would merge them). */
   cleanKey?: (key: string) => string;
   /** An error's `name` or `code` this says to keep is left as it is (a type name such as `NotFound`). Default: none. */
   keep?: (text: string, field: 'name' | 'code', error: Error) => boolean;
@@ -730,7 +733,7 @@ export function scrubThrown(
     /** Is the original's own function one the copy has anyway, as a method (`get all() { return this.list }`)? */
     const isMethod = (f: unknown): boolean => {
       for (let p = Object.getPrototypeOf(copy); p; p = Object.getPrototypeOf(p)) {
-        const isOne = (d: PropertyDescriptor | undefined) => d?.value === f && !d?.enumerable; // an enumerable one was assigned there later
+        const isOne = (d: PropertyDescriptor | undefined) => d?.value === f && !d?.enumerable; // an enumerable one was assigned there: a method of an ES5 class, or one bound and kept
         if (Reflect.ownKeys(p).some((k) => isOne(Reflect.getOwnPropertyDescriptor(p, k)))) return true;
       }
       return false;
