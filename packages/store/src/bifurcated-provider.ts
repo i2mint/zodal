@@ -164,8 +164,9 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
   const contentSet = new Set(contentFields);
 
   // Async because `toContentRef` may be (it must be, to pre-sign a URL).
-  async function replaceContentWithRefs(item: Record<string, any>, id = String(item[idField])): Promise<Record<string, any>> {
+  async function replaceContentWithRefs(item: Record<string, any>, asked?: string): Promise<Record<string, any>> {
     const result = { ...item };
+    const id = String(item[idField] ?? asked); // the row's own: it may have been asked for by another form of it
     // Refs for one item are independent — build them concurrently, so a signing
     // round-trip per field doesn't serialize.
     const refs = await Promise.all(
@@ -353,6 +354,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
       if (newId === undefined && hasContentData(content)) {
         throw new Error(`An item was created, but the metadata provider did not say its ${idField}, so its content (${Object.keys(content).join(', ')}) was not stored.`);
       }
+      if (newId === undefined) return created as T;
       const createdId = String(newId);
 
       // Then content (if any)

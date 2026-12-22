@@ -351,6 +351,66 @@ describe('writes of one item that overlap', () => {
     expect(await h.title()).toBe('v2');
   });
 
+  it('a write during the read that settles a doubt is not lost', async () => {
+    const h = await held();
+    const [first, second] = [await h.update('v1'), await h.update('v2')];
+    await first.answer();
+    await second.answer();
+    const { getOne } = h.cold;
+    let arrive = () => {};
+    h.cold.getOne = async (id: string) => { const item = await getOne(id); await new Promise<void>((resolve) => { arrive = resolve; }); return item; };
+    const reading = h.tier.getOne('1');
+    await new Promise((resolve) => setTimeout(resolve, 5)); // it has read v2, and is on its way
+    await (await h.update('v3')).answer();
+    arrive();
+    await reading;
+    h.cold.getOne = getOne;
+    expect(await h.title()).toBe('v3');
+  });
+
+  it('an event without its item, or an answer that is no list, is passed on', async () => {
+    const h = await held({ updateMany: async () => ({ count: 1 }) });
+    const heard: any[] = [];
+    let emit: (event: any) => void = () => {};
+    const tier = createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold: { ...h.cold, subscribe: (callback: any) => { emit = callback; return () => {}; } }, onCacheError: () => {} });
+    tier.subscribe!((event) => heard.push(event.type));
+    for (const type of ['created', 'updated']) emit({ type });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(heard).toEqual(['created', 'updated']);
+    expect(await tier.updateMany(['1'], { title: 'x' })).toEqual({ count: 1 });
+  });
+
+  it('writes, reads and events in any order: at rest, a read gives what the store holds', async () => {
+    let seed = 1;
+    const random = () => ((seed = (seed * 48271) % 2147483647) / 2147483647);
+    const lag = async () => { for (let n = Math.floor(random() * 12); n > 0; n--) await Promise.resolve(); };
+    for (let run = 0; run < 300; run++) {
+      const base = createInMemoryProvider<any>(['1', '2'].map((id) => ({ id, title: 'v0' })));
+      let emit: (event: any) => void = () => {};
+      const slow = (f: (...args: any[]) => Promise<any>) => async (...args: any[]) => { await lag(); const answer = await f(...args); await lag(); return answer; };
+      const cold = { ...base, getOne: base.getOne, update: slow(base.update), updateMany: slow(base.updateMany), delete: slow(base.delete), upsert: slow(base.upsert!), subscribe: (callback: any) => { emit = callback; return () => {}; } } as any;
+      const tier = createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold });
+      tier.subscribe!(() => {});
+      for (const id of ['1', '2']) await tier.getOne(id);
+      const steps = Array.from({ length: 6 }, async (_, n) => {
+        const id = random() < 0.8 ? '1' : '2';
+        const [title, what] = [`v${run}.${n}`, random()];
+        for (let k = Math.floor(random() * 20); k > 0; k--) await Promise.resolve();
+        if (what < 0.4) await tier.update(id, { title });
+        else if (what < 0.55) await tier.updateMany(['1', '2'], { title });
+        else if (what < 0.7) await tier.upsert!({ id, title });
+        else if (what < 0.8) await tier.delete(id);
+        else emit({ type: 'updated', id, item: await base.update(id, { title }) }); // someone else's
+      });
+      await Promise.allSettled(steps);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      for (const id of ['1', '2']) {
+        const [is, should] = await Promise.all([tier, base].map((p) => p.getOne(id).then((item: any) => item.title, () => 'gone')));
+        expect(is, `run ${run}, item ${id}`).toBe(should);
+      }
+    }
+  });
+
   it('a read that fails leaves the doubt; one that never comes holds up no write', async () => {
     const h = await held();
     const [first, second] = [await h.update('v1'), await h.update('v2')];

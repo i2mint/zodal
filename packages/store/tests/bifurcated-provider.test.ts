@@ -904,6 +904,21 @@ describe('what the metadata store answers to a write', () => {
     expect(new Set(asked)).toEqual(new Set(['1']));
   });
 
+  it('an item asked for by another form of its id has references that name its own', async () => {
+    const base = createProviders([{ id: '42', title: 'A' }], [{ id: '42', attachment: 'x' }]);
+    const metadataProvider = { ...base.metadataProvider, getOne: (id: string) => base.metadataProvider.getOne(id === 'me' ? '42' : id) };
+    const provider = createBifurcatedProvider<any>({ ...base, metadataProvider, contentFields });
+    const mine = await provider.getOne('me');
+    expect(mine.attachment.itemId).toBe('42');
+    expect(await provider.update(mine.id, { ...mine, title: 'B' })).toMatchObject({ title: 'B' });
+  });
+
+  it('a create that says no id at all answers without references', async () => {
+    const base = createProviders([], []);
+    const provider = createBifurcatedProvider<any>({ ...base, metadataProvider: { ...base.metadataProvider, create: async () => ({ title: 'A' }) }, contentFields });
+    expect(await provider.create({ title: 'A' })).toEqual({ title: 'A' });
+  });
+
   it('an eager read of a row that does not repeat its id gives its content', async () => {
     const base = createProviders([{ id: '1', title: 'A' }], [{ id: '1', attachment: 'x' }]);
     const metadataProvider = { ...base.metadataProvider, getOne: async (id: string) => { const { id: _, ...row } = await base.metadataProvider.getOne(id); return row; } };
