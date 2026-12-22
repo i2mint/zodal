@@ -312,6 +312,17 @@ describe('errors of a created provider (#27)', () => {
     expect(String(((await caught(() => p.getList({}))) as Error).name)).not.toContain('AKIA9999');
   });
 
+  it('keeps the name NotFound when a secret value is a part of it (#183)', async () => {
+    const p = await createFromDescriptor(leakyWith(() => ({
+      getOne: async (id: string) => { throw new NotFound(id, 'Found nothing'); },
+      getList: async () => { throw Object.assign(new Error('x'), { name: 'FoundError' }); },
+    })), { ...options, credentials: { ...options.credentials, secretAccessKey: 'Found' } });
+    const error: any = await caught(() => p.getOne('1'));
+    expect(isNotFound(error)).toBe(true);
+    expect(error.message).not.toContain('Found');
+    expect(((await caught(() => p.getList({}))) as Error).name).toBe('[secret]Error');
+  });
+
   it('scrubs causes, aggregated errors, own fields and non-Error rejections', async () => {
     const p = await createFromDescriptor(leakyWith((o) => {
       const key = o.credentials.secretAccessKey;

@@ -140,3 +140,62 @@ describe('withTrash', () => {
     expect(withTrash({ ...base, updateIfVersion: undefined } as DataProvider<Song>).deleteIfVersion).toBeUndefined();
   });
 });
+
+describe('withTrash: reading many ids (#183)', () => {
+  /** A store that counts its reads; `filters`: it says it answers filters itself. */
+  function counting(capabilities: Record<string, unknown> = {}, over: Partial<DataProvider<Song>> = {}) {
+    const base = createInMemoryProvider<Song>(Array.from({ length: 30 }, (_, i) => ({ id: `s${i}`, title: `T${i}`, genre: 'jazz' })));
+    const reads = { one: 0, list: 0, atOnce: 0, most: 0 };
+    const store: DataProvider<Song> = {
+      ...base,
+      getOne: async (id) => {
+        reads.one++;
+        reads.most = Math.max(reads.most, ++reads.atOnce);
+        await new Promise((done) => setTimeout(done, 1));
+        reads.atOnce--;
+        return base.getOne(id);
+      },
+      getList: async (params) => (reads.list++, base.getList(params)),
+      getCapabilities: () => ({ ...base.getCapabilities!(), ...capabilities }) as never,
+      ...over,
+    };
+    return { base, store, reads };
+  }
+  const all = Array.from({ length: 30 }, (_, i) => `s${i}`);
+
+  it('one query where the store filters; an item already in the Trash keeps its mark', async () => {
+    for (const caps of [{ serverFilter: true }, { serverFilter: ['id'] }, { serverFilter: true, filterOperators: { '*': ['eq', 'in'] } }]) {
+      const { base, store, reads } = counting(caps);
+      await base.update('s1', { deletedAt: 'before' });
+      expect(await withTrash(store).moveToTrash(all)).toEqual(all.filter((id) => id !== 's1'));
+      expect(reads).toMatchObject({ one: 0, list: 1 });
+      expect((await base.getOne('s1')).deletedAt).toBe('before');
+    }
+  });
+
+  it('else one by one, a few at once: no filter in the store, none on the id, or an id read by `idOf`', async () => {
+    for (const [caps, options] of [
+      [{}, {}],
+      [{ serverFilter: ['genre'] }, {}],
+      [{ serverFilter: true, filterOperators: { id: ['eq'] } }, {}],
+      [{ serverFilter: true }, { idOf: (s: Song) => s.id }],
+      [{}, { concurrency: 3 }],
+    ] as const) {
+      const { store, reads } = counting(caps);
+      expect(await withTrash(store, options).moveToTrash(all)).toEqual(all);
+      expect(reads).toMatchObject({ one: 30, list: 0, most: 'concurrency' in options ? 3 : 8 });
+    }
+    expect(() => withTrash(counting().store, { concurrency: 0 })).toThrow(RangeError);
+  });
+
+  it('an id the query does not find is asked for by itself: a list that lags, or an answer from a cache', async () => {
+    const { base, store, reads } = counting({ serverFilter: true }, { getList: async () => ({ data: [], total: 0 }) });
+    expect(await withTrash(store).moveToTrash(['s1', 'nope'])).toEqual(['s1']);
+    expect((await base.getOne('s1')).deletedAt).toBeTruthy();
+    expect(reads.one).toBe(2);
+    const elsewhere = counting({ serverFilter: true }, { getList: async () => { throw new Error('no column "id"'); } });
+    expect(await withTrash(elsewhere.store).moveToTrash(['s1', 's2'])).toEqual(['s1', 's2']);
+    const offline = { ...store, getOne: async () => { throw new Error('offline'); } } as DataProvider<Song>;
+    await expect(withTrash(offline).deleteMany(['s1', 's2'])).rejects.toThrow('offline');
+  });
+});

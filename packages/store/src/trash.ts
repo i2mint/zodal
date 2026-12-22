@@ -30,6 +30,7 @@ import type { Version } from './versioning.js';
 import { NotFound, isNotFound } from './not-found.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
+import { fetchByIds, getManyByField } from './by-ids.js';
 import { resolveSelectionIds } from './views.js';
 
 /** The default name of the deletion mark. */
@@ -51,6 +52,14 @@ export interface WithTrashOptions<T> {
   now?: () => number;
   /** An item's id. Default: its `id` field. */
   idOf?: IdOf<T>;
+  /**
+   * The field holding the ids the provider goes by, so that many ids are read with one query (`in`,
+   * per 100 ids) where the provider says it filters on it (`serverFilter`). Default: `'id'`, or none
+   * when `idOf` is given: then ids are read with `getOne`.
+   */
+  idField?: string;
+  /** At most this many `getOne` calls at once, when ids are read one by one. Default: 8. */
+  concurrency?: number;
   /** The Trash view's name (what a view switcher shows). Default `'Trash'`. */
   trashViewName?: string;
 }
@@ -96,8 +105,11 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     stamp = () => new Date().toISOString(),
     now = Date.now,
     idOf = defaultIdOf,
+    idField = options.idOf ? undefined : 'id',
+    concurrency = 8,
     trashViewName = 'Trash',
   } = options;
+  if (!(Number.isInteger(concurrency) && concurrency > 0)) throw new RangeError(`withTrash: concurrency must be a positive integer, got ${String(concurrency)}`);
   const live: FilterExpression = { field, operator: 'isNull', value: null };
   const dead: FilterExpression = { field, operator: 'isNotNull', value: null };
   const mark = (value: unknown) => ({ [field]: value }) as unknown as Partial<T>;
@@ -138,22 +150,28 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     return item;
   }
 
+  /** Whether the provider itself answers a query for ids (one that filters in JS would read all it holds). */
+  const filtersIds = (): boolean => {
+    const { serverFilter, filterOperators } = provider.getCapabilities?.() ?? DEFAULT_CAPABILITIES;
+    if (idField === undefined || !(serverFilter === true || (Array.isArray(serverFilter) && serverFilter.includes(idField)))) return false;
+    const operators = filterOperators?.[idField] ?? filterOperators?.['*'];
+    return !operators || operators.includes('in');
+  };
+
   /**
    * The live ones among these ids: trashing again would move an item's mark (and its retention
-   * clock), and an id that does not exist is skipped, as `deleteMany` skips it (the contract).
+   * clock), and an id that does not exist is skipped, as `deleteMany` skips it (the contract). An id
+   * a query does not find is asked for by itself before it counts as absent: a list may lag, or come
+   * from a cache while the store is offline. So is every id when the query fails (a store whose ids
+   * are in another field). A failure to read one rejects: never "nothing to trash".
    */
   async function liveAmong(ids: readonly ItemId[]): Promise<ItemId[]> {
-    const live = await Promise.all(
-      ids.map(async (id) => {
-        try {
-          return markOf(await provider.getOne(id)) == null;
-        } catch (error) {
-          if (isNotFound(error)) return false; // absent: skipped, as the contract says
-          throw error; // offline, forbidden...: never read as "nothing to trash"
-        }
-      }),
-    );
-    return ids.filter((_, i) => live[i]);
+    const queried = ids.length > 1 && filtersIds() ? await getManyByField(provider, idField!, ids).catch(() => new Map<string, T>()) : new Map<string, T>();
+    const read = await fetchByIds(provider, [...new Set(ids)].filter((id) => !queried.has(String(id))), { concurrency });
+    return ids.filter((id) => {
+      const item = queried.get(String(id)) ?? read.get(id);
+      return item != null && markOf(item) == null;
+    });
   }
 
   const wrapped: DataProvider<T> = {
