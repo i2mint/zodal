@@ -405,9 +405,9 @@ export function createMutations<T extends Record<string, any>>(
     if (kind === 'delete') return items.filter((x) => idOf(x) !== itemId);
     if (!answer || typeof answer !== 'object') return items; // a provider that answers nothing: the list as read
     const item = answer as T;
-    // An update may change the id: the list may have the item under the old one, or already the new.
-    const old = kind === 'update' ? indexOf(items, itemId) : -1;
-    const at = old === -1 ? indexOf(items, idOf(item)) : old;
+    // An update may change the id: the list has the item under the new one already, or still the old.
+    const stored = indexOf(items, idOf(item));
+    const at = stored === -1 && kind === 'update' ? indexOf(items, itemId) : stored;
     if (at === -1) return kind === 'create' && belongs(item) ? [...items, item] : items;
     return items.map((x, i) => (i === at ? item : x));
   }

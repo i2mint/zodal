@@ -808,6 +808,22 @@ describe('createZustandStoreSlice: the list, its views and the mutations togethe
     }
   });
 
+  it('a new item may take the id that another gave up while the list was read', async () => {
+    const { provider, state, shown } = await make('pessimistic');
+    const { getList } = provider;
+    const slow = deferred();
+    provider.getList = async () => { await slow.held; return { data: [sampleData[0]!, { ...sampleData[1]!, id: '20' }, sampleData[2]!, { ...sampleData[1]!, name: 'New' }], total: 4 }; };
+    provider.update = async (_id, data) => ({ ...sampleData[1]!, ...data });
+    provider.create = async (data) => data as TestItem;
+    const fetched = state().fetchData!();
+    await state().updateItem!('2', { id: '20' });
+    await state().createItem!({ ...sampleData[1]!, name: 'New' });
+    slow.open();
+    await fetched;
+    expect(shown()).toEqual(['1', '20', '3', '2']);
+    provider.getList = getList;
+  });
+
   it('a delete taken back puts the item where the list it came back to has it', async () => {
     const { seen, state, shown } = await make('undoable');
     void state().deleteItem!('3');
