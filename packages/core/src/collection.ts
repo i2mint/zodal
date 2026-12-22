@@ -27,7 +27,7 @@ import {
 import type { AffordanceRegistry } from './registry.js';
 import { checkUndoable } from './operations.js';
 import { checkHistoryText, contentStartsOver, resolveFieldHistory } from './field-history.js';
-import { secretPaths } from './sensitivity.js';
+import { secretPaths } from './schema-secrets.js';
 import { resolveKey } from './keys.js';
 import type { KeyResolution } from './keys.js';
 import type { SecretPath } from './sensitivity.js';

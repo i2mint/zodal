@@ -1,15 +1,15 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
-import {
-  secretPaths, isSecretName, redact, secretValues, scrubSecrets, REDACTED, SchemaIntrospectionError, hasDefault,
-} from '../src/sensitivity.js';
+import { readFileSync } from 'node:fs';
+import { isSecretName, redact, secretValues, scrubSecrets, REDACTED } from '../src/sensitivity.js';
+import { secretPaths, SchemaIntrospectionError, hasDefault } from '../src/schema-secrets.js';
 
 const secret = z.string().meta({ sensitivity: 'secret' });
 
 describe('isSecretName', () => {
   it.each(['apiKey', 'api_key', 'password', 'client_secret', 'refreshToken', 'secretAccessKey', 'accessKeyId', 'privateKey', 'appKey', 'subscriptionKey', 'Ocp-Apim-Subscription-Key', 'key'])(
     '%s is secret', (k) => expect(isSecretName(k)).toBe(true));
-  it.each(['keyboard', 'tokenize', 'secretary', 'bucket', 'region', 'name', 'privateKeyPath',
+  it.each(['keyboard', 'tokenize', 'secretary', 'bucket', 'region', 'name',
     'authMode', 'authType', 'authDomain', 'authUrl', 'useAuth', 'tokenType', 'tokenUrl', 'tokenEndpoint', 'jwtAlgorithm',
     'cookieName', 'cookieDomain', 'passwordPolicy', 'secretName', 'secretRef', 'credentialsProvider', 'otpLength',
     'storageKey', 'sortKey', 'primaryKey', 'cacheKey', 'pinned', 'tokenizer'])('%s is not', (k) => expect(isSecretName(k)).toBe(false));
@@ -89,7 +89,7 @@ describe('round 2 of the leak hunt', () => {
     expect(secretPaths(z.object({ q: z.record(z.string().meta({ sensitivity: 'secret' }), z.number()) })).map((p) => p.join('.'))).toEqual(['q']);
   });
   it('container defaults, tuple defaults and meta.default are found', async () => {
-    const { inspectSecrets } = await import('../src/sensitivity.js');
+    const { inspectSecrets } = await import('../src/schema-secrets.js');
     const pub = (s: any) => inspectSecrets(s).published.map((p) => p.join('.'));
     expect(pub(z.object({ list: z.array(z.object({ token: z.string() })).default([{ token: 'sk-L' }]) }))).toEqual(['list.*.token']);
     expect(pub(z.object({ m: z.record(z.string(), z.object({ apiKey: z.string() })).default({ prod: { apiKey: 'sk-R' } }) }))).toEqual(['m.*.apiKey']);
@@ -111,7 +111,7 @@ describe('round 2 of the leak hunt', () => {
 
 describe('round 3: defaults and constants inside a secret are published', () => {
   it('nested defaults, unions, lazy, pipes, literal/enum constants', async () => {
-    const { inspectSecrets } = await import('../src/sensitivity.js');
+    const { inspectSecrets } = await import('../src/schema-secrets.js');
     const pub = (s: any) => inspectSecrets(s).published.map((p) => p.join('.'));
     const S = 'sk-live-X';
     expect(pub(z.object({ credentials: z.object({ secretAccessKey: z.string().default(S) }) }))).toEqual(['credentials.secretAccessKey']);
@@ -138,7 +138,7 @@ describe('round 4: the name rule, calibrated', () => {
     'keyPrefix', 'publicKey', 'keyFile', 'passwordMinLength', 'tokenTtl', 'thumbnailKey', 'typeKey', 'routeKey',
   ])('%s is not', (k) => expect(isSecretName(k)).toBe(false));
   it('ordinary auth schemas are accepted; their secret leaves are found', async () => {
-    const { inspectSecrets } = await import('../src/sensitivity.js');
+    const { inspectSecrets } = await import('../src/schema-secrets.js');
     const i1 = inspectSecrets(z.object({ credentials: z.object({ accessKeyId: z.string(), secretAccessKey: z.string(), region: z.string().default('us-east-1') }) }));
     expect(i1.published).toEqual([]);
     expect(i1.paths.map((p) => p.join('.')).sort()).toEqual(['credentials.accessKeyId', 'credentials.secretAccessKey']);
@@ -150,5 +150,39 @@ describe('round 4: the name rule, calibrated', () => {
     expect(i3.paths.map((p) => p.join('.'))).toEqual(['authorization']);
     // fail-closed: a secret-named container with no secret-looking member stays whole
     expect(secretPaths(z.object({ auth: z.object({ user: z.string(), pass: z.string() }) })).map((p) => p.join('.'))).toEqual(['auth']);
+  });
+});
+
+describe('names a dependent could not rely on (#202)', () => {
+  it.each(['privateKeyFormat', 'privateKeyAlgorithm', 'private_key_type', 'privateKeyBits', 'privateKeysEnabled', 'privateKeyEncoding'])('%s only describes a private key', (name) => {
+    expect(isSecretName(name)).toBe(false);
+  });
+
+  it.each(['privateKeyPath', 'ssh.privateKeyPath', 'private_key_file', 'sshPrivateKey', 'privateKeys', 'PRIVATE_KEY_PASSPHRASE',
+    'connectionString', 'connection_string', 'dbConnectionString', 'CONNECTION_STRING', 'connectionStrings', 'ConnectionStrings', 'connStr', 'conn_string', 'jdbcUrl', 'connectionStringValue',
+    'ConnectionStrings:Default', 'ConnectionStrings__DefaultConnection', 'connectionStrings.default', 'Jwt:Key', 'Db:Password'])(
+    '%s is secret', (k) => expect(isSecretName(k)).toBe(true));
+  it.each(['hasPrivateKey', 'usePrivateKey', 'isPrivate', 'private', 'publicKeyPath', 'keyPath', 'connection', 'connectionData',
+    'connectionName', 'queryString', 'maxTokens', 'tokenCount'])('%s is not', (k) => expect(isSecretName(k)).toBe(false));
+
+  it('@zodal/core/sensitivity loads no package: everything it imports, at any depth, is its own', () => {
+    const seen = new Set<string>();
+    const visit = (file: string) => {
+      if (seen.has(file)) return;
+      seen.add(file);
+      const source = readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
+      for (const [, from] of source.matchAll(/(?:^(?:import|export)\b[^;']*\bfrom |^import |\bimport\(|\brequire\()'([^']+)'/gm)) {
+        expect(from, `${file} imports ${from}`).toMatch(/^\.\//);
+        visit(from.slice(2).replace(/\.js$/, '.ts'));
+      }
+    };
+    visit('sensitivity.ts');
+    expect([...seen]).toEqual(['sensitivity.ts', 'value-paths.ts']);
+  });
+
+  it('scrubs a value as URLSearchParams writes it', () => {
+    const value = "a b!c~(d)/e'";
+    const query = new URLSearchParams({ key: value }).toString();
+    expect(scrubSecrets(`GET /?${query}`, [value])).toBe(`GET /?key=${REDACTED}`);
   });
 });

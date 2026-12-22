@@ -21,12 +21,14 @@ Lower-casing follows each runtime's Unicode version, so a few recently added let
 
 import math
 import re
+from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cmp_to_key
 
 __all__ = ['apply_query', 'filter_to_function', 'matches_search', 'compare_sort_keys']
 
+_ARRAYS = (list, set, frozenset)  # what the array operators look into
 _MISSING = object()  # JavaScript's ``undefined``: an absent field
 _PREFIXED_INTEGER = re.compile(r'0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+')
 _DECIMAL = re.compile(r'[+-]?(Infinity|([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?)')
@@ -230,22 +232,45 @@ def _evaluate(operator, field_value, value):
     if operator == 'notIn':
         return not (isinstance(value, list) and _includes(value, field_value))
     if operator == 'arrayContains':
-        return isinstance(field_value, list) and _includes(field_value, value)
+        return isinstance(field_value, _ARRAYS) and _includes(field_value, value)
     if operator == 'arrayContainsAny':
         return (
-            isinstance(field_value, list)
+            isinstance(field_value, _ARRAYS)
             and isinstance(value, list)
             and any(_includes(field_value, v) for v in value)
         )
     if operator == 'isNull':
         return _is_nullish(field_value)
-    if operator == 'isNotNull':
-        return not _is_nullish(field_value)
-    return True  # an unknown operator filters nothing out, as in the TypeScript
+    return not _is_nullish(field_value)  # 'isNotNull': filter_to_function checked the operator
+
+
+#: Every operator a condition may use, as in the TypeScript.
+FILTER_OPERATORS = (
+    'eq', 'ne',
+    'gt', 'gte', 'lt', 'lte',
+    'contains', 'startsWith', 'endsWith',
+    'in', 'notIn',
+    'arrayContains', 'arrayContainsAny',
+    'isNull', 'isNotNull',
+)  # fmt: skip
+
+
+_NOT_A_CONDITION = 'Not a filter condition ({field, operator, value}, or and / or / not)'
 
 
 def filter_to_function(expression):
-    """Compile a zodal ``FilterExpression`` into a predicate over rows."""
+    """Compile a zodal ``FilterExpression`` into a predicate over rows.
+
+    Raises ``ValueError``, when compiling, on an unknown operator or a condition with no
+    field (``{}`` included): matching every row would widen the filter without a word.
+
+    >>> filter_to_function({'field': 'n', 'operator': 'gtx', 'value': 1})  # doctest: +ELLIPSIS
+    Traceback (most recent call last):
+      ...
+    ValueError: Unknown operator 'gtx' on field 'n'; known operators: eq, ne, ...
+    """
+    if not isinstance(expression, Mapping):
+        raise ValueError(_NOT_A_CONDITION)
     if 'and' in expression:
         parts = [filter_to_function(e) for e in expression['and']]
         return lambda row: all(p(row) for p in parts)
@@ -255,7 +280,15 @@ def filter_to_function(expression):
     if 'not' in expression:
         inner = filter_to_function(expression['not'])
         return lambda row: not inner(row)
-    field, operator = expression['field'], expression['operator']
+    field, operator = expression.get('field'), expression.get('operator')
+    if not isinstance(field, str):
+        # ``{}`` too: "no filter" is ``None``, not an empty one that would match every row.
+        raise ValueError(_NOT_A_CONDITION)
+    if operator not in FILTER_OPERATORS:
+        raise ValueError(
+            f'Unknown operator {operator!r} on field {field!r}; '
+            f'known operators: {", ".join(FILTER_OPERATORS)}'
+        )
     value = expression.get('value', _MISSING)
     return lambda row: _evaluate(operator, row.get(field, _MISSING), value)
 
@@ -317,8 +350,9 @@ def apply_query(rows, params=None, *, search_fields=None, exclude_from_search=()
     """
     params = params or {}
     result = list(rows)
-    if params.get('filter'):
-        result = list(filter(filter_to_function(params['filter']), result))
+    expression = params.get('filter')
+    if expression or isinstance(expression, (dict, list)):  # what JavaScript calls truthy
+        result = list(filter(filter_to_function(expression), result))
     if params.get('search'):
         result = [
             r
