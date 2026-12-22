@@ -18,7 +18,7 @@
 import type { CollectionDefinition } from '@zodal/core';
 import type { DataProvider, GetListParams } from '@zodal/store';
 import { createCollectionStore, type CollectionState, type CollectionStore, type CollectionStoreOptions, type ItemsSource } from './store.js';
-import type { RowSelectionUpdate } from './selection.js';
+import { renameSelected, restoreSelected, type RowSelectionUpdate } from './selection.js';
 import { createMutations, type ItemKeys, type MutationCallOptions, type MutationOptions } from './mutations.js';
 
 /** The bound actions interface — actions don't take state as first arg. */
@@ -109,7 +109,8 @@ export function createZustandStoreSlice<T>(
       // A local change to the items: the rows it changes stop counting as the provider's answer.
       return patch && 'items' in patch ? store.actions.replaceItems({ ...s, ...patch, items: s.items }, patch.items as T[], patch.totalCount) : patch;
     });
-  // An item leaves the selection when its delete is done, by a retry too, or its create undone. One
+  // An item leaves the selection when its delete is done, by a retry too, or its create undone or
+  // failed (a retry of that create does not tick it again). One
   // whose delete is undone or failed keeps its place there, also when its page is no longer loaded.
   // The selection names items by the store's key, which may differ from the provider's id.
   const itemKeys: ItemKeys = {
@@ -119,6 +120,11 @@ export function createZustandStoreSlice<T>(
       return at >= 0 ? store.keyOf(items[at]!, at) : undefined;
     },
     forget: (key) => set((s: CollectionState<T>) => store.actions.syncSelection(s, [key])),
+    rename: (from, to) => set((s: CollectionState<T>) => store.actions.syncSelection(renameSelected(s, from, to))),
+    remember: () => {
+      const { selection } = get() as CollectionState<T>;
+      return (key) => set((s: CollectionState<T>) => store.actions.syncSelection(restoreSelected(s, key, selection)));
+    },
   };
   // Mutations in the slice's mode (zodal#110); their overlays survive a refetch.
   const m = provider ? createMutations<any>(provider as DataProvider<any>, get, setSynced, { ...mutations, idField: collection.idField }, itemKeys) : undefined;

@@ -323,6 +323,83 @@ describe('createZustandStoreSlice: selection', () => {
     expect(paged.state().selection).toEqual(beta);
   });
 
+  describe('a create and the selection (#185)', () => {
+    const item = { name: 'New', status: 'active', priority: 1 } as const;
+    const make = async (mode: 'optimistic' | 'undoable', options: object = {}) => {
+      const inner = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+      const seen: any[] = [];
+      let next = 0;
+      const provider = { ...inner, create: async (data: Partial<TestItem>) => inner.create({ ...data, id: `stored-${++next}` }) };
+      const store = mergingStore(createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { mode, undoSeconds: 60, newId: () => 'tmp', onFeedback: (f) => seen.push(f), ...options }));
+      await store.getState().fetchData!();
+      return { inner, provider, seen, state: () => store.getState(), select: (...ids: string[]) => store.getState().setSelection({ kind: 'ids', ids }) };
+    };
+    const ids = (...list: string[]) => ({ kind: 'ids', ids: list });
+
+    it('a created item stays selected, and the anchor, under the id it was stored with', async () => {
+      const { state, select } = await make('optimistic');
+      const created = state().createItem!({ ...item });
+      select('1');
+      state().toggleSelected('tmp');
+      await created;
+      expect(state()).toMatchObject({ selection: ids('1', 'stored-1'), selectionAnchor: 'stored-1', rowSelection: { '1': true, 'stored-1': true } });
+
+      const all = await make('optimistic');
+      all.state().selectAllMatching({});
+      const second = all.state().createItem!({ ...item });
+      all.state().toggleSelected('tmp');
+      await second;
+      expect(all.state().selection).toMatchObject({ kind: 'query', exclude: ['stored-1'] });
+      expect(all.state().rowSelection).not.toHaveProperty('stored-1');
+    });
+
+    it('a refetch that brought the stored item before the answer does not show it twice', async () => {
+      const { inner, provider, state, select } = await make('optimistic');
+      let answer!: () => void;
+      const held = new Promise<void>((done) => (answer = done));
+      const create = provider.create;
+      provider.create = async (data) => { const made = await create(data); await held; return made; };
+      const created = state().createItem!({ ...item });
+      select('tmp');
+      await new Promise((r) => setTimeout(r));
+      await state().fetchData!();
+      answer();
+      await created;
+      const { total } = await inner.getList({});
+      expect(state().items.map((x) => x.id)).toEqual([...sampleData.map((x) => x.id), 'stored-1']);
+      expect(state()).toMatchObject({ totalCount: total, selection: ids('stored-1') });
+    });
+
+    it('an item whose create failed leaves the selection; one that had the id already keeps its row and its place', async () => {
+      const { provider, state, select } = await make('optimistic');
+      provider.create = () => Promise.reject(new Error('refused'));
+      const created = state().createItem!({ ...item }).catch(() => {});
+      select('1', 'tmp');
+      await created;
+      expect(state().selection).toEqual(ids('1'));
+      await state().createItem!({ ...item, id: '1' }).catch(() => {});
+      expect(state().items.map((x) => x.id)).toEqual(sampleData.map((x) => x.id));
+      expect(state().selection).toEqual(ids('1'));
+    });
+
+    it('undoing a create leaves an earlier delete of the item that had its id, and what was selected of it', async () => {
+      for (const isSelected of [true, false]) {
+        const { inner, seen, state, select } = await make('undoable');
+        const before = isSelected ? ['1', '2'] : ['2'];
+        select(...before);
+        void state().deleteItem!('1');
+        void state().createItem!({ ...item, id: '1' });
+        select('1', '2');
+        seen[1].undo();
+        expect(state().selection).toEqual(ids(...before));
+        expect(Object.values(state().pending!)).toMatchObject([{ kind: 'delete', itemId: '1', status: 'scheduled' }]);
+        await state().flushMutations!();
+        await expect(inner.getOne('1')).rejects.toThrow();
+        expect(state().selection).toEqual(ids('2'));
+      }
+    });
+  });
+
   it('a second delete, a reset, an undone create: what is gone is never left selected', async () => {
     const make = async (mode: 'undoable' | 'optimistic') => {
       const inner = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });

@@ -208,6 +208,7 @@ export {
   jsonEqual,
   selectRange,
   forgetSelected,
+  renameSelected,
   applyOrdering,
   toSortingState,
   filterConditions,

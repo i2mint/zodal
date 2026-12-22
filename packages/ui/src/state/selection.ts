@@ -18,7 +18,10 @@
 
 import {
   EMPTY_SELECTION,
+  forgetSelected,
   isSelectionEmpty,
+  jsonEqual,
+  renameSelected as renameSelectedCore,
   selectionPredicate,
   selectMatching as selectMatchingCore,
   selectRange as selectRangeCore,
@@ -104,6 +107,38 @@ export function unselectAllShown<S extends SelectionState>(state: S, ctx: ShownC
  */
 export function selectAllMatching<S extends SelectionState>(state: S, query: Query, expectedCount?: number): S {
   return { ...state, selection: selectMatchingCore(query, expectedCount), selectionAnchor: null };
+}
+
+/** The item `from` is now named `to` (its id was assigned when it was stored): it stays selected, or not, as it was. */
+export function renameSelected<S extends SelectionState>(state: S, from: ItemId, to: ItemId): S {
+  return {
+    ...state,
+    selection: renameSelectedCore(state.selection, from, to),
+    selectionAnchor: state.selectionAnchor === from ? to : state.selectionAnchor,
+  };
+}
+
+/**
+ * `id` is selected, or not, as in the selection `before`; the rest stays. For an item whose id
+ * another one had for a while. `before` must be of the same kind (and query), else nothing changes:
+ * the person chose anew since.
+ */
+export function restoreSelected<S extends SelectionState>(state: S, id: ItemId, before: Selection): S {
+  const now = state.selection;
+  if (now.kind === 'ids') {
+    if (before.kind !== 'ids' || now.ids.includes(id) === before.ids.includes(id)) return state;
+    return { ...state, selection: before.ids.includes(id) ? { kind: 'ids', ids: [...now.ids, id] } : forgetSelected(now, [id]) };
+  }
+  if (before.kind === 'ids' || !jsonEqual(now.query, before.query)) return state;
+  const bare = forgetSelected(now, [id]) as typeof now;
+  return {
+    ...state,
+    selection: {
+      ...bare,
+      ...(before.include?.includes(id) ? { include: [...(bare.include ?? []), id] } : {}),
+      ...(before.exclude?.includes(id) ? { exclude: [...(bare.exclude ?? []), id] } : {}),
+    },
+  };
 }
 
 /** Nothing selected, and out of select mode. */
