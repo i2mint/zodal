@@ -975,6 +975,35 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
     expect(JSON.stringify(scrub(Object.freeze(new JobError('x'))))).toBe('{"url":"https://h/?k=[secret]"}');
   });
 
+  it('an accessor asked on the copy gives a function or nothing', () => {
+    class Client {
+      note = NEEDLE;
+      getToken = () => 'x';
+      #close = () => 1;
+      get auth() { return this.getToken ?? NEEDLE; } // the copy has no `getToken`
+      get close() { return this.#close; }
+      toJSON() { return { auth: this.auth }; }
+    }
+    Object.defineProperty(Client.prototype, 'close', { ...Object.getOwnPropertyDescriptor(Client.prototype, 'close'), enumerable: true });
+    const { v } = scrub({ v: new Client() }) as any;
+    expect([v.auth, v.close, JSON.stringify(v)]).toEqual([undefined, undefined, '{}']);
+    for (const key in v) expect(() => v[key]).not.toThrow();
+  });
+
+  it('an error whose accessor reads a collection keeps its identity', () => {
+    for (const hold of [(e: Error) => new Map([['a', e]]), (e: Error) => new Set([e])]) {
+      class BatchError extends Error {
+        #left = 3;
+        failures = hold(Object.freeze(new Error(`x ${NEEDLE}`)));
+        get summary() { return [...this.failures.values()].map((e) => e.message).join(); }
+        left() { return this.#left; }
+      }
+      const e = new BatchError('batch');
+      expect(scrub(e)).toBe(e);
+      expect([e.summary, e.left()]).toEqual(['x [secret]', 3]);
+    }
+  });
+
   it('functions listed in an array are kept, its own methods are not', () => {
     const cb = () => 1;
     const args = Object.assign([{ apiKey: NEEDLE }, cb, 3], { toJSON: () => NEEDLE });

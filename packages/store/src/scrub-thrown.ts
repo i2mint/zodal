@@ -22,7 +22,8 @@
  *
  * **A copy** has the fields that were read as its own and keeps the class; what an accessor gave is
  * a hidden (non-enumerable) field, so the accessor does not run again, unless it gave a function:
- * asked on the copy, it gives one bound to the copy. It has none of the class's
+ * that one is asked again on the copy, for one bound to it (`undefined` when it throws there, or
+ * gives anything but a function). It has none of the class's
  * private state, so a method may throw on it. Those a logger calls (`toJSON`, `toString`,
  * `valueOf`, `Symbol.toPrimitive`, Node's `inspect.custom`) are guarded: once the class's own has
  * thrown, a standard one answers (for JSON: the fields that hold no object, so also one the class
@@ -672,6 +673,20 @@ export function scrubThrown(
     if (typeof slot.value === 'function' && value !== slot.value && HOOKS.has(slot.key!)) return;
     Object.defineProperty(t, slot.newKey ?? slot.key!, { value, enumerable, writable: true, configurable: true });
   };
+  /** An accessor that gave a function, which may close over the original: asked on the copy, for a function only. */
+  const defineAsked = (copy: object, slot: Slot): void => {
+    if (HOOKS.has(slot.key!)) return; // see `setHooks`
+    const ask = Reflect.getOwnPropertyDescriptor(slot.holder!, slot.key!)?.get;
+    const get = function (this: unknown): unknown {
+      try {
+        const given = ask?.call(this);
+        return typeof given === 'function' ? given : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    Object.defineProperty(copy, slot.key!, { get, enumerable: false, configurable: true });
+  };
   /** Guard the methods a logger calls that `copy` has from its class; one that is an own field or an accessor is replaced. */
   const setHooks = (obj: object, copy: object): void => {
     const standards = reads.get(obj)!.kind === 'error' ? STANDARD_ERROR_HOOKS : STANDARD_HOOKS;
@@ -770,7 +785,10 @@ export function scrubThrown(
     for (const slot of slots) {
       if (slot.from === 'hidden') continue;
       if (t !== obj) {
-        if ((slot.from === 'own' || slot.from === 'accessor') && typeof slot.value === 'function' && !changes(slot)) continue; // may close over the original
+        if ((slot.from === 'own' || slot.from === 'accessor') && typeof slot.value === 'function' && !changes(slot)) {
+          if (slot.from === 'accessor') defineAsked(t, slot);
+          continue; // may close over the original
+        }
         define(t, slot, slot.from === 'own' && slot.enumerable);
         continue;
       }
@@ -809,9 +827,17 @@ export function scrubThrown(
   let pending = new Map<object, Slot[]>(errors.map((e) => [e, reads.get(e)!.slots]));
   let unchecked = new Set(errors);
   const refilled = new Set<object>(); // collections, whose entries are written again all at once
+  const refillEntries = (): void => {
+    for (const obj of refilled) {
+      const { kind, slots } = reads.get(obj)!;
+      if (kind === 'map' || kind === 'set') fillEntries(kind, target.get(obj), slots.filter((s) => s.from === 'entry').map(scrubbed));
+    }
+    refilled.clear();
+  };
   while (pending.size || unchecked.size) {
     const stuck = new Set([...pending].filter(([obj, slots]) => !write(obj, slots)).map(([obj]) => obj));
     if (!stuck.size) {
+      refillEntries(); // an accessor may read them
       for (const obj of unchecked) if (target.get(obj) === obj && shows(obj)) stuck.add(obj);
       unchecked = new Set();
     }
@@ -839,10 +865,6 @@ export function scrubThrown(
     }
     for (const obj of stuck) pending.set(obj, reads.get(obj)!.slots);
   }
-  for (const obj of refilled) {
-    const { kind, slots } = reads.get(obj)!;
-    if (kind === 'map' || kind === 'set') fillEntries(kind, target.get(obj), slots.filter((s) => s.from === 'entry').map(scrubbed));
-  }
   for (const obj of errors) if (target.get(obj) !== obj) setHooks(obj, target.get(obj) as object);
 
   for (const obj of others) {
@@ -862,7 +884,10 @@ export function scrubThrown(
       for (const key of Object.getOwnPropertySymbols(copy)) delete copy[key]; // a class's internals
     }
     for (const slot of slots) {
-      if (slot.from === 'accessor' && typeof slot.value === 'function' && !changes(slot)) continue; // may close over the original
+      if (slot.from === 'accessor' && typeof slot.value === 'function' && !changes(slot)) {
+        defineAsked(copy, slot);
+        continue;
+      }
       if (HOOKS.has(slot.key!) || !(slot.from === 'accessor' || (isPlain && slot.from === 'inherited'))) continue;
       // An object is listed only when it cannot lead back here, which JSON would refuse.
       const canList = slot.value === null || typeof slot.value !== 'object' || reads.get(slot.value)?.kind === 'atom';
