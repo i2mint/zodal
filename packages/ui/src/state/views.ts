@@ -46,6 +46,7 @@ import {
   withForeignParts,
   getZodBaseType,
 } from '@zodal/core';
+import { toContainsAllFilter } from '../tag-logic.js';
 import type {
   CollectionDefinition,
   FilterCondition,
@@ -1047,8 +1048,7 @@ export const defaultColumnFilterToCondition: ColumnFilterToCondition = ({ id, va
     const values = Array.isArray(value) ? value : [value];
     if (!values.length || !values.every(portable)) throw new Error(`migrateSavedViews: array filter '${id}' holds ${JSON.stringify(value)}; pass toCondition`);
     if (filterable === 'contains') return { field: id, operator: 'arrayContainsAny', value: values };
-    const all = values.map((v): FilterCondition => ({ field: id, operator: 'arrayContains', value: v }));
-    return all.length === 1 ? all[0]! : { and: all };
+    return toContainsAllFilter(id, values)!;
   }
   if (Array.isArray(value) && (filterable === 'range' || isRangeField(collection, id))) {
     if (value.length !== 2) throw new Error(`migrateSavedViews: range filter '${id}' holds ${value.length} values, not [min, max]`);

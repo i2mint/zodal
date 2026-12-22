@@ -691,8 +691,8 @@ function baseTypeDefaults(zodType: string): FieldAffordance {
 // Validation-Based Refinements
 // ============================================================================
 
-/** Refine defaults based on Zod validations/checks. */
-function refineByValidations(schema: z.ZodType, defaults: FieldAffordance): FieldAffordance {
+/** Refine defaults based on Zod validations/checks. A closed choice (`isChoice`) gets no widget here: it is picked, not typed. */
+function refineByValidations(schema: z.ZodType, defaults: FieldAffordance, isChoice: boolean): FieldAffordance {
   const unwrapped = unwrapZodSchema(schema);
   const def = (unwrapped as any)._zod?.def;
   if (!def) return defaults;
@@ -748,6 +748,7 @@ function refineByValidations(schema: z.ZodType, defaults: FieldAffordance): Fiel
     refined.editWidget = 'switch';
   }
 
+  if (isChoice) delete refined.editWidget;
   return refined;
 }
 
@@ -769,8 +770,11 @@ const STATUS_PATTERNS = /^(status|state|phase|stage)$/i;
 const CONTENT_ROLE_PATTERNS = /^(attachment|file|blob|binary|payload|raw_?data|media|document_?content|source_?file|upload)$/i;
 const CONTENT_ROLE_SUFFIX = /_(attachment|file|blob|binary|upload)$/i;
 
-/** Refine defaults based on field name heuristics. */
-function refineByFieldName(key: string, defaults: FieldAffordance): FieldAffordance {
+/**
+ * Refine defaults based on field name heuristics. A closed choice (`isChoice`) is never free text
+ * or an upload, whatever its name: a `description` or a `media` that is an enum is still picked.
+ */
+function refineByFieldName(key: string, defaults: FieldAffordance, isChoice: boolean): FieldAffordance {
   const refined = { ...defaults };
 
   if (ID_PATTERNS.test(key) || ID_SUFFIX_PATTERNS.test(key)) {
@@ -805,7 +809,7 @@ function refineByFieldName(key: string, defaults: FieldAffordance): FieldAfforda
     refined.visible = false;
   }
 
-  if (EMAIL_PATTERNS.test(key)) {
+  if (!isChoice && EMAIL_PATTERNS.test(key)) {
     refined.editWidget = refined.editWidget ?? 'email';
     refined.filterable = 'search';
     refined.searchable = true;
@@ -818,7 +822,7 @@ function refineByFieldName(key: string, defaults: FieldAffordance): FieldAfforda
   }
 
   if (DESCRIPTION_PATTERNS.test(key)) {
-    refined.editWidget = refined.editWidget ?? 'textarea';
+    if (!isChoice) refined.editWidget = refined.editWidget ?? 'textarea';
     refined.truncate = refined.truncate ?? 100;
     refined.tooltip = true;
     refined.sortable = false;
@@ -835,7 +839,7 @@ function refineByFieldName(key: string, defaults: FieldAffordance): FieldAfforda
     refined.filterable = 'select';
   }
 
-  if (CONTENT_ROLE_PATTERNS.test(key) || CONTENT_ROLE_SUFFIX.test(key)) {
+  if (!isChoice && (CONTENT_ROLE_PATTERNS.test(key) || CONTENT_ROLE_SUFFIX.test(key))) {
     refined.storageRole = 'content';
     refined.sticky = false; // an upload is about this item: a new item starts without it
     refined.sortable = false;
@@ -872,10 +876,11 @@ export function inferFieldAffordances(key: string, schema: z.ZodType, resolved: 
   if (isZodReadonly(schema)) affordances = { ...affordances, editable: false };
 
   // Layer 2: Validation-based refinements
-  affordances = refineByValidations(schema, affordances);
+  const isChoice = getChoiceArity(schema, resolved) !== null;
+  affordances = refineByValidations(schema, affordances, isChoice);
 
   // Layer 3: Name-based heuristics
-  affordances = refineByFieldName(key, affordances);
+  affordances = refineByFieldName(key, affordances, isChoice);
 
   // Layer 4: Zod .meta() annotations (if any)
   const meta = getZodMeta(schema);
@@ -979,10 +984,11 @@ export function inferFieldAffordancesWithTrace(
   if (isZodReadonly(schema)) afterType.editable = false;
 
   // Layer 2: Validation-based refinements
-  const afterValidation = refineByValidations(schema, { ...afterType });
+  const isChoice = getChoiceArity(schema, resolved) !== null;
+  const afterValidation = refineByValidations(schema, { ...afterType }, isChoice);
 
   // Layer 3: Name-based heuristics
-  const afterName = refineByFieldName(key, { ...afterValidation });
+  const afterName = refineByFieldName(key, { ...afterValidation }, isChoice);
 
   // Layer 4: Zod .meta() annotations
   let afterMeta = { ...afterName };

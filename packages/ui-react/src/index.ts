@@ -14,7 +14,10 @@
 import {
   createContext,
   createElement,
+  useCallback,
   useContext,
+  useEffect,
+  useId,
   useMemo,
   useRef,
   type ComponentType,
@@ -102,6 +105,8 @@ export interface SchemaFieldProps<V = unknown> {
   /** A validation message to show. */
   error?: string;
   onBlur?: () => void;
+  /** Put before the control's element id by a renderer set that takes one, so two forms on a page share no id. */
+  idPrefix?: string;
   /**
    * Drawn when the registry has nothing better than a catch-all for the field (no match, or
    * only renderers at `PRIORITY.FALLBACK` or below, like a read-only input). Default: the
@@ -145,6 +150,7 @@ export function SchemaField<V = unknown>({
   context,
   error,
   onBlur,
+  idPrefix,
   fallback,
 }: SchemaFieldProps<V>): ReactElement | null {
   const reg = useRendererRegistry(registry);
@@ -160,6 +166,7 @@ export function SchemaField<V = unknown>({
     disabled: config.disabled,
     required: config.required,
     ...(error !== undefined ? { error } : {}),
+    ...(idPrefix !== undefined ? { idPrefix } : {}),
   };
   return createElement(Component as ComponentType<FieldRenderProps<FormFieldConfig, V>>, props);
 }
@@ -167,6 +174,46 @@ export function SchemaField<V = unknown>({
 // ============================================================================
 // SchemaForm
 // ============================================================================
+
+/** What to focus in a field that marks no control, best first; last, what only a script can focus. */
+const CONTROLS = [
+  ':is(input, select, textarea, [tabindex]:not(button, [contenteditable])):not([aria-hidden="true"], [tabindex="-1"])',
+  '[contenteditable]:not([contenteditable="false"], [aria-hidden="true"])',
+  '[contenteditable="false"][tabindex]:not([aria-hidden="true"], [tabindex="-1"])', // a read-only editor, after a chip's own editor
+  'button:is([role="radio"], [role="combobox"], [role="checkbox"], [role="switch"], [role="option"], [role="slider"], [role="spinbutton"], [aria-haspopup="listbox"]):not([aria-hidden="true"], [tabindex="-1"])',
+  'button:not([aria-hidden="true"], [tabindex="-1"])',
+  '[tabindex="-1"]:not([aria-hidden="true"])',
+];
+const INVALID = '[aria-invalid="true"]:not([aria-hidden="true"])';
+/** The wrapper `SchemaForm` puts around a field that has an error. */
+const INVALID_FIELD = '[data-field][data-invalid]';
+
+/**
+ * Move focus to the first invalid control under `root`, in page order: a control marked
+ * `aria-invalid="true"`, or a control of a field drawn with an error (the marked one first). A
+ * control that does not take focus (disabled, hidden) is passed over, and so is a field that
+ * `skip` names. Returns the control focused, or `null`. `SchemaForm` calls it on a failed submit;
+ * call it yourself when the form is not submitted as a `<form>` (a Save button in a toolbar).
+ */
+export function focusFirstInvalid(
+  root: ParentNode,
+  { skip = () => false }: { skip?: (field: string) => boolean } = {},
+): HTMLElement | null {
+  for (const el of root.querySelectorAll<HTMLElement>(`${INVALID}, ${INVALID_FIELD}`)) {
+    const field = el.closest<HTMLElement>(INVALID_FIELD);
+    if (field && skip(field.dataset.field!)) continue;
+    const controls =
+      el === field
+        ? [...el.querySelectorAll<HTMLElement>(INVALID), ...CONTROLS.flatMap((group) => [...el.querySelectorAll<HTMLElement>(group)])]
+        : [el];
+    for (const control of controls) {
+      control.focus();
+      const active = (control.getRootNode() as Document | ShadowRoot).activeElement;
+      if (active === control || control.contains(active)) return control; // a composite may hand focus to a child
+    }
+  }
+  return null;
+}
 
 /**
  * The form's field configs: `toFormConfig(collection, mode)` without hidden fields, in
@@ -213,9 +260,16 @@ export interface SchemaFormProps<T extends Record<string, unknown>> {
   context?: FormRenderContext;
   /** Validation messages by field name: passed to the renderer, and drawn under the field. */
   errors?: Partial<Record<string, string>>;
-  /** Draw each error under its field (`role="alert"`). Turn off for a renderer set that draws its own. Default true. */
+  /**
+   * Draw each error under its field. Turn off for a renderer set that draws its own. Default true.
+   * Messages are not live regions (a form with several errors would read them all at once): in a
+   * `<form>`, a failed submit moves focus to the first invalid control instead. A form with no
+   * submit event calls `focusFirstInvalid` itself, or announces a summary of its own.
+   */
   drawErrors?: boolean;
   fallback?: ComponentType<FieldRenderProps<FormFieldConfig>>;
+  /** Passed to every field (see `SchemaFieldProps.idPrefix`): give each form of one schema on a page its own. */
+  idPrefix?: string;
   /** The element around the fields. Default `'div'`; with `'form'`, submitting (Enter) does not reload the page. */
   as?: string;
   className?: string;
@@ -225,6 +279,12 @@ export interface SchemaFormProps<T extends Record<string, unknown>> {
  * A whole form from a zodal collection: one `SchemaField` per field. A field added to the
  * schema appears with no change to the host. Each field sits in a wrapper carrying
  * `data-field="<name>"`, for styling and tests; labels are the renderers' own.
+ *
+ * When the `<form>` (this one, or one around it) is submitted and ends with `errors`, focus moves
+ * to the first invalid control ({@link focusFirstInvalid}). Errors that arrive later count for that
+ * submit until something is typed in the form, so a check made while typing never takes the focus.
+ * Pass a new `errors` object when validation has run again; a host that validates asynchronously
+ * clears `errors` when the submit starts, or a submit that passes still moves focus to an old error.
  */
 export function SchemaForm<T extends Record<string, unknown>>({
   collection,
@@ -238,6 +298,7 @@ export function SchemaForm<T extends Record<string, unknown>>({
   errors,
   drawErrors = true,
   fallback,
+  idPrefix,
   as = 'div',
   className,
 }: SchemaFormProps<T>): ReactElement {
@@ -246,19 +307,23 @@ export function SchemaForm<T extends Record<string, unknown>>({
   // The latest value, advanced by each change, so two changes in one tick compose.
   const latest = useRef(value);
   latest.current = value;
+  const errorIdBase = useId();
+  const { rootRef, onEdit } = useFocusOnFailedSubmit(errors, as);
   const children = configs.map((base) => {
     const affordance = collection.fieldAffordances[base.name];
     if (!affordance) return null;
     const config = adjust ? adjust(base, value) : base;
     const error = errors?.[base.name];
-    const errorId = `zodal-field-error-${base.name}`;
+    const errorId = `${errorIdBase}-error-${base.name}`;
     return createElement(
       'div',
       {
         key: base.name,
         className: 'zodal-field',
         'data-field': base.name,
-        ...(error && drawErrors ? { 'aria-describedby': errorId } : {}),
+        ...(error ? { 'data-invalid': '' } : {}),
+        // A group described by the message, for a renderer that does not link its control to it.
+        ...(error && drawErrors ? { role: 'group', 'aria-label': config.label, 'aria-describedby': errorId } : {}),
       },
       createElement(SchemaField, {
         config,
@@ -267,19 +332,153 @@ export function SchemaForm<T extends Record<string, unknown>>({
         onChange: (next: unknown) => {
           const whole = { ...latest.current, [base.name]: next } as T;
           latest.current = whole;
+          onEdit(base.name);
           onChange(whole, { name: base.name, value: next });
         },
         registry: reg,
         context,
         error,
+        idPrefix,
         fallback,
       }),
       error && drawErrors
-        ? createElement('p', { id: errorId, role: 'alert', className: 'zodal-field-error' }, error)
+        ? createElement('p', { id: errorId, className: 'zodal-field-error' }, error)
         : null,
     );
   });
   const formProps =
     as === 'form' ? { onSubmit: (event: { preventDefault(): void }) => event.preventDefault() } : {};
-  return createElement(as, { className: className ?? 'zodal-form', ...formProps }, children);
+  return createElement(as, { ref: rootRef, className: className ?? 'zodal-form', ...formProps }, children);
+}
+
+/** What the `SchemaForm`s of one `<form>` know together about its last submit. */
+interface SubmitFocus {
+  /** A submit ended, and nothing was typed since: errors that arrive are its own. */
+  awaiting: boolean;
+  /** Fields edited since `errors` last changed: their error may be an old one. */
+  edited: Set<string>;
+  /** The control focused for this submit. */
+  control: HTMLElement | null;
+  /** The element that then had the focus: the control, or one inside it. */
+  placed: Element | null;
+  /** The user pressed something since: a focus that moves is theirs. */
+  acted: boolean;
+  /** The focus is being moved here, not by the user. */
+  placing: boolean;
+  /** How many `SchemaForm`s the form has now. */
+  mounted: number;
+}
+const submitFocus = new WeakMap<Element, SubmitFocus>();
+
+/** The element that has the focus, looked for in the form's own root (a closed one too), then in the page and its open shadow roots. */
+function focused(form: Element): Element | null {
+  let active = (form.getRootNode() as Document | ShadowRoot).activeElement ?? form.ownerDocument.activeElement;
+  while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+  return active;
+}
+/** Is `node` inside `control`, shadow roots included? */
+function isWithin(control: Element, node: Node | null): boolean {
+  for (let at = node; at; at = at.parentNode ?? (at as Partial<ShadowRoot>).host ?? null) if (at === control) return true;
+  return false;
+}
+
+/** What a person does to move the focus. */
+const USER_ACTS = ['pointerdown', 'keydown'] as const;
+/** Did the control that was given the focus hand it to one inside it, rather than the user move it there? */
+const isHandedOn = ({ control, acted }: SubmitFocus, active: Element | null): boolean => !acted && !!control && isWithin(control, active);
+
+/**
+ * Focus the first invalid control after a submit that ends with errors. The listener is on the
+ * `<form>`, this one or the host's around the fields.
+ *
+ * At the submit, `errors` may still be the previous ones, and stay so while a host validates
+ * asynchronously. So the decision waits until the event is over (a host that validates in its
+ * handler has rendered by then), an error on a field edited since `errors` last changed is not
+ * trusted, and when other `errors` arrive the choice is made again, unless the user moved the
+ * focus meanwhile.
+ */
+function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefined, as: string) {
+  const rootRef = useRef<HTMLElement>(null);
+  const latest = useRef(errors);
+
+  /** The form around the fields, and what is known of its submits. */
+  const formOf = useCallback((): { form: HTMLElement; state: SubmitFocus } | undefined => {
+    const form = rootRef.current?.closest('form');
+    if (!form) return undefined;
+    const state = submitFocus.get(form) ?? { awaiting: false, edited: new Set<string>(), control: null, placed: null, acted: false, placing: false, mounted: 0 };
+    submitFocus.set(form, state);
+    return { form, state };
+  }, []);
+
+  const tryFocus = useCallback((): void => {
+    const { form, state } = formOf() ?? {};
+    if (!form || !state?.awaiting) return;
+    const active = focused(form);
+    if (isHandedOn(state, active)) state.placed = active;
+    if (state.placed && active && active !== form.ownerDocument.body && active !== state.placed) {
+      state.awaiting = false; // the user moved on where no `focusin` is seen: inside a shadow root, into an iframe
+      return;
+    }
+    const isStale = (name: string): boolean => state.edited.has(name);
+    if (!Object.entries(latest.current ?? {}).some(([name, error]) => error && !isStale(name))) return;
+    // From the form, so that two sections of one form agree on which control is first.
+    state.placing = true;
+    const control = focusFirstInvalid(form, { skip: isStale });
+    if (control) [state.control, state.placed, state.acted] = [control, focused(form), false];
+    state.placing = false;
+  }, [formOf]);
+
+  useEffect(() => {
+    if (latest.current !== errors) formOf()?.state.edited.clear(); // not when a section mounts
+    latest.current = errors;
+    tryFocus();
+  }, [errors, formOf, tryFocus]);
+
+  useEffect(() => {
+    const { form, state } = formOf() ?? {};
+    if (!form || !state) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onSubmit = (): void => {
+      state.control = state.placed = null;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        state.awaiting = true;
+        tryFocus();
+      });
+    };
+    // Typing anywhere in the form ends the wait: errors that come of it never take the focus.
+    const onInput = (): void => void (state.awaiting = false);
+    const onFocus = (): void => {
+      if (!state.placed || state.placing) return;
+      const active = focused(form);
+      if (isHandedOn(state, active)) state.placed = active;
+      else state.awaiting = false; // the user moved on
+    };
+    const onAct = (): void => void (state.acted = true);
+    const doc = form.ownerDocument;
+    state.mounted++;
+    doc.addEventListener('focusin', onFocus);
+    for (const type of USER_ACTS) doc.addEventListener(type, onAct, true);
+    form.addEventListener('submit', onSubmit);
+    form.addEventListener('input', onInput);
+    return () => {
+      clearTimeout(timer);
+      if (--state.mounted === 0) {
+        state.awaiting = false; // what comes next is another form's
+        state.edited.clear();
+      }
+      doc.removeEventListener('focusin', onFocus);
+      for (const type of USER_ACTS) doc.removeEventListener(type, onAct, true);
+      form.removeEventListener('submit', onSubmit);
+      form.removeEventListener('input', onInput);
+    };
+  }, [as, formOf, tryFocus]);
+
+  const onEdit = (name: string): void => {
+    const state = formOf()?.state;
+    if (!state) return;
+    state.awaiting = false;
+    state.edited.add(name);
+  };
+  return { rootRef, onEdit };
 }

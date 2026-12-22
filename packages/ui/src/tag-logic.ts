@@ -9,7 +9,7 @@
  * so every renderer means the same thing by a tag and by a `contains` filter (zodal#31).
  */
 
-import type { FilterCondition } from '@zodal/core';
+import type { FilterCondition, FilterExpression } from '@zodal/core';
 import { optionRaw, type VocabularyOption } from './generators/form-config.js';
 
 export { optionRaw };
@@ -40,6 +40,8 @@ export interface TagMessages {
   more: (n: number, labels: string) => string;
   /** The within-filter connective, said in words (OR within one field). */
   anyOf: string;
+  /** The connective of a filter that needs every chosen value (AND within one field). */
+  allOf: string;
 }
 
 export const DEFAULT_TAG_MESSAGES: TagMessages = {
@@ -56,6 +58,7 @@ export const DEFAULT_TAG_MESSAGES: TagMessages = {
   pressEnterToAdd: (draft) => `Press Enter to add “${draft}”`,
   more: (n, labels) => `${n} more: ${labels}`,
   anyOf: 'is any of',
+  allOf: 'has all of',
 };
 
 /** Tunables of the tag widgets; every widget factory takes a `Partial<TagSettings>`. */
@@ -225,6 +228,40 @@ export function fromContainsFilter(value: unknown): unknown[] {
   }
   return toValueList(value);
 }
+
+/**
+ * The value a chip filter emits when an item must have every chosen value (`containsAll`): one
+ * `arrayContains` per value under `and`, a single value as the bare condition, `undefined` when
+ * nothing is selected. Made only of operators every store adapter knows.
+ */
+export function toContainsAllFilter(field: string, values: readonly unknown[]): FilterExpression | undefined {
+  if (values.length === 0) return undefined;
+  const conditions = values.map((value): FilterCondition => ({ field, operator: 'arrayContains', value }));
+  return conditions.length === 1 ? conditions[0] : { and: conditions };
+}
+
+/**
+ * Read the selection of an all-of chip filter on `field` back: from what
+ * {@link toContainsAllFilter} emitted, a bare array or a single value, or an any-of condition on
+ * the field (one that was an any-of filter keeps its chips). Anything else (another field's
+ * condition, another operator, an `or`, a `not`) is not a selection of this filter: no chips. In
+ * an `and`, which may hold other filters too, only this field's conditions that ask for one value
+ * count, and only its own: the parts of an `and` inside it are not read, so add the filter of
+ * {@link toContainsAllFilter} to others as `{ and: [...others, ...its conditions] }`.
+ */
+export function fromContainsAllFilter(field: string, value: unknown): unknown[] {
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || value instanceof Set) return toValueList(value);
+  const chips = (c: unknown): unknown[] => {
+    if (!isCondition(c) || c.field !== field) return [];
+    return c.operator === 'arrayContains' ? [c.value] : c.operator === 'arrayContainsAny' ? toValueList(c.value) : [];
+  };
+  const { and } = value as { and?: unknown };
+  if (!Array.isArray(and)) return chips(value);
+  return and.map(chips).filter((values) => values.length === 1).flat();
+}
+
+const isCondition = (value: unknown): value is FilterCondition =>
+  value !== null && typeof value === 'object' && !Array.isArray(value) && 'operator' in value;
 
 // ============================================================================
 // Suggestion pacing

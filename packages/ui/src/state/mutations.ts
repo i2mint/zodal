@@ -61,10 +61,19 @@ export type MutationFeedback =
   | { kind: 'undone'; mutation: PendingMutation }
   | { kind: 'failed'; mutation: PendingMutation; error: unknown; retry: () => Promise<void> };
 
+/**
+ * How long Undo is offered before an undoable mutation is sent. Ten seconds, as the undo-toast
+ * research recommends for a deferred action (5 is too short to read, decide and reach the button).
+ */
+export const DEFAULT_UNDO_SECONDS = 10;
+
 export interface MutationOptions {
   /** Default mode for every mutation. Default: `'pessimistic'`. */
   mode?: MutationMode;
-  /** Undo window for `undoable`, in seconds. Default: 5 (a function may vary it per mutation). */
+  /**
+   * Undo window for `undoable`, in seconds. Default: {@link DEFAULT_UNDO_SECONDS}. A function may
+   * vary it per mutation (15 for a costly one); pass the user's own preference when there is one.
+   */
   undoSeconds?: number | ((kind: MutationKind, itemId: string) => number);
   /**
    * The least time left after a held window resumes, in seconds. Default: 4. Keep it no shorter
@@ -119,7 +128,7 @@ export function createMutations<T extends Record<string, any>>(
 ): Mutations<T> {
   const {
     mode: defaultMode = 'pessimistic',
-    undoSeconds = 5,
+    undoSeconds = DEFAULT_UNDO_SECONDS,
     undoResumeMinSeconds = 4,
     onFeedback = () => {},
     newId = defaultNewId,
