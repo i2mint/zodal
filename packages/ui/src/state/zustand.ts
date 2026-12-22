@@ -113,11 +113,10 @@ export function createZustandStoreSlice<T>(
   // failed (a retry of that create does not tick it again). One
   // whose delete is undone or failed keeps its place there, also when its page is no longer loaded.
   // The selection names items by the store's key, which may differ from the provider's id.
-  const itemKeys: ItemKeys = {
-    keyOf: (id) => {
-      const { items } = get() as CollectionState<T>;
-      const at = items.findIndex((item: any) => String(item?.[collection.idField]) === id);
-      return at >= 0 ? store.keyOf(items[at]!, at) : undefined;
+  const itemKeys: ItemKeys<T> = {
+    keyOf: (item, index) => {
+      const key = store.keyOf(item, index);
+      return key === '#-1' ? undefined : key; // named by its row, and it has none
     },
     forget: (key) => set((s: CollectionState<T>) => store.actions.syncSelection(s, [key])),
     rename: (from, to) => set((s: CollectionState<T>) => store.actions.syncSelection(renameSelected(s, from, to))),

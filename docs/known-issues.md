@@ -22,6 +22,12 @@
 
 **Change**: `createMutations` offers Undo for `DEFAULT_UNDO_SECONDS` (10, was 5), as the [undo-toast research](https://github.com/thorwhalen/undo-toast/blob/main/docs/research/undo-toast-standard.md) recommends for a deferred action (i2mint/zodal#146). Pass `undoSeconds` for another length, such as the user's own preference.
 
+## A mutation is asked of an item, not of an id (behaviour change)
+
+**Change**: `updateItem` and `deleteItem` on the row of a create that is still open go to the item that create stores, under whatever id the provider gives it; the id made up for the row (`newId`) keeps meaning that item (i2mint/zodal#236). When the create is refused they are not sent and end as `failed`, since another item may have the id (i2mint/zodal#242); when it is undone they are dropped with it. An update whose item was deleted since is not sent either, and a second delete of a deleted item counts as done.
+
+The host may still change `items` while mutations are open (order, rows, values), by giving a new array: one changed in place is not seen, and its change is lost at the next mutation.
+
 ## Zod v4 Metadata Survival
 
 **Issue**: `.meta()` on a Zod schema returns a new instance. Wrapping with `.optional()`, `.nullable()`, `.refine()`, or `.transform()` creates yet another instance that doesn't carry the metadata.
