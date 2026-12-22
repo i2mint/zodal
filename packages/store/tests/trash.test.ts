@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { selectMatching, resolveView } from '@zodal/core';
+import { selectMatching, resolveView, type FilterExpression } from '@zodal/core';
 import { createInMemoryProvider, withTrash, TRASH_FIELD } from '../src/index.js';
 import { providerContract } from '../src/testing.js';
-import type { DataProvider } from '../src/data-provider.js';
+import type { DataProvider, GetListParams } from '../src/data-provider.js';
 
 type Song = { id: string; title: string; genre: string; deletedAt?: string | number | null };
 const seed = (): Song[] => [
@@ -177,7 +177,7 @@ describe('withTrash: reading many ids (#183)', () => {
 
   it('a store that answers with trashed items too gives none a new mark, and none is edited', async () => {
     const drops: ((params: GetListParams) => GetListParams)[] = [
-      (params) => ({ ...params, filter: (params.filter as { and?: FilterExpression<any>[] })?.and?.find((f) => (f as { operator?: string }).operator === 'in') ?? params.filter }), // no `isNull`
+      (params) => ({ ...params, filter: (params.filter as { and?: FilterExpression[] })?.and?.find((f) => (f as { operator?: string }).operator === 'in') ?? params.filter }), // no `isNull`
       ({ filter: _, ...params }) => params, // no filter at all
     ];
     for (const drop of drops) {
