@@ -336,14 +336,17 @@ export interface ViewStore {
   revert(): void;
   /** Write the changes into the active view. Refused for a system view, and when the stored view is stale. */
   save(): Promise<View>;
-  /** Save the draft as a new view, and show it. */
+  /**
+   * Save the draft as a new view, and show it; unless the view it rests on was rewritten meanwhile with
+   * a filter this version cannot read: then what was shown stays, as changes over "All".
+   */
   saveAs(name: string, options?: SaveAsOptions): Promise<View>;
   rename(id: string, name: string): Promise<View>;
   setPinned(id: string, pinned: boolean): Promise<View>;
   /**
    * Delete a stored view; views made over it keep how they look (re-based onto its base). Refused when
-   * a view resting on it holds parts this version cannot read, in its own record or the removed one: it
-   * could not keep how it looks.
+   * a view resting on it holds parts this version cannot read, in its own record or the removed one, or
+   * when the removed one clears a part this version does not know: it could not keep how it looks.
    */
   remove(id: string): Promise<void>;
   /** Which layer set each part of the draft (`'default'`, a view id, `'changes'`). */
@@ -408,8 +411,9 @@ export function createViewStore(
   const system = systemViews(collection, { allName });
   const systemById = new Map(system.map((v) => [v.id, v]));
   let stored = new Map<string, StoredView>();
-  /** The overlay parts of each stored record this version could not read (`splitViewOverlay`'s foreign values). */
-  let setAside = new Map<string, string[]>();
+  /** The overlay parts of each stored record this version could not read (`splitViewOverlay`'s foreign parts): those it sets, and those it clears. */
+  let setAside = new Map<string, { set: string[]; cleared: string[] }>();
+  const setAsideIn = (id: string): readonly string[] => setAside.get(id)?.set ?? [];
   const listeners = new Set<(s: ViewStoreState) => void>();
   let hydrating: Promise<ViewStoreState> | null = null;
   let hydrated = false;
@@ -445,8 +449,8 @@ export function createViewStore(
     const parts = new Set<string>();
     const covered = new Set<string>();
     for (const layer of [...layersOf(id).layers].reverse()) {
-      for (const part of setAside.get(layer.source) ?? []) if (!covered.has(part)) parts.add(part);
-      for (const part of [...Object.keys(layer.overlay.values), ...layer.overlay.unset]) covered.add(part);
+      for (const part of setAsideIn(layer.source)) if (!covered.has(part)) parts.add(part);
+      for (const part of [...Object.keys(layer.overlay.values), ...layer.overlay.unset, ...(setAside.get(layer.source)?.cleared ?? [])]) covered.add(part);
     }
     return [...parts];
   };
@@ -487,7 +491,7 @@ export function createViewStore(
     if (source == null) return out;
     const uncovered = new Set(unreadableIn(source));
     for (const layer of layersOf(source).layers) {
-      for (const part of setAside.get(layer.source) ?? []) if (!uncovered.has(part) || touches(extra, part)) out.add(part);
+      for (const part of setAsideIn(layer.source)) if (!uncovered.has(part) || touches(extra, part)) out.add(part);
     }
     return out;
   };
@@ -501,7 +505,7 @@ export function createViewStore(
    */
   const overlayOver = (base: string | null | undefined, look: ViewShape, chosen: Set<string>, own?: string): ViewOverlay => {
     const over = viewOverlay(base != null ? resolve(base).view : defaults, look);
-    const candidates = new Set([...(base != null ? unreadableIn(base) : []), ...((own && setAside.get(own)) || [])]);
+    const candidates = new Set([...(base != null ? unreadableIn(base) : []), ...(own ? setAsideIn(own) : [])]);
     for (const part of candidates) if (chosen.has(part)) writeExplicitly(over, look, part);
     return over;
   };
@@ -517,11 +521,16 @@ export function createViewStore(
   };
   /** Whether a view would show other items than it holds: a part of its membership was set aside. */
   const membershipUnreadable = (id: string) => unreadable[id]?.showable === false;
+  /** Whether `over` sets or clears every part of the view's membership that was set aside: with it on top, the items are right. */
+  const coversMembership = (id: string, over: ViewOverlay | undefined) =>
+    (unreadable[id]?.parts ?? []).filter(isMembershipPart).every((part) => touches(over, part));
   reindex();
 
   let activeId = ALL_VIEW_ID;
-  /** What a link put over its view's unreadable membership: what `revert` goes back to. */
-  let linkCover: { id: string; overlay: ViewOverlay } | undefined;
+  /** What was put over the active view's unreadable membership (by a link, or before a newer version made it unreadable): what `revert` goes back to. */
+  let cover: { id: string; overlay: ViewOverlay } | undefined;
+  /** The parts the link that opened the active view set or cleared. */
+  let fromLink: { id: string; changes: ViewOverlay } | undefined;
   let changes = emptyViewOverlay();
   let state: ViewStoreState;
   const snapshot = (): ViewStoreState => {
@@ -530,6 +539,12 @@ export function createViewStore(
   };
   state = snapshot();
   const emit = () => {
+    // What a link set, and what covers an unreadable membership, count only while they still do.
+    if (cover && (cover.id !== activeId || !membershipUnreadable(activeId))) cover = undefined;
+    if (fromLink) {
+      const kept = [...Object.keys(fromLink.changes.values), ...fromLink.changes.unset].filter((part) => touches(changes, part));
+      fromLink = fromLink.id === activeId && kept.length ? { id: activeId, changes: { values: {}, unset: kept as ViewPart[] } } : undefined;
+    }
     state = snapshot();
     for (const l of listeners) l(state);
   };
@@ -561,13 +576,16 @@ export function createViewStore(
   type ReadRecord = { raw: unknown; migrated: unknown };
   const readOf = (raw: unknown): ReadRecord => ({ raw, migrated: migrate(raw) });
   const parse = (read: ReadRecord) => StoredViewSchema.safeParse(read.migrated);
+  const noteParts = (id: string, set: string[], cleared: string[]) => {
+    if (set.length || cleared.length) setAside.set(id, { set, cleared });
+    else setAside.delete(id);
+  };
   /** Note which parts of a stored record were set aside, reporting those that change what it shows. */
   const noteSetAside = (rec: StoredView, read: ReadRecord) => {
     const raw = read.raw;
-    const values = foreignIn(read)?.values ?? {};
+    const { values = {}, unset = [] } = foreignIn(read) ?? {};
     const parts = Object.keys(values);
-    if (parts.length) setAside.set(rec.id, parts);
-    else setAside.delete(rec.id);
+    noteParts(rec.id, parts, unset);
     const shown = parts.filter((part) => part === 'ordering' || isMembershipPart(part));
     if (shown.length) {
       const what = shown.some(isMembershipPart) ? 'it cannot be shown (it would show other items than it holds)' : 'it shows in its base\'s order';
@@ -610,7 +628,18 @@ export function createViewStore(
   };
   /** Changes made over the active view, kept relative to it. */
   const setDraft = (draft: ViewShape) => {
-    changes = changesFor(activeId, draft, changes);
+    const before = state.draft;
+    const next = changesFor(activeId, draft, changes);
+    // A part this version cannot read (an ordering), changed by hand and now set back to what the
+    // view shows for it, is no change: saving it would put that fallback over the stored one.
+    const [was, is, view] = [before, draft, viewOrThrow(activeId)].map((look) => viewParts(look) as Record<string, unknown>) as [Record<string, unknown>, Record<string, unknown>, Record<string, unknown>];
+    for (const part of unreadable[activeId]?.parts ?? []) {
+      if (isMembershipPart(part) || (fromLink?.id === activeId && touches(fromLink.changes, part))) continue;
+      if (jsonEqual(was[part], is[part]) || !jsonEqual(is[part], view[part])) continue;
+      delete (next.values as Record<string, unknown>)[part];
+      next.unset = next.unset.filter((p) => p !== part);
+    }
+    changes = next;
   };
 
   /** Writes to one view run one after another. */
@@ -641,12 +670,25 @@ export function createViewStore(
     }
   };
 
+  /** The whole membership shown over the active view: the replaced parts and anything else the changes narrow. */
+  const coverNow = (): { id: string; overlay: ViewOverlay } => {
+    const overlay = emptyViewOverlay();
+    const shown = applyViewOverlay(viewOrThrow(activeId), changes);
+    const parts = new Set([...unreadable[activeId]!.parts, ...Object.keys(changes.values), ...changes.unset].filter(isMembershipPart));
+    for (const part of parts) writeExplicitly(overlay, shown, part);
+    return { id: activeId, overlay };
+  };
   /**
    * When the active view's membership can no longer be read (another version wrote it), keep what
-   * was shown, as changes over "All", rather than show the view with its filter left out.
+   * was shown, as changes over "All", rather than show the view with its filter left out. Changes
+   * that replace all it cannot read (a link's, say) already keep it: the view stays.
    */
   const keepShownIfUnreadable = (shown: ViewShape) => {
     if (!membershipUnreadable(activeId)) return;
+    if (coversMembership(activeId, changes)) {
+      if (cover?.id !== activeId || !coversMembership(activeId, cover.overlay)) cover = coverNow();
+      return;
+    }
     activeId = ALL_VIEW_ID;
     changes = viewOverlay(viewOrThrow(ALL_VIEW_ID), shown);
   };
@@ -693,9 +735,8 @@ export function createViewStore(
       }
       stored.set(id, next);
       // Only the parts written back as they were: one the new overlay sets or clears is no longer set aside.
-      const keptForeign = Object.keys(foreign?.values ?? {}).filter((part) => !Object.prototype.hasOwnProperty.call(next.overlay.values, part) && !(next.overlay.unset as string[]).includes(part));
-      if (keptForeign.length) setAside.set(id, keptForeign);
-      else setAside.delete(id);
+      const kept = (parts: string[]) => parts.filter((part) => !touches(next.overlay, part));
+      noteParts(id, kept(Object.keys(foreign?.values ?? {})), kept(foreign?.unset ?? []));
       touch(id);
       reindex();
       return next;
@@ -710,27 +751,24 @@ export function createViewStore(
       id = stored.get(id)!.base;
     }
     const anchor = id != null && byId.has(id) && stored.get(id)?.scope !== 'personal' ? id : ALL_VIEW_ID;
-    // Over a view with parts set aside, the link says what was shown for each of them (overlayOver).
-    const over = anchor === ALL_VIEW_ID || systemById.has(anchor) ? viewOverlay(viewOrThrow(anchor), state.draft) : overlayOver(anchor, state.draft, chosenIn(activeId, changes));
-    return isEmptyViewOverlay(over) ? { view: anchor } : { view: anchor, changes: over };
+    const link = (view: string, over: ViewOverlay): ViewUrlState => (isEmptyViewOverlay(over) ? { view } : { view, changes: over });
+    if (anchor !== ALL_VIEW_ID && !systemById.has(anchor)) {
+      // Over a view with parts set aside, the link says what was shown for each of them (overlayOver).
+      const over = overlayOver(anchor, state.draft, chosenIn(activeId, changes));
+      // A part this version does not know cannot be cleared in a link: then it says all that is shown, over "All".
+      return coversMembership(anchor, over) ? link(anchor, over) : link(ALL_VIEW_ID, viewOverlay(viewOrThrow(ALL_VIEW_ID), state.draft));
+    }
+    return link(anchor, viewOverlay(viewOrThrow(anchor), state.draft));
   };
 
   const applyUrl = (url: ViewUrlState | null): boolean => {
     const found = url ? byId.get(url.view) : undefined;
     // The link's changes are its top layer: they may set or clear the membership the view cannot read.
-    const blocked = (found && unreadable[found.id]?.parts.filter(isMembershipPart).filter((part) => !(url?.changes && (part in url.changes.values || (url.changes.unset as string[]).includes(part))))) ?? [];
-    const view = found && !blocked.length ? found : undefined;
+    const view = found && coversMembership(found.id, url?.changes) ? found : undefined;
     activeId = view ? view.id : ALL_VIEW_ID;
     changes = view && url?.changes ? changesFor(view.id, applyViewOverlay(view, url.changes), url.changes) : emptyViewOverlay();
-    linkCover = undefined;
-    if (view && unreadable[view.id]?.parts.some(isMembershipPart)) {
-      // The whole membership the link showed: the replaced parts and anything else it narrowed.
-      const cover = emptyViewOverlay();
-      const shown = applyViewOverlay(view, changes);
-      const parts = new Set([...unreadable[view.id]!.parts, ...Object.keys(changes.values), ...changes.unset].filter(isMembershipPart));
-      for (const part of parts) writeExplicitly(cover, shown, part);
-      linkCover = { id: view.id, overlay: cover };
-    }
+    cover = view && membershipUnreadable(view.id) ? coverNow() : undefined;
+    fromLink = view && url?.changes ? { id: view.id, changes: url.changes } : undefined;
     emit();
     return !url || !!view;
   };
@@ -805,7 +843,6 @@ export function createViewStore(
     const onto = base ?? (scope === 'personal' && active.scope !== 'personal' && active.id !== ALL_VIEW_ID ? active.id : undefined);
     if (onto !== undefined) {
       const below = viewOrThrow(onto);
-      if (membershipUnreadable(onto)) throw new Error(`saveAs: the membership of '${onto}' cannot be read by this version, so a view over it could not be shown`);
       if (scope === 'shared' && below.scope === 'personal') throw new Error(`saveAs: a shared view cannot rest on the personal view '${onto}'`);
     }
     const under = onto !== undefined ? resolve(onto).view : defaults;
@@ -814,14 +851,20 @@ export function createViewStore(
     if (byId.has(viewId)) throw new Error(`saveAs: a view '${viewId}' already exists`);
     // What the shown view chose holds over any base; a filter carries only its membership.
     const chosen = new Set([...shown.chosen].filter((part) => kind !== 'filter' || isMembershipPart(part)));
-    const rec = StoredViewSchema.parse({ id: viewId, name, scope, version: 1, ...(onto !== undefined ? { base: onto } : {}), overlay: overlayOver(onto, target, chosen) });
+    const overlay = overlayOver(onto, target, chosen);
+    if (onto !== undefined && !coversMembership(onto, overlay)) {
+      throw new Error(`saveAs: the membership of '${onto}' cannot be read by this version, so a view over it could not be shown`);
+    }
+    const rec = StoredViewSchema.parse({ id: viewId, name, scope, version: 1, ...(onto !== undefined ? { base: onto } : {}), overlay });
     await provider.create(rec);
     stored.set(viewId, rec);
     setAside.delete(viewId);
     touch(viewId);
     reindex();
     activeId = viewId;
-    changes = viewOverlay(viewOrThrow(viewId), state.draft);
+    const shownNow = state.draft; // edited since, or its base rewritten by a newer version meanwhile
+    changes = changesFor(viewId, shownNow);
+    keepShownIfUnreadable(shownNow);
     emit();
     return viewOrThrow(viewId);
   };
@@ -842,6 +885,7 @@ export function createViewStore(
       }
       activeId = id;
       changes = emptyViewOverlay();
+      fromLink = undefined;
       emit();
     },
     edit(change) {
@@ -867,13 +911,14 @@ export function createViewStore(
       emit();
     },
     /**
-     * Drop the unsaved changes. A view entered through a link that replaces the membership it
-     * cannot read goes back to the link's replacement, not to nothing (the view would then show
+     * Drop the unsaved changes. A view whose membership cannot be read (entered through a link that
+     * replaces it, or rewritten elsewhere) goes back to that replacement, not to nothing (the view would then show
      * other items than it holds): its changes stay that replacement, so `modified` stays true.
      */
     revert() {
-      const cover = linkCover?.id === activeId && membershipUnreadable(activeId) ? linkCover.overlay : undefined;
-      changes = cover ? { values: { ...cover.values }, unset: [...cover.unset] } : emptyViewOverlay();
+      const kept = cover?.id === activeId && membershipUnreadable(activeId) ? cover.overlay : undefined;
+      changes = kept ? { values: { ...kept.values }, unset: [...kept.unset] } : emptyViewOverlay();
+      fromLink = undefined;
       emit();
     },
     async save() {
@@ -921,9 +966,16 @@ export function createViewStore(
       const rec = storedOrThrow(id, 'remove');
       const children = [...stored.values()].filter((s) => s.base === id);
       // A child's look includes what this version cannot read (in its record or this one): re-basing it would lose that.
-      const blind = children.filter((c) => (unreadable[c.id]?.parts ?? []).some((part) => setAside.get(id)?.includes(part) || setAside.get(c.id)?.includes(part)));
+      // So does what it does not show thanks to this one, which clears a part this version does not know and the base sets.
+      const below = new Set(rec.base != null ? unreadableIn(rec.base) : []);
+      const clearedHere = (setAside.get(id)?.cleared ?? []).filter((part) => below.has(part));
+      const blindParts = (c: StoredView): string[] => [
+        ...(unreadable[c.id]?.parts ?? []).filter((part) => setAsideIn(id).includes(part) || setAsideIn(c.id).includes(part)),
+        ...clearedHere.filter((part) => !setAsideIn(c.id).includes(part) && !setAside.get(c.id)?.cleared.includes(part)),
+      ];
+      const blind = children.filter((c) => blindParts(c).length);
       if (blind.length) {
-        throw new Error(`remove: the views ${blind.map((c) => `'${c.id}'`).join(', ')} rest on '${id}' and have parts this version cannot read (${blind.map((c) => unreadable[c.id]!.parts.join(', ')).join('; ')}), so they could not keep how they look`);
+        throw new Error(`remove: the views ${blind.map((c) => `'${c.id}'`).join(', ')} rest on '${id}' and have parts this version cannot read (${blind.map((c) => blindParts(c).join(', ')).join('; ')}), so they could not keep how they look`);
       }
       // Views made over this one keep how they look: re-based onto its base, overlay recomputed.
       const under = rec.base != null ? resolve(rec.base).view : defaults;
