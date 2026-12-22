@@ -3,7 +3,7 @@
  * The registry here is a tiny fake, so the binding is tested with no component library.
  */
 
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createElement, act, useState, type ComponentType } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -175,10 +175,12 @@ describe('SchemaForm', () => {
     /** A host that validates on submit: `validate` gives the errors, now or later. */
     function mountHost({ validate, around = false, sections = [['size', 'name', 'count']], initial = {} }: Host) {
       let setErrors!: (e: Errors) => void;
+      let render!: () => void;
       const Host = () => {
         const [errors, set] = useState<Errors>(initial);
         const [value, setValue] = useState<Record<string, unknown>>({ name: '', size: 'm', count: 1 });
         setErrors = set;
+        render = () => setValue((v) => ({ ...v }));
         const forms = sections.map((fields, key) =>
           createElement(SchemaForm, { key, collection, value, onChange: setValue, registry: makeRegistry(), fields, errors, fallback: TextInput, as: around ? 'div' : 'form' }),
         );
@@ -197,6 +199,7 @@ describe('SchemaForm', () => {
         field,
         button: el.querySelector('button')!,
         setErrors: (e: Errors) => act(() => setErrors(e)),
+        render: () => act(() => render()),
         submit: () =>
           act(async () => {
             el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -251,7 +254,7 @@ describe('SchemaForm', () => {
       type('count', '3');
       next = { count: 'Too small' };
       const done = submit();
-      button.focus();
+      field('name').focus();
       await done;
       expect(document.activeElement).toBe(field('count')); // nothing was placed yet: this submit's error
     });
@@ -452,6 +455,267 @@ describe('SchemaForm', () => {
           host.remove();
         }
       }
+    });
+
+    const press = (target: EventTarget, type: 'pointerdown' | 'keydown', init: KeyboardEventInit = {}) =>
+      target.dispatchEvent(type === 'keydown' ? new KeyboardEvent(type, { bubbles: true, composed: true, ...init }) : new Event(type, { bubbles: true, composed: true }));
+
+    it('a click or a key after the submit ends the wait; a held key, a modifier, another click on the submit button do not (#212)', async () => {
+      const cases: [string, (host: Awaited<ReturnType<typeof mountSlow>>) => void, boolean][] = [
+        ['a click elsewhere', () => press(document.body, 'pointerdown'), true],
+        ['a key', ({ field }) => press(field('name'), 'keydown', { key: 'Escape' }), true],
+        ['Enter held down', ({ field }) => press(field('name'), 'keydown', { key: 'Enter', repeat: true }), false],
+        ['Tab on the submit button', ({ button }) => press(button, 'keydown', { key: 'Tab' }), true],
+        ['switching windows', ({ field }) => press(field('name'), 'keydown', { key: 'Alt' }), false],
+      ];
+      for (const [what, act_, ends] of cases) {
+        const host = await mountSlow();
+        act_(host);
+        await host.answer({ count: 'Too small' });
+        expect(document.activeElement, what).toBe(host.field(ends ? 'name' : 'count'));
+        host.el.remove();
+      }
+      const { el, field, setErrors } = mountHost({ validate: () => ({}) });
+      const send = el.querySelector('form')!.appendChild(document.createElement('button'));
+      await act(async () => {
+        el.querySelector('form')!.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: send }));
+        await new Promise((done) => setTimeout(done, 5));
+      });
+      press(send, 'pointerdown');
+      setErrors({ count: 'Too small' });
+      expect(document.activeElement).toBe(field('count'));
+    });
+
+    it('a second click where the submit button was does not end the wait; a click or a Tab there later does (#212)', async () => {
+      const box = { left: 10, right: 90, top: 10, bottom: 30, width: 80, height: 20 } as DOMRect;
+      const at = (x: number) => new MouseEvent('pointerdown', { bubbles: true, clientX: x, clientY: 20 });
+      for (const [what, act_, ends] of [
+        ['a second click', () => document.body.dispatchEvent(at(50)), false],
+        ['a click beside it', () => document.body.dispatchEvent(at(150)), true],
+        ['a click there much later', () => { const e = at(50); Object.defineProperty(e, 'timeStamp', { value: e.timeStamp + 5000 }); document.body.dispatchEvent(e); }, true],
+        ['Tab on the button', (send: Element) => press(send, 'keydown', { key: 'Tab' }), true],
+        ['a second Enter, on the page', () => press(document.body, 'keydown', { key: 'Enter' }), false],
+        ['Enter on the button', (send: Element) => press(send, 'keydown', { key: 'Enter' }), false],
+      ] as [string, (send: Element) => void, boolean][]) {
+        const { el, field, setErrors } = mountHost({ validate: () => ({}) });
+        const send = el.querySelector('form')!.appendChild(document.createElement('button'));
+        send.getBoundingClientRect = () => box;
+        send.focus(); // submitted by a script: no `submitter`
+        await act(async () => {
+          el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+          await new Promise((done) => setTimeout(done, 5));
+        });
+        act_(send);
+        setErrors({ count: 'Too small' });
+        expect(document.activeElement, what).toBe(ends ? send : field('count'));
+        el.remove();
+      }
+    });
+
+    it('a key pressed before a slow host is done with the submit counts (#212)', async () => {
+      const { el, setErrors, button } = mountHost({ validate: () => ({}) });
+      button.focus();
+      await act(async () => {
+        el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((done) => setTimeout(done));
+      });
+      await act(async () => {
+        el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        document.body.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Tab' }));
+        await new Promise((done) => setTimeout(done, 5));
+      });
+      setErrors({ count: 'Too small' });
+      expect(document.activeElement).toBe(button);
+    });
+
+    it('the focus on an element around the form, or on a cover that gives it back, does not end the wait (#212)', async () => {
+      for (const around of [true, false]) {
+        const { el, submit, field, setErrors } = mountHost({ validate: () => ({}) });
+        const cover = around ? el : document.body.appendChild(document.createElement('div'));
+        cover.tabIndex = -1;
+        const done = submit();
+        cover.focus();
+        await done;
+        if (!around) cover.blur();
+        setErrors({ count: 'Too small' });
+        expect(document.activeElement, `around ${around}`).toBe(field('count'));
+        cover.remove();
+      }
+    });
+
+    it('a cover that still has the focus when the errors arrive: it moves once the cover is gone or gives it back (#212)', async () => {
+      for (const how of ['removed', 'gives it back', 'clicked away']) {
+        const { el, submit, field, setErrors, render, button } = mountHost({ validate: () => ({}) });
+        const cover = document.body.appendChild(document.createElement('button'));
+        button.focus();
+        const done = submit();
+        cover.focus();
+        await done;
+        setErrors({ count: 'Too small' });
+        expect(document.activeElement, how).toBe(cover);
+        if (how === 'removed') {
+          cover.remove();
+          render(); // the errors stay the same
+        } else {
+          if (how === 'clicked away') press(cover, 'pointerdown');
+          act(() => button.focus());
+        }
+        expect(document.activeElement, how).toBe(how === 'clicked away' ? button : field('count'));
+        cover.remove();
+        el.remove();
+      }
+    });
+
+    it('fields enabled one render after the errors: the focus moves then, once (#212)', async () => {
+      const { el, submit, field, setErrors, render, button } = mountHost({ validate: () => ({}) });
+      button.focus();
+      await submit();
+      const fields = [...el.querySelectorAll('input')];
+      const focus = vi.spyOn(field('count'), 'focus');
+      for (const x of fields) x.disabled = true;
+      setErrors({ count: 'Too small' });
+      expect(document.activeElement).toBe(button);
+      for (const x of fields) x.disabled = false;
+      focus.mockClear();
+      render();
+      expect(document.activeElement).toBe(field('count'));
+      render();
+      expect(focus).toHaveBeenCalledTimes(1);
+      focus.mockRestore();
+      const at = mountHost({ validate: () => ({ name: 'Required' }) });
+      const once = vi.spyOn(at.field('name'), 'focus');
+      await at.submit(); // validated at once: chosen as the errors come, and again once the event is over
+      expect(document.activeElement).toBe(at.field('name'));
+      expect(once).toHaveBeenCalledTimes(1);
+    });
+
+    it('a shortcut that submits while another button has the focus: a later click on that button ends the wait (#212)', async () => {
+      const { el, field, setErrors, button } = mountHost({ validate: () => ({}) });
+      button.focus();
+      const submitEvent = new Event('submit', { bubbles: true, cancelable: true });
+      Object.defineProperty(submitEvent, 'timeStamp', { value: performance.now() - 5000 });
+      await act(async () => {
+        el.querySelector('form')!.dispatchEvent(submitEvent);
+        await new Promise((done) => setTimeout(done, 5));
+      });
+      press(button, 'pointerdown');
+      setErrors({ count: 'Too small' });
+      expect(document.activeElement).toBe(button);
+      expect(document.activeElement).not.toBe(field('count'));
+    });
+
+    it("the form's own invalid control gets the focus when only its error is new; an iframe the user went into keeps it (#212)", async () => {
+      const el = document.body.appendChild(document.createElement('div'));
+      const root = createRoot(el);
+      const render = (errors: Errors) =>
+        act(async () =>
+          root.render(
+            createElement('form', null, createElement('input', { id: 'own', 'aria-invalid': errors.own ? true : undefined }), createElement('iframe', { tabIndex: 0 }), createElement('button', { type: 'submit' }), createElement(SchemaForm, { collection, value: {}, onChange: () => {}, registry: makeRegistry(), fields: ['name'], errors })),
+          ),
+        );
+      const submit = () =>
+        act(async () => {
+          el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+          await new Promise((done) => setTimeout(done, 5));
+        });
+      await render({});
+      el.querySelector('button')!.focus();
+      await submit();
+      await render({ own: 'Required' });
+      expect(document.activeElement?.id).toBe('own');
+      el.querySelector('button')!.focus();
+      await render({});
+      await submit();
+      el.querySelector('iframe')!.focus();
+      expect(document.activeElement?.tagName).toBe('IFRAME');
+      await render({ own: 'Required' });
+      expect(document.activeElement?.tagName).toBe('IFRAME');
+      await act(async () => root.unmount());
+      el.remove();
+    });
+
+    it('two sections with fields of the same names keep their edits apart (#212)', async () => {
+      const el = document.body.appendChild(document.createElement('div'));
+      const root = createRoot(el);
+      const render = (b: Errors) =>
+        act(async () => root.render(createElement('form', null, ['billing', 'shipping'].map((key) => createElement(SchemaForm, { key, collection, value: {}, onChange: () => {}, registry: makeRegistry(), fields: ['name'], idPrefix: key, ...(key === 'shipping' ? { errors: b } : {}) })))));
+      const none = {};
+      await render(none);
+      const [billing, shipping] = el.querySelectorAll('input');
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(billing, 'x');
+        billing!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((done) => setTimeout(done, 5));
+      });
+      await render({ name: 'Required' });
+      expect(document.activeElement).toBe(shipping);
+      await act(async () => root.unmount());
+      el.remove();
+    });
+
+    it('a late error takes no focus from what the submit opened outside the form; a button outside it may have submitted (#212)', async () => {
+      const outside = document.body.appendChild(document.createElement('button'));
+      const dialog = document.body.appendChild(document.createElement('input'));
+      for (const opens of [true, false]) {
+        const { submit, field, setErrors } = mountHost({ validate: () => ({}) });
+        outside.focus();
+        await submit();
+        if (opens) dialog.focus();
+        setErrors({ count: 'Too small' });
+        expect(document.activeElement).toBe(opens ? dialog : field('count'));
+      }
+      outside.remove();
+      dialog.remove();
+    });
+
+    it('a group of radio buttons gets the focus on the checked one (#212)', () => {
+      const el = document.body.appendChild(document.createElement('div'));
+      el.innerHTML = `<form><input type="radio" name="size" checked></form>
+        <form id="f"><div data-field="size" data-invalid="">${['s', 'm', 'l'].map((v) => `<input type="radio" name="size" value="${v}">`).join('')}</div></form>`;
+      const form = el.querySelector<HTMLElement>('#f')!;
+      const [s, m] = form.querySelectorAll('input');
+      expect(focusFirstInvalid(form)).toBe(s);
+      m!.checked = true;
+      expect(focusFirstInvalid(form)).toBe(m);
+      m!.blur();
+      m!.focus = () => {}; // hidden, say
+      expect(focusFirstInvalid(form)).toBe(s);
+      m!.disabled = true;
+      expect(focusFirstInvalid(form)).toBe(s);
+      el.remove();
+    });
+
+    it('two records shown one after the other beside a static section: an edit of the first says nothing about the second (#212)', async () => {
+      const same = { name: 'Required' };
+      const page = await mountRecord(document.body);
+      await page.render(['1', 'more'], same);
+      page.type('name');
+      await page.render(['2', 'more'], same);
+      await page.submit();
+      expect(document.activeElement).toBe(page.field('name'));
+      await page.unmount();
+    });
+
+    it('sections with errors of their own: when an old error of one clears after a new one of another came, the choice is made again (#212)', async () => {
+      const el = document.body.appendChild(document.createElement('div'));
+      const root = createRoot(el);
+      const render = (a: Errors, b: Errors) =>
+        act(async () => root.render(createElement('form', null, [[['name'], a], [['count'], b]].map(([fields, errors], key) => createElement(SchemaForm, { key, collection, value: {}, onChange: () => {}, registry: makeRegistry(), fallback: TextInput, fields: fields as string[], errors: errors as Errors })))));
+      const [oldA, newB] = [{ name: 'Required' }, { count: 'Too small' }];
+      await render(oldA, {});
+      await act(async () => {
+        el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((done) => setTimeout(done, 5));
+      });
+      await render(oldA, newB);
+      expect(document.activeElement).toBe(el.querySelector('[name="name"]'));
+      await render({}, newB);
+      expect(document.activeElement).toBe(el.querySelector('[name="count"]'));
+      await act(async () => root.unmount());
+      el.remove();
     });
 
     it('sections of one form know of each other\'s edits', async () => {
