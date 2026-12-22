@@ -1492,3 +1492,109 @@ describe('saved-view store: what a link or a refresh left does not outlive it (#
     expect([...Object.keys(changes.values), ...changes.unset]).toContain(F);
   });
 });
+
+describe('remove, when what it reads is late, gone or cannot be read (#187)', () => {
+  const FILTER = 'membership.rule.filter';
+  const jazz = { field: 'genre', operator: 'eq', value: 'jazz' };
+  const stored = (id: string, base?: string, values: object = {}, unset: string[] = []) =>
+    ({ id, name: id, scope: 'shared', version: 1, ...(base ? { base } : {}), overlay: { values, unset } }) as unknown as StoredView;
+  const open = async (rows: StoredView[]) => {
+    const storage = memory(rows);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    return { storage, views };
+  };
+  /** The filter a new store shows for a view: what was really stored. */
+  const filterOf = async (storage: ReturnType<typeof memory>, id: string) => {
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    return views.get().views.find((v) => v.id === id)?.membership.rule?.filter;
+  };
+
+  it('a view already deleted elsewhere: the ones left over it keep their filter', async () => {
+    const { storage, views } = await open([stored('a', undefined, { [FILTER]: jazz }), stored('mine', 'a')]);
+    await storage.delete('a');
+    expect(await views.remove('a')).toEqual({ rebased: ['mine'] });
+    expect(await filterOf(storage, 'mine')).toEqual(jazz);
+  });
+
+  it('a list that lags hides neither a view just saved over it, nor where one was moved to', async () => {
+    const { storage, views } = await open([stored('a', undefined, { [FILTER]: jazz }), stored('b', 'a'), stored('c', 'b')]);
+    const old = structuredClone(await storage.getList({}));
+    views.select('a');
+    await views.saveAs('mine', { id: 'mine', base: 'a' });
+    storage.getList = async () => structuredClone(old);
+    expect(await views.remove('b')).toEqual({ rebased: ['c'] });
+    expect((await views.remove('a')).rebased.sort()).toEqual(['c', 'mine']);
+    expect(views.get()).toMatchObject({ activeId: 'mine', modified: false });
+    storage.getList = memory([(await storage.getOne('c')) as StoredView, (await storage.getOne('mine')) as StoredView]).getList;
+    expect([await filterOf(storage, 'c'), await filterOf(storage, 'mine')]).toEqual([jazz, jazz]);
+  });
+
+  it('a list that leaves out the view below: a filter cleared over it stays cleared', async () => {
+    const { storage, views } = await open([stored('a', undefined, { [FILTER]: jazz }), stored('b', 'a'), stored('c', 'b', {}, [FILTER])]);
+    const list = storage.getList;
+    storage.getList = async (params) => {
+      const answer = await list(params);
+      return { ...answer, data: answer.data.filter((v) => v.id !== 'a') };
+    };
+    await views.remove('b');
+    expect(await storage.getOne('c')).toMatchObject({ base: 'a', overlay: { unset: [FILTER] } });
+  });
+
+  it('bases that form a loop, with a filter this version cannot read further round: refused', async () => {
+    const newer = { field: 'genre', operator: 'fromANewerVersion', value: 1 };
+    const { storage, views } = await open([stored('b', 'd'), stored('d', 'e'), stored('e', 'b', { [FILTER]: newer })]);
+    await expect(views.remove('d')).rejects.toThrow("have parts this version cannot read");
+    expect(await storage.getOne('b')).toMatchObject({ base: 'd', version: 1 });
+  });
+
+  it('a view over it that becomes unreadable while another is moved: refused, and it stays', async () => {
+    const { storage, views } = await open([stored('a', undefined, { [FILTER]: jazz }), stored('c1', 'a'), stored('c2', 'a')]);
+    const update = storage.updateIfVersion!;
+    storage.updateIfVersion = async (id, body, expected) => {
+      if (id === 'c1') {
+        await storage.update('c2', { scope: 'someNewScope', version: 2 } as never);
+        await views.refresh();
+      }
+      return update(id, body, expected);
+    };
+    await expect(views.remove('a')).rejects.toThrow("'c2' rest on 'a' and cannot be read");
+    expect(await storage.getOne('a')).toMatchObject({ id: 'a' });
+  });
+
+  it('two renames asked for before it, the first refused: a version nobody saw is not deleted', async () => {
+    const { storage, views } = await open([stored('a')]);
+    await storage.update('a', { version: 2, overlay: { values: { [FILTER]: jazz }, unset: [] } } as never);
+    const [first, second, removed] = await Promise.allSettled([views.rename('a', 'x'), views.rename('a', 'y'), views.remove('a')]);
+    expect([first.status, second.status, removed.status]).toEqual(['rejected', 'fulfilled', 'rejected']);
+    expect(await storage.getOne('a')).toMatchObject({ version: 3, overlay: { values: { [FILTER]: jazz } } });
+  });
+
+  it('a storage that fills in `pinned: false` is no change by someone else', async () => {
+    const { storage, views } = await open([]);
+    await views.saveAs('n', { id: 'n' });
+    await storage.update('n', { pinned: false });
+    expect(await views.remove('n')).toEqual({ rebased: [] });
+  });
+
+  it('when it fails, a version read meanwhile is shown; one gone meanwhile can be removed again', async () => {
+    const { storage, views } = await open([stored('a'), stored('c', 'a')]);
+    const update = storage.updateIfVersion!;
+    const failAfter = (change: () => Promise<unknown>) => {
+      storage.updateIfVersion = async () => {
+        await change();
+        await views.refresh();
+        throw new Error('offline');
+      };
+    };
+    failAfter(() => storage.update('a', { version: 2, name: 'theirs' }));
+    await expect(views.remove('a')).rejects.toThrow('offline');
+    expect(views.get().views.find((v) => v.id === 'a')).toMatchObject({ name: 'theirs' });
+    failAfter(() => storage.delete('a'));
+    await expect(views.remove('a')).rejects.toThrow('offline');
+    storage.updateIfVersion = update;
+    expect(await views.remove('a')).toEqual({ rebased: ['c'] });
+    expect(await storage.getOne('c')).toMatchObject({ base: null });
+  });
+});
