@@ -231,15 +231,27 @@ export function createTieredProvider<T extends Record<string, any>>(
   }
 
   /**
-   * Run a write. One that fails may have been done in part, or for some of the items: drop their cached
-   * copies, so the next read asks the cold tier. A cold tier that does not answer leaves them, to be read offline.
+   * Run a write. One that fails may have been done in part, or for some of the items, so their cached
+   * copies are read again from the cold tier. A copy stays as it is when that read fails: it may be
+   * all there is offline.
    */
-  async function forgottenOnFailure<R>(ids: string[], write: () => Promise<R>): Promise<R> {
+  async function rereadOnFailure<R>(ids: string[], write: () => Promise<R>): Promise<R> {
     try {
       return await write();
     } catch (error) {
-      const answers = isNotFound(error) || (await cold.getList({ pagination: { page: 1, pageSize: 1 } }).then(() => true, () => false));
-      if (answers) await cacheJob(() => forget(ids));
+      if (ids.length === 1 && isNotFound(error)) await cacheJob(() => forget(ids));
+      else {
+        for (const id of ids) {
+          const copy = await cachedCopy(id);
+          if (copy !== 'unknown' && copy.item === undefined) continue;
+          try {
+            await refresh([await cold.getOne(id)]);
+          } catch (readError) {
+            if (isNotFound(readError)) await cacheJob(() => forget([id]));
+            else if (fallbackOn(readError)) break; // unreachable: the others would fail too
+          }
+        }
+      }
       throw error;
     }
   }
@@ -380,24 +392,24 @@ export function createTieredProvider<T extends Record<string, any>>(
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
-      const item = await forgottenOnFailure([id], () => cold.update(id, data));
+      const item = await rereadOnFailure([id], () => cold.update(id, data));
       await refresh([item]);
       return item;
     },
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
-      const items = await forgottenOnFailure(ids, () => cold.updateMany(ids, data));
+      const items = await rereadOnFailure(ids, () => cold.updateMany(ids, data));
       await refresh(items);
       return items;
     },
 
     async delete(id: string): Promise<void> {
-      await forgottenOnFailure([id], () => cold.delete(id));
+      await rereadOnFailure([id], () => cold.delete(id));
       await cacheJob(() => forget([id]));
     },
 
     async deleteMany(ids: string[]): Promise<void> {
-      await forgottenOnFailure(ids, () => cold.deleteMany(ids));
+      await rereadOnFailure(ids, () => cold.deleteMany(ids));
       await cacheJob(() => forget(ids));
     },
 
