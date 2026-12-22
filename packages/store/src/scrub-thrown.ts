@@ -673,19 +673,26 @@ export function scrubThrown(
     if (typeof slot.value === 'function' && value !== slot.value && HOOKS.has(slot.key!)) return;
     Object.defineProperty(t, slot.newKey ?? slot.key!, { value, enumerable, writable: true, configurable: true });
   };
-  /** An accessor that gave a function, which may close over the original: asked on the copy, for a function only. */
-  const defineAsked = (copy: object, slot: Slot): void => {
-    if (HOOKS.has(slot.key!)) return; // see `setHooks`
-    const ask = Reflect.getOwnPropertyDescriptor(slot.holder!, slot.key!)?.get;
+  /**
+   * An accessor that gave a function, which may close over the original: asked on the copy, for a
+   * function only. Not one of a prototype the copy does not have: that was left out for its text.
+   */
+  const defineAsked = (copy: object, { holder, key }: Slot): void => {
+    if (HOOKS.has(key!) || !Object.prototype.isPrototypeOf.call(holder!, copy)) return; // for hooks see `setHooks`
+    const { get: ask, set } = Reflect.getOwnPropertyDescriptor(holder!, key!) ?? {};
     const get = function (this: unknown): unknown {
+      Reflect.deleteProperty(copy, key!); // the class's accessor may look for a field it stored itself, or store one
       try {
         const given = ask?.call(this);
         return typeof given === 'function' ? given : undefined;
       } catch {
         return undefined;
+      } finally {
+        if (!Object.hasOwn(copy, key!)) Object.defineProperty(copy, key!, asked);
       }
     };
-    Object.defineProperty(copy, slot.key!, { get, enumerable: false, configurable: true });
+    const asked: PropertyDescriptor = { get, set, enumerable: false, configurable: true };
+    Object.defineProperty(copy, key!, asked);
   };
   /** Guard the methods a logger calls that `copy` has from its class; one that is an own field or an accessor is replaced. */
   const setHooks = (obj: object, copy: object): void => {

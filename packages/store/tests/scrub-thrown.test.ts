@@ -990,6 +990,36 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
     for (const key in v) expect(() => v[key]).not.toThrow();
   });
 
+  it('an accessor asked on the copy is still the class\'s: it can be set, store a field, look for its own', () => {
+    class Socket {
+      url = NEEDLE;
+      stored?: () => string;
+      get onerror() { return this.stored; }
+      set onerror(f) { this.stored = f; }
+      get show() { // stores a function bound to the object it is read on, as an autobind decorator does
+        if (Object.hasOwn(this, 'show')) return () => 'unbound';
+        const bound = () => this.url;
+        Object.defineProperty(this, 'show', { value: bound, configurable: true, writable: true });
+        return bound;
+      }
+    }
+    const socket = new Socket();
+    socket.stored = () => 'first';
+    const { v } = scrub({ v: socket }) as any;
+    v.onerror = () => 'second';
+    expect(v.onerror()).toBe('second');
+    const { show } = v;
+    expect([show(), v.show()]).toEqual(['[secret]', '[secret]']);
+  });
+
+  it('an accessor of a prototype left out for its text is left out too', () => {
+    const client = { url: NEEDLE, get go() { return () => client.url; } };
+    const { v } = scrub({ v: Object.create(client) }) as any;
+    expect(v.go).toBeUndefined();
+    const e = Object.setPrototypeOf(new Error('x'), Object.setPrototypeOf({ url: NEEDLE, get go() { return () => NEEDLE; } }, Error.prototype));
+    expect((scrub(e) as any).go).toBeUndefined();
+  });
+
   it('an error whose accessor reads a collection keeps its identity', () => {
     for (const hold of [(e: Error) => new Map([['a', e]]), (e: Error) => new Set([e])]) {
       class BatchError extends Error {
