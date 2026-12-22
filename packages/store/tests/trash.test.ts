@@ -163,20 +163,38 @@ describe('withTrash: reading many ids (#183)', () => {
   }
   const all = Array.from({ length: 30 }, (_, i) => `s${i}`);
 
-  it('one query where the store filters; an item already in the Trash keeps its mark', async () => {
-    for (const caps of [{ serverFilter: true }, { serverFilter: ['id'] }, { serverFilter: true, filterOperators: { '*': ['eq', 'in'] } }]) {
+  it('one query where the store filters; only an id it does not give is read by itself', async () => {
+    for (const caps of [{ serverFilter: true }, { serverFilter: ['id', 'deletedAt'] }, { serverFilter: true, filterOperators: { '*': ['eq', 'in', 'isNull'] } }]) {
       const { base, store, reads } = counting(caps);
-      await base.update('s1', { deletedAt: 'before' });
-      expect(await withTrash(store).moveToTrash(all)).toEqual(all.filter((id) => id !== 's1'));
+      expect(await withTrash(store).moveToTrash(all.slice(5))).toEqual(all.slice(5));
       expect(reads).toMatchObject({ one: 0, list: 1 });
-      expect((await base.getOne('s1')).deletedAt).toBe('before');
+      await base.update('s7', { deletedAt: 'before' });
+      expect(await withTrash(store).moveToTrash(all.slice(0, 8))).toEqual(all.slice(0, 5));
+      expect(reads).toMatchObject({ one: 3, list: 2 });
+      expect((await base.getOne('s7')).deletedAt).toBe('before');
     }
+  });
+
+  it('a list that still shows an old mark, or shows none, neither skips an item nor marks it twice', async () => {
+    const { base, store } = counting({ serverFilter: true });
+    const songs = withTrash(store, { stamp: () => 'now' });
+    await base.update('s1', { deletedAt: 'before' });
+    const old = structuredClone((await base.getList({})).data);
+    const listing = (rows: Song[]) => withTrash({ ...store, getList: (params) => createInMemoryProvider<Song>(structuredClone(rows)).getList(params) }, { stamp: () => 'now' });
+    await songs.restore(['s1']);
+    await listing(old).deleteMany(['s1', 's2']); // the list lags behind the restore
+    expect((await base.getOne('s1')).deletedAt).toBe('now');
+    // The store filters on the mark, and leaves it out of the rows it lists.
+    const summary = withTrash({ ...store, getList: async (params) => { const got = await base.getList(params); return { ...got, data: got.data.map(({ deletedAt: _, ...row }) => row as Song) }; } }, { stamp: () => 'later' });
+    expect(await summary.moveToTrash(['s1', 's3'])).toEqual(['s3']);
+    expect((await base.getOne('s1')).deletedAt).toBe('now');
   });
 
   it('else one by one, a few at once: no filter in the store, none on the id, or an id read by `idOf`', async () => {
     for (const [caps, options] of [
       [{}, {}],
       [{ serverFilter: ['genre'] }, {}],
+      [{ serverFilter: ['id'] }, {}], // the mark would be filtered in JS
       [{ serverFilter: true, filterOperators: { id: ['eq'] } }, {}],
       [{ serverFilter: true }, { idOf: (s: Song) => s.id }],
       [{}, { concurrency: 3 }],

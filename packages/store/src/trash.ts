@@ -23,11 +23,11 @@
  * adapter keeps it in its database. **Remove** (from a playlist, a tag) is membership, not this.
  */
 
-import type { FilterExpression, IdOf, ItemId, Selection, View } from '@zodal/core';
+import type { FilterExpression, FilterOperator, IdOf, ItemId, Selection, View } from '@zodal/core';
 import { defaultIdOf } from '@zodal/core';
 import type { DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { Version } from './versioning.js';
-import { NotFound, isNotFound } from './not-found.js';
+import { NotFound } from './not-found.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
 import { fetchByIds, getManyByField } from './by-ids.js';
@@ -54,8 +54,9 @@ export interface WithTrashOptions<T> {
   idOf?: IdOf<T>;
   /**
    * The field holding the ids the provider goes by, so that many ids are read with one query (`in`,
-   * per 100 ids) where the provider says it filters on it (`serverFilter`). Default: `'id'`, or none
-   * when `idOf` is given: then ids are read with `getOne`.
+   * per 100 ids) where the provider says it filters on it and on the mark (`serverFilter`,
+   * `filterOperators`). Default: `'id'`, or none when `idOf` is given: then ids are read with
+   * `getOne`. Give it when the provider goes by another field and its items also have an `id`.
    */
   idField?: string;
   /** At most this many `getOne` calls at once, when ids are read one by one. Default: 8. */
@@ -150,27 +151,40 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     return item;
   }
 
-  /** Whether the provider itself answers a query for ids (one that filters in JS would read all it holds). */
-  const filtersIds = (): boolean => {
-    const { serverFilter, filterOperators } = provider.getCapabilities?.() ?? DEFAULT_CAPABILITIES;
-    if (idField === undefined || !(serverFilter === true || (Array.isArray(serverFilter) && serverFilter.includes(idField)))) return false;
-    const operators = filterOperators?.[idField] ?? filterOperators?.['*'];
-    return !operators || operators.includes('in');
+  /** Whether the provider itself answers a query for live items by id (one that filters in JS would read all it holds). */
+  const queriesLive = (): boolean => {
+    let capabilities: ProviderCapabilities | undefined;
+    try {
+      capabilities = provider.getCapabilities?.();
+    } catch {
+      return false; // it does not say
+    }
+    const { serverFilter, filterOperators } = capabilities ?? DEFAULT_CAPABILITIES;
+    const takes = (name: string, operator: FilterOperator) =>
+      (serverFilter === true || (Array.isArray(serverFilter) && serverFilter.includes(name))) &&
+      (filterOperators?.[name] ?? filterOperators?.['*'] ?? [operator]).includes(operator);
+    return idField !== undefined && takes(idField, 'in') && takes(field, 'isNull');
   };
 
   /**
    * The live ones among these ids: trashing again would move an item's mark (and its retention
-   * clock), and an id that does not exist is skipped, as `deleteMany` skips it (the contract). An id
-   * a query does not find is asked for by itself before it counts as absent: a list may lag, or come
-   * from a cache while the store is offline. So is every id when the query fails (a store whose ids
-   * are in another field). A failure to read one rejects: never "nothing to trash".
+   * clock), and an id that does not exist (`NotFound`, or nothing given) is skipped, as `deleteMany`
+   * skips it (the contract).
+   *
+   * The query asks for live items only, and is trusted only for what it finds. Any other id is read by
+   * itself before it is skipped: the list may lag, come from a cache while the store is offline, or
+   * not know the ids. So is every id when the query fails. A failure to read one rejects: never
+   * "nothing to trash". (A list that still shows an item trashed a moment ago as live gives it a new mark.)
    */
   async function liveAmong(ids: readonly ItemId[]): Promise<ItemId[]> {
-    const queried = ids.length > 1 && filtersIds() ? await getManyByField(provider, idField!, ids).catch(() => new Map<string, T>()) : new Map<string, T>();
-    const read = await fetchByIds(provider, [...new Set(ids)].filter((id) => !queried.has(String(id))), { concurrency });
+    const byQuery = ids.length > 1 && queriesLive()
+      ? await getManyByField<T>({ getList: scoped(live) }, idField!, ids).catch(() => new Map<string, T>())
+      : new Map<string, T>();
+    const byOne = await fetchByIds(provider, [...new Set(ids)].filter((id) => !byQuery.has(String(id))), { concurrency });
     return ids.filter((id) => {
-      const item = queried.get(String(id)) ?? read.get(id);
-      return item != null && markOf(item) == null;
+      if (byQuery.has(String(id))) return true;
+      const item = byOne.get(id);
+      return item !== undefined && markOf(item) == null;
     });
   }
 

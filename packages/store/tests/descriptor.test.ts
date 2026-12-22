@@ -318,7 +318,7 @@ describe('errors of a created provider (#27)', () => {
       getList: async () => { throw Object.assign(new Error('x'), { name: 'FoundError' }); },
     })), { ...options, credentials: { ...options.credentials, secretAccessKey: 'Found' } });
     const error: any = await caught(() => p.getOne('1'));
-    expect(isNotFound(error)).toBe(true);
+    expect(error.name).toBe('NotFound'); // what `isNotFound` goes by across package copies
     expect(error.message).not.toContain('Found');
     expect(((await caught(() => p.getList({}))) as Error).name).toBe('[secret]Error');
   });

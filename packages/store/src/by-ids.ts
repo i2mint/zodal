@@ -121,7 +121,7 @@ export async function fetchByIds<T>(
   const ops = declared && (declared[idField!] ?? declared['*']); // '*': the list for every field without its own
   if (idField !== undefined && (!ops || ops.includes('in'))) return getManyByField(provider, idField, ids);
   if (idField !== undefined && !ops!.includes('eq')) {
-    throw new TypeError(`the provider takes neither 'in' nor 'eq' on '${idField}'; it cannot be asked for items by it`);
+    throw new TypeError(`resolveSelectionItems: the provider takes neither 'in' nor 'eq' on '${idField}'; it cannot be asked for items by it`);
   }
   // With idField, the keys may not be the provider's ids: ask by the field (eq), never getOne. A
   // row counts only when its field is the key (a provider may ignore a filter); a key that reads
