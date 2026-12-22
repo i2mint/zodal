@@ -23,6 +23,7 @@
  */
 
 import { isNotFound } from './not-found.js';
+import { getManyByField } from './by-ids.js';
 import type { DataProvider, GetListParams, GetListResult, DataChangeEvent } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
@@ -240,6 +241,23 @@ export function createTieredProvider<T extends Record<string, any>>(
     }
   }
 
+  /**
+   * Run a write of several items. One that fails may have been done for some of them, so the cached
+   * copies are brought in line with what the cold tier holds now (left as they are if it does not answer).
+   */
+  async function resynced<R>(ids: string[], write: () => Promise<R>): Promise<R> {
+    try {
+      return await write();
+    } catch (error) {
+      const held = await getManyByField(cold, idField, ids).catch(() => undefined);
+      if (held) {
+        await refresh([...held.values()]);
+        await cacheJob(() => forget(ids.filter((id) => !held.has(String(id)))));
+      }
+      throw error;
+    }
+  }
+
   async function enforceBudget(): Promise<void> {
     const [{ data: items }, { data: log }] = await Promise.all([
       hot.getList({}),
@@ -382,7 +400,7 @@ export function createTieredProvider<T extends Record<string, any>>(
     },
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
-      const items = await cold.updateMany(ids, data);
+      const items = await resynced(ids, () => cold.updateMany(ids, data));
       await refresh(items);
       return items;
     },
@@ -393,7 +411,7 @@ export function createTieredProvider<T extends Record<string, any>>(
     },
 
     async deleteMany(ids: string[]): Promise<void> {
-      await cold.deleteMany(ids);
+      await resynced(ids, () => cold.deleteMany(ids));
       await cacheJob(() => forget(ids));
     },
 

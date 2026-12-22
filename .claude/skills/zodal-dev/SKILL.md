@@ -81,7 +81,9 @@ Collections with both metadata (small/queryable) and content (large/opaque) fiel
 ### Store (`@zodal/store`)
 - `createBifurcatedProvider()` in `packages/store/src/bifurcated-provider.ts`
 - `splitFields()` utility: partition an object into metadata + content portions
-- Writes: metadata first (commit point), then content; compensate on failure
+- `create`: metadata first (commit point), then content; takes both back on failure
+- `update` and `delete`: content first, so a content failure leaves the metadata as it was; nothing is taken back
+- A `ContentRef` in a write means "unchanged"
 - Reads: `getList` queries metadata provider only; content fields become `ContentRef`
 - Capabilities: query caps from metadata provider, CRUD caps intersected
 

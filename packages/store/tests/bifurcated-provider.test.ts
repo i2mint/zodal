@@ -10,6 +10,8 @@ import { describe, it, expect } from 'vitest';
 import { isContentRef } from '@zodal/core';
 import { createInMemoryProvider } from '../src/in-memory.js';
 import { createBifurcatedProvider, splitFields } from '../src/bifurcated-provider.js';
+import type { DataProvider } from '../src/data-provider.js';
+import { createTieredProvider } from '../src/tiered-provider.js';
 
 // ============================================================================
 // Test Data
@@ -578,13 +580,11 @@ describe('BifurcatedProvider — a failure of the content store is never passed 
     expect((await contentProvider.getOne('1')).attachment).toBe('old');
   });
 
-  it('update of both says which half was written, and can be repeated', async () => {
+  it('update of both leaves the other fields as they were, and can be repeated', async () => {
     const { metadataProvider, contentProvider, state, make } = failing('update');
     const provider = make();
-    const error = await provider.update('1', { title: 'A2', attachment: 'new' }).then(() => undefined, (e: Error) => e);
-    expect(error?.message).toBe('Item 1: the content (attachment) was not updated, the other fields were: 503 slow down');
-    expect(error?.cause).toMatchObject({ status: 503 });
-    expect((await metadataProvider.getOne('1')).title).toBe('A2');
+    await expect(provider.update('1', { title: 'A2', attachment: 'new' })).rejects.toMatchObject({ status: 503 });
+    expect((await metadataProvider.getOne('1')).title).toBe('A');
     state.broken = false;
     expect(await provider.update('1', { title: 'A2', attachment: 'new' })).toMatchObject({ id: '1', title: 'A2' });
     expect((await contentProvider.getOne('1')).attachment).toBe('new');
@@ -639,5 +639,84 @@ describe('BifurcatedProvider — a failure of the content store is never passed 
     const provider = createBifurcatedProvider<Doc>({ metadataProvider, contentProvider: blobs, contentFields });
     await expect(provider.update('9', { attachment: 'x' })).rejects.toMatchObject({ name: 'NotFound' });
     expect(written).toEqual([]);
+  });
+
+  /** A store of bytes per item and field: it takes any id, and writes one field after the other. */
+  function blobStore(failOn?: string) {
+    const blobs = new Map<string, any>();
+    const put = async (id: string, data: Record<string, any>) => {
+      for (const [field, value] of Object.entries(data)) {
+        if (field === 'id') continue;
+        if (field === failOn) throw down();
+        blobs.set(`${id}/${field}`, value);
+      }
+      return { id, ...data };
+    };
+    const drop = async (id: string) => [...blobs.keys()].filter((k) => k.startsWith(`${id}/`)).forEach((k) => blobs.delete(k));
+    const store = { ...createInMemoryProvider<Record<string, any>>([]), create: (d: any) => put(d.id, d), update: put, delete: drop };
+    return { blobs, store: store as unknown as DataProvider<Record<string, any>> };
+  }
+
+  it('setContent writes nothing for a missing item, also to a store that takes content of any id', async () => {
+    const { metadataProvider } = createProviders();
+    const { blobs, store } = blobStore();
+    const provider = createBifurcatedProvider<Doc>({ metadataProvider, contentProvider: store, contentFields });
+    await expect(provider.setContent!('9', 'attachment', 'ghost')).rejects.toMatchObject({ name: 'NotFound' });
+    expect([...blobs]).toEqual([]);
+  });
+
+  it('a create that fails halfway through its content leaves none of it', async () => {
+    const { metadataProvider } = createProviders();
+    const { blobs, store } = blobStore('b');
+    const provider = createBifurcatedProvider<any>({ metadataProvider, contentProvider: store, contentFields: ['a', 'b'] });
+    await expect(provider.create({ id: 'x', a: '1', b: '2' })).rejects.toMatchObject({ status: 503 });
+    expect([...blobs]).toEqual([]);
+    expect((await metadataProvider.getList({})).total).toBe(0);
+  });
+
+  it('a create that cannot be taken back says so', async () => {
+    const { metadataProvider } = createProviders();
+    const { store } = blobStore('attachment');
+    const stuck = { ...metadataProvider, delete: () => Promise.reject(new Error('read-only now')) };
+    const provider = createBifurcatedProvider<Doc>({ metadataProvider: stuck, contentProvider: store, contentFields });
+    const error = await provider.create({ id: 'x', title: 'X', attachment: '1' }).then(() => undefined, (e: Error) => e);
+    expect(error?.message).toBe('Item x was not created: 503 slow down. What was already written could not be deleted again: the item.');
+    expect(error?.cause).toMatchObject({ status: 503 });
+  });
+
+  it('an item written back as it was read keeps its content, and gets none if it had none', async () => {
+    const { metadataProvider, contentProvider } = createProviders([{ id: '1', title: 'A' }, { id: '2', title: 'B' }], [{ id: '1', attachment: 'old' }]);
+    const provider = createBifurcatedProvider<any>({ metadataProvider, contentProvider, contentFields });
+    for (const id of ['1', '2']) await provider.update(id, { ...(await provider.getOne(id)), title: 'New' });
+    expect(await provider.getContent!('1', 'attachment')).toBe('old');
+    expect(await provider.headContent!('2', 'attachment')).toBeNull();
+    await provider.create({ ...(await provider.getOne('1')), id: '3' });
+    expect(await provider.headContent!('3', 'attachment')).toBeNull();
+    expect((await metadataProvider.getOne('1')).title).toBe('New');
+  });
+
+  it('two first writes at once both land', async () => {
+    const { metadataProvider, contentProvider } = createProviders([{ id: '1', title: 'A' }]);
+    const provider = createBifurcatedProvider<any>({ metadataProvider, contentProvider, contentFields: ['a', 'b'] });
+    await Promise.all([provider.setContent!('1', 'a', 'x'), provider.setContent!('1', 'b', 'y')]);
+    expect(await contentProvider.getOne('1')).toMatchObject({ a: 'x', b: 'y' });
+  });
+
+  it('an eager getOne keeps a numeric id', async () => {
+    const metadataProvider = createInMemoryProvider<Record<string, any>>([{ id: 1, title: 'A' }]);
+    const provider = createBifurcatedProvider<any>({ metadataProvider, contentProvider: createInMemoryProvider<Record<string, any>>([]), contentFields, detailStrategy: 'eager' });
+    await provider.update('1', { attachment: 'x' });
+    expect(await provider.getOne('1')).toMatchObject({ id: 1, attachment: 'x' });
+  });
+
+  it('a cache over it follows a bulk write that failed for some items', async () => {
+    for (const op of ['update', 'delete'] as const) {
+      const { make } = failing(op, ['1']);
+      const tier = createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold: make(), residency: createInMemoryProvider<any>([]) } as any);
+      for (const id of ['1', '2']) await tier.getOne(id);
+      const write = op === 'update' ? tier.updateMany(['1', '2'], { title: 'New', attachment: 'new' }) : tier.deleteMany(['1', '2']);
+      await expect(write).rejects.toMatchObject({ status: 503 });
+      expect((await tier.cached()).map((d) => [d.id, d.title]).sort()).toEqual(op === 'update' ? [['1', 'A'], ['2', 'New']] : [['1', 'A']]);
+    }
   });
 });

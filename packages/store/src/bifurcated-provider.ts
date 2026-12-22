@@ -5,13 +5,17 @@
  * and content fields (large/opaque/non-queryable) to another.
  * Consumers see a single unified DataProvider<T>.
  *
- * The two stores share no transaction. A failure of the content store is never passed over: `create`
- * takes the metadata back, `update` says that the metadata is already written, and `delete` keeps the
- * metadata, so the call can be repeated.
+ * The two stores share no transaction, and a failure of either is never passed over. `create` takes
+ * back what it wrote. `update` and `delete` write the content side first, so a content store that
+ * fails leaves the other fields as they were. When the metadata side then fails, the content is
+ * already written (or deleted): repeat the call.
+ *
+ * What `getOne` gives for a content field is a `ContentRef`. Written back with the item, it means
+ * "unchanged", and is not stored.
  */
 
 import { isNotFound } from './not-found.js';
-import type { ContentRef } from '@zodal/core';
+import { isContentRef, type ContentRef } from '@zodal/core';
 import type { ContentWriteInit, DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
@@ -164,18 +168,49 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     return new Set((await getManyByField(metadataProvider, idField, ids)).keys());
   }
 
+  /** The metadata and the content of `data`. A `ContentRef` stands for content already stored: nothing to write. */
+  function split(data: Partial<T>): { metadata: Record<string, any>; content: Record<string, any> } {
+    const { metadata, content } = splitFields(data as Record<string, any>, contentFields);
+    return { metadata, content: Object.fromEntries(Object.entries(content).filter(([, value]) => !isContentRef(value))) };
+  }
+
+  /** Delete the content of an item, which may have none. */
+  async function deleteContent(id: string): Promise<void> {
+    try {
+      await contentProvider.delete(id);
+    } catch (err) {
+      if (!isNotFound(err)) throw err;
+    }
+  }
+
   /**
-   * Write content fields of an item. A content store that keeps records may have none for an item
-   * created without content: it is given one, unless the item itself does not exist (`NotFound`).
+   * Write content fields of an existing item (the caller has checked). A content store that keeps
+   * records may have none for an item created without content: it is given one.
    */
-  async function writeContent(id: string, content: Record<string, any>, itemExists = false): Promise<void> {
+  async function writeContent(id: string, content: Record<string, any>): Promise<void> {
     try {
       await contentProvider.update(id, content);
     } catch (err) {
       if (!isNotFound(err)) throw err;
-      if (!itemExists) await metadataProvider.getOne(id);
-      await contentProvider.create({ ...content, [idField]: id });
+      try {
+        await contentProvider.create({ ...content, [idField]: id });
+      } catch (createError) {
+        // Another first write may have created the record since.
+        await contentProvider.update(id, content).catch(() => {
+          throw createError;
+        });
+      }
     }
+  }
+
+  /** Undo a create whose content failed. Returns the error to throw: `cause`, or what could not be undone too. */
+  async function takeBack(id: string, cause: unknown): Promise<unknown> {
+    // Every part is tried: content left behind would go to a later item with this id.
+    const undone = await Promise.allSettled([deleteContent(id), metadataProvider.delete(id)]);
+    const left = ['its content', 'the item'].filter((_, i) => undone[i]!.status === 'rejected');
+    if (!left.length) return cause;
+    const reason = cause instanceof Error ? cause.message : String(cause);
+    return new Error(`Item ${id} was not created: ${reason}. What was already written could not be deleted again: ${left.join(' and ')}.`, { cause });
   }
 
   const provider: DataProvider<T> = {
@@ -201,7 +236,8 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
       if (detailStrategy === 'eager') {
         try {
           const contentItem = await contentProvider.getOne(id);
-          return { ...metaItem, ...contentItem } as T;
+          // The metadata side's id: a content store may keep a number as a string.
+          return { ...metaItem, ...contentItem, [idField]: (metaItem as Record<string, any>)[idField] } as T;
         } catch (err) {
           if (!isNotFound(err)) throw err;
           // No content yet; return metadata with refs
@@ -215,7 +251,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     // ---- Writes ----
 
     async create(data: Partial<T>): Promise<T> {
-      const { metadata, content } = splitFields(data as Record<string, any>, contentFields);
+      const { metadata, content } = split(data);
 
       // Metadata first — this is the "commit point"
       const created = await metadataProvider.create(metadata);
@@ -227,9 +263,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
           const contentWithId = { ...content, [idField]: createdId };
           await contentProvider.create(contentWithId);
         } catch (err) {
-          // Compensate: delete the metadata record
-          try { await metadataProvider.delete(createdId); } catch { /* swallow */ }
-          throw err;
+          throw await takeBack(createdId, err);
         }
       }
 
@@ -237,23 +271,14 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     },
 
     async update(id: string, data: Partial<T>): Promise<T> {
-      const { metadata, content } = splitFields(data as Record<string, any>, contentFields);
-
-      // Metadata first (or a read of it): it says whether there is such an item to give content to.
-      const changesMetadata = hasContentData(metadata);
-      const result = changesMetadata ? await metadataProvider.update(id, metadata) : await metadataProvider.getOne(id);
-
+      const { metadata, content } = split(data);
+      let item: Record<string, any> | undefined;
       if (hasContentData(content)) {
-        try {
-          await writeContent(id, content, true);
-        } catch (err) {
-          if (!changesMetadata) throw err;
-          const reason = err instanceof Error ? err.message : String(err);
-          throw new Error(`Item ${id}: the content (${Object.keys(content).join(', ')}) was not updated, the other fields were: ${reason}`, { cause: err });
-        }
+        item = await metadataProvider.getOne(id); // there must be an item to give content to
+        await writeContent(id, content);
       }
-
-      return result as T;
+      if (hasContentData(metadata)) item = await metadataProvider.update(id, metadata);
+      return (item ?? (await metadataProvider.getOne(id))) as T;
     },
 
     async updateMany(ids: string[], data: Partial<T>): Promise<T[]> {
@@ -267,11 +292,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     async delete(id: string): Promise<void> {
       // Content first: when that fails the item stays, so the delete can be repeated. Content left
       // behind would go to a later item with this id.
-      try {
-        await contentProvider.delete(id);
-      } catch (err) {
-        if (!isNotFound(err)) throw err; // an item may have no content
-      }
+      await deleteContent(id);
       await metadataProvider.delete(id);
     },
 
@@ -332,6 +353,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
         const existing = await provider.headContent!(id, field);
         if (existing) return existing;
       }
+      await metadataProvider.getOne(id); // no content for an item that does not exist
       await writeContent(id, { [field]: content });
       return withInit(await toContentRef(id, field), init);
     },
