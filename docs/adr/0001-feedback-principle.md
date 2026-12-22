@@ -77,7 +77,7 @@ Report 05 of the research recommended the same split independently. Its prompt d
 
 ## Follow-ups (issues)
 
-- #110: a store-layer `mutationMode` (`pessimistic | optimistic | undoable`) with inverse-patch rollback and a feedback sink, keeping `DataProvider<T>` a pure transport, as refine and react-admin do [12][13].
+- #110: a store-layer `mutationMode` (`pessimistic | optimistic | undoable`) that takes a failed or undone change back and has a feedback sink, keeping `DataProvider<T>` a pure transport, as refine and react-admin do [12][13].
 - #111: a `loadStatus` field beside `loading: boolean` (kept, since hosts read it) (`first-load | refreshing | ready | error`), so renderers show a skeleton on the first load but a dimmed-stale cue on a refresh [14].
 - #112: a `statusOf` seam on renderer props, so a store or command layer can share an operation's status with every surface that triggers it. Today a palette or AI dispatch shows nothing on the button. The machine needs an input for it first (a `getStatus?()` the guard consults), since its status is private to its closure.
 

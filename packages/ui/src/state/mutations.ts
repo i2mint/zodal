@@ -20,7 +20,8 @@
  *   the item that create stores, under whatever id the provider gives it. When the create is
  *   refused or undone it is not sent: another item may have that id.
  * - **One record, one queue**: every mutation joins its item's queue when called, so sends for one
- *   item go in call order (an undoable mutation holds its place while its window runs).
+ *   item go in call order (an undoable mutation holds its place while its window runs). What was
+ *   asked of a new item under its two ids is in two queues, and still sent one at a time.
  * - **A provider may assign the id**: a created row is re-keyed to the id the provider answers, and
  *   stays selected, or not, as it was. The id made up for the row (`newId`) keeps meaning that item.
  * - **Promises are optional**: the returned promise rejects on failure (and resolves with
@@ -28,7 +29,7 @@
  */
 
 import type { DataProvider } from '@zodal/store';
-import { createLocalChanges, idNow, noteAnswer, withAnswers, type Change, type Effect, type Target } from './local-changes.js';
+import { createLocalChanges, idNow, type Change, type Effect, type Target } from './local-changes.js';
 import type { CollectionState } from './store.js';
 
 export type MutationMode = 'pessimistic' | 'optimistic' | 'undoable';
@@ -191,8 +192,8 @@ export function createMutations<T extends Record<string, any>>(
   const changes = createLocalChanges<T>(idOf);
   /** Every open mutation, in call order. */
   const running = (): Running<T>[] => changes.open() as Running<T>[];
-  /** Readings of the list under way: what was stored since each began. */
-  const readings = new Set<Change<T>[]>();
+  /** Calls to the provider under way for items it has, by id. */
+  const calling = new Map<string, Promise<unknown>>();
   /** Items stored under another id than the one made up for their row, by that one. */
   const renamed = new Map<string, Target>();
   /** The key of the row of each open create, as last shown. */
@@ -354,7 +355,6 @@ export function createMutations<T extends Record<string, any>>(
     /** Show what the provider answered, and move what is known of the item to the id it was stored with. */
     const answered = (item: T | undefined) => {
       show(() => changes.answered(self, item));
-      for (const reading of readings) noteAnswer(reading, self);
       if (kind === 'create' && idNow(target) !== target.id) {
         if (spec.isNamedHere) renamed.set(target.id, target);
         // One queue still, whichever id a mutation is asked under.
@@ -381,7 +381,17 @@ export function createMutations<T extends Record<string, any>>(
         if (m) setPending({ ...m, itemId: idNow(target) }, other.id);
       }
     };
+    const call = async ({ send }: Spec): Promise<T | void> => {
+      const itemId = idNow(target);
+      const answer = send(itemId);
+      if (kind === 'create') return answer;
+      const over = Promise.resolve(answer).then(() => {}, () => {}).then(() => void calling.delete(itemId));
+      calling.set(itemId, over);
+      return answer;
+    };
     const send = async (): Promise<T | undefined> => {
+      // What was asked of a new item before its id was known has a queue of its own.
+      while (calling.has(idNow(target))) await calling.get(idNow(target));
       if (self.isWithdrawn) return undefined;
       let r: T | void;
       try {
@@ -391,7 +401,7 @@ export function createMutations<T extends Record<string, any>>(
         setPending(mutation('pending'), id);
         changes.sent(self);
         const isDone = kind === 'delete' && target.isGone;
-        r = isDone ? undefined : await spec.send(idNow(target));
+        r = isDone ? undefined : await call(spec);
         if (isDone) {
           changes.drop(self);
           settle(id);
@@ -403,16 +413,23 @@ export function createMutations<T extends Record<string, any>>(
         throw error;
       }
       const item = r && typeof r === 'object' ? r : undefined;
-      answered(item);
-      if (spec.item) {
-        const { key } = spec.item;
-        // A create may have made a row with this key since: a tick made on it is the new item's.
-        const isNew = running().some((other) => madeKeys.get(other.target) === key && other.isOthers?.(key) === false);
-        if (!isNew) forget(key);
-        deletedKeys.push(key);
+      try {
+        answered(item);
+        if (spec.item) {
+          const { key } = spec.item;
+          // A create may have made a row with this key since: a tick made on it is the new item's.
+          const isNew = running().some((other) => madeKeys.get(other.target) === key && other.isOthers?.(key) === false);
+          if (!isNew) forget(key);
+          deletedKeys.push(key);
+        }
+      } finally {
+        // It is stored, also when a listener of the host throws while it is shown.
+        try {
+          settle(id);
+        } finally {
+          feedback({ kind: 'committed', mutation: mutation('pending') });
+        }
       }
-      settle(id);
-      feedback({ kind: 'committed', mutation: mutation('pending') });
       return r as T | undefined;
     };
 
@@ -482,7 +499,7 @@ export function createMutations<T extends Record<string, any>>(
       const item = (isNamedHere ? { ...data, [idField]: newId() } : { ...data }) as T;
       // Key the queue by the item when it has an id, else by this call (unrelated creates run apart).
       const id = given == null && !isLocal ? `(new:${++mutationSeq})` : idOf(item);
-      const target: Target = { id };
+      const target = changes.newTarget(id);
       return run({ target, effect: { kind: 'create', item }, send: () => provider.create(item), isNamedHere }, mode);
     },
 
@@ -515,15 +532,9 @@ export function createMutations<T extends Record<string, any>>(
     overlay: (items) => changes.overlay(items),
 
     startRead() {
-      const stored: Change<T>[] = [];
-      readings.add(stored);
-      return {
-        overlay: (items, belongs) => changes.overlay(withAnswers(items, stored, idOf, belongs)),
-        end: () => {
-          readings.delete(stored);
-          changes.sync(get().items); // what is shown now is what was read, before the host changes it
-        },
-      };
+      const reading = changes.startRead();
+      // What is shown when it ends is what was read, before the host changes it.
+      return { overlay: reading.overlay, end: () => reading.end(get().items) };
     },
   };
 }

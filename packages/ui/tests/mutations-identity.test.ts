@@ -14,7 +14,7 @@ const collection = defineCollection(z.object({ id: z.string(), name: z.string() 
 const rows = (...ids: string[]): Row[] => ids.map((id) => ({ id, name: `item ${id}` }));
 
 /** A slice over a provider that refuses an id it has, and answers a create when told to. */
-async function setup({ mode = 'optimistic', items = rows('1', '2', '3', '4'), assigns, pageSize = 100 }: { mode?: MutationMode; items?: Row[]; assigns?: string; pageSize?: number } = {}) {
+async function setup({ mode = 'optimistic', items = rows('1', '2', '3', '4'), assigns, pageSize = 100, isCopied = false }: { mode?: MutationMode; items?: Row[]; assigns?: string; pageSize?: number; isCopied?: boolean } = {}) {
   const inner = createInMemoryProvider<Row>(items);
   const sent: string[] = [];
   const holds: (() => void)[] = [];
@@ -42,16 +42,22 @@ async function setup({ mode = 'optimistic', items = rows('1', '2', '3', '4'), as
     },
   };
   const seen: MutationFeedback[] = [];
+  /** `onSet`: at that many changes of the state from now one throws, as a listener of the host may. */
+  const faults = { onSet: 0 };
   let state: any;
   let made = 0;
   state = createZustandStoreSlice<Row>(collection, provider, { mode, undoSeconds: 3600, newId: () => `tmp${++made}`, onFeedback: (f) => seen.push(f) })(
-    (fn) => { state = { ...state, ...fn(state) }; },
+    (fn) => {
+      state = { ...state, ...fn(state) };
+      if (isCopied) state.items = state.items.map((x: Row) => ({ ...x }));
+      if (faults.onSet && --faults.onSet === 0) throw new Error('listener');
+    },
     () => state,
   );
   state.setPagination({ pageIndex: 0, pageSize });
   await state.fetchData();
   return {
-    inner, sent, seen, isRefused, isHeld,
+    inner, provider, sent, seen, isRefused, isHeld, faults,
     get state() { return state; },
     get ids() { return state.items.map((x: Row) => x.id); },
     /** Answer what is held, and let all settle. */
@@ -243,6 +249,148 @@ describe('a delete taken back while a create of the same id is open (#239)', () 
     await h.settle();
     expect(h.state.items).toEqual(rows('1', '2', '3', '4'));
     expect(h.state.totalCount).toBe(4);
+  });
+});
+
+describe('what the host and the server do meanwhile', () => {
+  it('a server that uses the id of a deleted item again: the new item is in the list, whichever answer comes first', async () => {
+    for (const mode of ['pessimistic', 'optimistic'] as const) {
+      for (const isDeleteFirst of [true, false]) {
+        const h = await setup({ mode, assigns: '4' });
+        const answers: Record<string, () => void> = {};
+        const later = <R>(name: string, act: () => Promise<R>) => act().then((value) => new Promise<R>((done) => { answers[name] = () => done(value); }));
+        Object.assign(h.provider, { delete: (id: string) => later('delete', () => h.inner.delete(id)), create: (data: Row) => later('create', () => h.inner.create({ ...data, id: '4' })) });
+        const all = [h.state.deleteItem('4'), h.state.createItem({ name: 'new' })];
+        await tick();
+        for (const name of isDeleteFirst ? ['delete', 'create'] : ['create', 'delete']) {
+          answers[name]!();
+          await tick();
+        }
+        await Promise.all(all);
+        expect(h.state.items).toEqual([...rows('1', '2', '3'), { id: '4', name: 'new' }]);
+        expect(h.state.totalCount).toBe(4);
+        Object.assign(h.provider, { update: h.inner.update });
+        await h.state.updateItem('4', { name: 'edited' });
+        expect(h.state.items.at(-1).name).toBe('edited');
+      }
+    }
+  });
+
+  it.each(['pessimistic', 'optimistic'] as const)('%s: a placeholder of the host is replaced by the stored item', async (mode) => {
+    for (const isBefore of [true, false]) {
+      const h = await setup({ mode });
+      const place = () => h.state.replaceItems([...h.state.items.filter((x: Row) => x.id !== '5'), { id: '5', name: 'saving...' }]);
+      if (isBefore) place();
+      const create = h.state.createItem({ id: '5', name: 'new' });
+      if (!isBefore) place();
+      const edit = h.state.updateItem('5', { name: 'edited' });
+      await tick();
+      expect(h.ids).toEqual(['1', '2', '3', '4', '5']);
+      await h.settle();
+      await Promise.all([create, edit]);
+      expect(h.state.items.at(-1)).toEqual({ id: '5', name: 'edited' });
+      expect(h.sent).toEqual(['create 5', 'update 5']);
+    }
+  });
+
+  it('the row of an open create stays where the host puts it, with what the host writes, and out when it takes it out', async () => {
+    const h = await setup({ mode: 'optimistic', assigns: 'c1' });
+    void h.state.createItem({ name: 'new' });
+    h.state.replaceItems([{ ...h.state.items.at(-1), name: 'by the host' }, ...h.state.items.slice(0, -1)]);
+    h.isHeld.delete = true;
+    void h.state.deleteItem('2');
+    expect(h.state.items[0]).toEqual({ id: 'tmp1', name: 'by the host' });
+    await tick();
+    const { items } = h.state;
+    await h.settle();
+    expect(h.ids).toEqual(['c1', '1', '3', '4']);
+    expect(items).toHaveLength(4);
+
+    const out = await setup();
+    void out.state.createItem({ id: '9', name: 'new' });
+    out.state.replaceItems(rows('1', '2'), 2);
+    await out.state.updateItem('1', { name: 'edited' });
+    expect([out.ids, out.state.totalCount]).toEqual([['1', '2'], 2]);
+    await out.settle();
+  });
+
+  it('a store that keeps a copy of what it is given: an undone change is not in the page just read', async () => {
+    const h = await setup({ mode: 'undoable', pageSize: 2, isCopied: true });
+    void h.state.deleteItem('1');
+    void h.state.updateItem('3', { name: 'edited' });
+    h.state.setPagination({ pageIndex: 1, pageSize: 2 });
+    await h.state.fetchData();
+    expect(h.state.items).toEqual([{ id: '3', name: 'edited' }, ...rows('4')]);
+    h.undo(0);
+    h.undo(1);
+    expect(h.state.items).toEqual(rows('3', '4'));
+  });
+
+  it('a delete takes every copy of a row that is in the list twice', async () => {
+    for (const mode of ['pessimistic', 'optimistic'] as const) {
+      const h = await setup({ mode });
+      h.state.setItems(rows('1', '2', '1'));
+      await h.state.deleteItem('1');
+      expect([h.ids, h.state.totalCount]).toEqual([['2'], 1]);
+    }
+  });
+
+  it('two edits of one new item, under its two ids: the list has what the server has', async () => {
+    const h = await setup({ assigns: 'c1' });
+    const answers: (() => void)[] = [];
+    Object.assign(h.provider, { update: (id: string, data: Partial<Row>) => h.inner.update(id, data).then((value) => new Promise((done) => answers.push(() => done(value)))) });
+    Object.assign(h.provider, { create: (data: Row) => h.inner.create({ ...data, id: 'c1' }).then((value) => new Promise((done) => answers.push(() => done(value)))) });
+    const all = [h.state.createItem({ name: 'a' }), h.state.updateItem('tmp1', { name: 'first' })];
+    await tick();
+    await h.state.fetchData();
+    all.push(h.state.updateItem('c1', { name: 'second' }));
+    await tick();
+    while (answers.length) {
+      answers.shift()!();
+      await tick();
+    }
+    await Promise.all(all);
+    expect(h.state.items.at(-1)).toEqual(await h.inner.getOne('c1'));
+  });
+
+  it('a delete that was carried out and reported as failed does not, tried again, reach a new item with the id', async () => {
+    const h = await setup({ items: rows('1', '2') });
+    h.isHeld.create = false;
+    Object.assign(h.provider, { delete: async (id: string) => { await h.inner.delete(id); throw new Error('timeout'); } });
+    await h.state.deleteItem('2').catch(() => {});
+    await h.state.createItem({ id: '2', name: 'new' });
+    await (h.seen.find((f) => f.kind === 'failed') as Extract<MutationFeedback, { kind: 'failed' }>).retry();
+    expect(await h.inner.getOne('2')).toEqual({ id: '2', name: 'new' });
+    expect(h.ids).toEqual(['1', '2']);
+  });
+
+  it('a listener that throws while the answer is shown leaves nothing pending, and the change is reported as made', async () => {
+    const h = await setup();
+    const edit = h.state.updateItem('1', { name: 'edited' });
+    h.faults.onSet = 2; // the item is marked as sent first
+    await expect(edit).rejects.toThrow('listener');
+    expect(h.seen.map((f) => f.kind)).toEqual(['committed']);
+    expect(h.state.pending).toEqual({});
+  });
+
+  it('a row that nothing changed stays the same object', async () => {
+    const h = await setup({ mode: 'undoable' });
+    void h.state.updateItem('1', { name: 'edited' });
+    const before = [...h.state.items];
+    void h.state.updateItem('2', { name: 'edited' });
+    expect(h.state.items[0]).toBe(before[0]);
+    expect(h.state.items[2]).toBe(before[2]);
+  });
+
+  it('many changes to a long list are quick', async () => {
+    const many = Array.from({ length: 5000 }, (_, n) => `${n}`);
+    const h = await setup({ items: rows(...many), pageSize: 5000 });
+    const start = performance.now();
+    for (let n = 0; n < 300; n++) void h.state.updateItem(`${n}`, { name: 'edited' });
+    const asked = performance.now() - start;
+    await h.state.flushMutations();
+    expect(h.state.items.filter((x: Row) => x.name === 'edited')).toHaveLength(300);
+    expect(asked).toBeLessThan(1000); // about 100 ms
   });
 });
 
