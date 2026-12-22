@@ -6,6 +6,10 @@
 
 **Note**: `not` is plain negation, so `not gt 30` keeps the items with no value; SQL, and a server adapter pushing it down as `lte 30`, drop them.
 
+## An unknown filter operator throws (behaviour change)
+
+**Change**: `filterToFunction` throws when it compiles a condition whose operator is not in `FILTER_OPERATORS`, naming the operator, the field and the known list (i2mint/zodal#197); before, such a condition matched every item. It affects the in-memory provider, every adapter that filters with it, and the Python evaluator (`ValueError`). Check a filter from outside (a link, a file, a newer version) with `FilterExpressionSchema.safeParse` before using it.
+
 ## Dates in filters
 
 **Change**: when the field or the filter value is a `Date`, `eq` `ne` `in` `notIn` and the comparisons compare instants, parsing a string on the other side (i2mint/zodal#171). A filter on two plain strings still compares them as strings. `arrayContains` and `arrayContainsAny` still compare Dates by identity. The Python evaluator reads ISO 8601 (with `T` or a space), not the other strings JavaScript's `Date` guesses at, nor years beyond 9999.

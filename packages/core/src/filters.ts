@@ -7,10 +7,14 @@
  * resolvers (`views.ts`) and every store adapter share one implementation.
  */
 
-import type { FilterExpression, FilterCondition } from './types.js';
+import { FILTER_OPERATORS, type FilterCondition, type FilterExpression } from './types.js';
 
 /**
  * Compile a FilterExpression into a predicate function for client-side evaluation.
+ *
+ * Throws, when compiling, on an operator that is not one of {@link FILTER_OPERATORS} (a typo, or a
+ * filter written by a newer version): it cannot say which items match, and matching every item
+ * would widen the filter without a word.
  */
 export function filterToFunction<T extends Record<string, any>>(
   filter: FilterExpression,
@@ -48,6 +52,12 @@ function evaluateCondition<T extends Record<string, any>>(
   condition: FilterCondition,
 ): (item: T) => boolean {
   const { field, operator, value } = condition;
+  if (!(FILTER_OPERATORS as readonly unknown[]).includes(operator)) {
+    throw new Error(
+      `filterToFunction: unknown operator ${JSON.stringify(operator)} on field ${JSON.stringify(field)}; ` +
+        `known operators: ${FILTER_OPERATORS.join(', ')}`,
+    );
+  }
 
   // Converted once, not per item.
   const dateOperand = Array.isArray(value) ? value.some((v) => v instanceof Date) : value instanceof Date;
@@ -122,8 +132,11 @@ function evaluateCondition<T extends Record<string, any>>(
       case 'isNotNull':
         return fieldValue != null;
 
-      default:
-        return true;
+      default: {
+        // Checked above: this only makes the compiler ask for a case when an operator is added.
+        const unhandled: never = operator;
+        throw new Error(`filterToFunction: operator ${JSON.stringify(unhandled)} has no evaluation`);
+      }
     }
   };
 }

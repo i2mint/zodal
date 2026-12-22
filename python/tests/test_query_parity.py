@@ -14,6 +14,10 @@ _FIXTURE = json.loads(
 
 @pytest.mark.parametrize('case', _FIXTURE['cases'], ids=lambda c: c['name'])
 def test_parity(case):
+    if message := case['expected'].get('throws'):
+        with pytest.raises(ValueError, match=f'(?i){message}'):
+            apply_query(_FIXTURE['rows'], case['params'])
+        return
     result = apply_query(_FIXTURE['rows'], case['params'])
     assert [r['id'] for r in result['data']] == case['expected']['ids']
     assert result['total'] == case['expected']['total']

@@ -239,13 +239,31 @@ def _evaluate(operator, field_value, value):
         )
     if operator == 'isNull':
         return _is_nullish(field_value)
-    if operator == 'isNotNull':
-        return not _is_nullish(field_value)
-    return True  # an unknown operator filters nothing out, as in the TypeScript
+    return not _is_nullish(field_value)  # 'isNotNull': filter_to_function checked the operator
+
+
+#: Every operator a condition may use, as in the TypeScript.
+FILTER_OPERATORS = (
+    'eq', 'ne',
+    'gt', 'gte', 'lt', 'lte',
+    'contains', 'startsWith', 'endsWith',
+    'in', 'notIn',
+    'arrayContains', 'arrayContainsAny',
+    'isNull', 'isNotNull',
+)  # fmt: skip
 
 
 def filter_to_function(expression):
-    """Compile a zodal ``FilterExpression`` into a predicate over rows."""
+    """Compile a zodal ``FilterExpression`` into a predicate over rows.
+
+    Raises ``ValueError``, when compiling, on an unknown operator: matching every row
+    would widen the filter without a word.
+
+    >>> filter_to_function({'field': 'n', 'operator': 'gtx', 'value': 1})  # doctest: +ELLIPSIS
+    Traceback (most recent call last):
+      ...
+    ValueError: Unknown operator 'gtx' on field 'n'; known operators: eq, ne, ...
+    """
     if 'and' in expression:
         parts = [filter_to_function(e) for e in expression['and']]
         return lambda row: all(p(row) for p in parts)
@@ -256,6 +274,11 @@ def filter_to_function(expression):
         inner = filter_to_function(expression['not'])
         return lambda row: not inner(row)
     field, operator = expression['field'], expression['operator']
+    if operator not in FILTER_OPERATORS:
+        raise ValueError(
+            f'Unknown operator {operator!r} on field {field!r}; '
+            f'known operators: {", ".join(FILTER_OPERATORS)}'
+        )
     value = expression.get('value', _MISSING)
     return lambda row: _evaluate(operator, row.get(field, _MISSING), value)
 

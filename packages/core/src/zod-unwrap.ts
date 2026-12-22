@@ -1,7 +1,7 @@
 /**
  * Zod wrapper peeling: the one definition of which Zod schemas merely wrap another.
  *
- * Inference, secret detection (`sensitivity.ts`) and the store's provider
+ * Inference, secret detection (`schema-secrets.ts`) and the store's provider
  * descriptors all walk through wrappers to reach the schema that says what a
  * value is. They differ in which side of a pipe they want and in what a
  * `z.lazy` whose getter throws means, so those are options here, not copies

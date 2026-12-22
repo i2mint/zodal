@@ -17,6 +17,11 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
+    },
+    "./sensitivity": {
+      "types": "./dist/sensitivity.d.ts",
+      "import": "./dist/sensitivity.js",
+      "require": "./dist/sensitivity.cjs"
     }
   },
   "publishConfig": {
