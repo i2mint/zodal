@@ -364,7 +364,7 @@ describe('withTrash: what is deleted for good (#243)', () => {
   it('a purge takes named ids as they are, beside a query and without the ones it leaves out', async () => {
     const { base, songs } = make();
     await songs.deleteMany(['s1', 's3']);
-    expect(ids((await songs.purge({ ...selectMatching(jazz), include: ['s2'], exclude: ['s3'] })).map((id) => ({ id })))).toEqual(['s1', 's2']);
+    expect(ids((await songs.purge({ kind: 'query', query: jazz, include: ['s2'], exclude: ['s3'] })).map((id) => ({ id })))).toEqual(['s1', 's2']);
     expect(ids((await base.getList({})).data)).toEqual(['s3', 's4']);
   });
 
