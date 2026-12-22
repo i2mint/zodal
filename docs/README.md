@@ -11,6 +11,7 @@ zodal is a TypeScript/JavaScript monorepo for declarative, schema-driven collect
 | Doc | Purpose |
 |-----|---------|
 | [architecture.md](architecture.md) | Package structure, dependency graph, API surfaces |
+| [migration/v0.3.md](migration/v0.3.md) | Moving to 0.3.0: what may need a change, what is new |
 | [ideas-and-future.md](ideas-and-future.md) | Unimplemented ideas, future directions, deferred features |
 | [known-issues.md](known-issues.md) | Known limitations, gotchas, workarounds |
 | [adr/0001-feedback-principle.md](adr/0001-feedback-principle.md) | Decision: every pressable acknowledges at once, pending is guarded, waits escalate (the feedback principle in `@zodal/ui` and the renderers) |
