@@ -378,6 +378,19 @@ describe('SchemaForm', () => {
       await inside.unmount();
       host.remove();
 
+      const shut = document.createElement('div');
+      document.body.append(shut);
+      const closed = shut.attachShadow({ mode: 'closed' });
+      const hidden = await mountRecord(closed);
+      await hidden.render(['1', 'more'], {});
+      await hidden.submit();
+      await hidden.render(['1', 'more'], { count: 'Too small' });
+      hidden.field('size').focus();
+      await hidden.render(['1', 'more'], { name: 'Required' });
+      expect(closed.activeElement).toBe(hidden.field('size'));
+      await hidden.unmount();
+      shut.remove();
+
       const outer = document.createElement('div');
       document.body.append(outer);
       const around = outer.attachShadow({ mode: 'open' });
@@ -451,10 +464,17 @@ describe('SchemaForm', () => {
       el.remove();
     });
 
-    it('a read-only editor, and a button that is a tab stop, come before a plain button', () => {
-      for (const control of ['<div class="want" contenteditable="false" tabindex="0"></div>', '<button class="want" role="radio" tabindex="0"></button>']) {
+    it('a read-only editor, and a button that is a choice, come before a plain button; a chip after its editor', () => {
+      const help = '<button tabindex="0">Help</button>';
+      for (const html of [
+        `${help}<div class="want" contenteditable="false" tabindex="0"></div>`,
+        `${help}<button class="want" role="radio" tabindex="0"></button>`,
+        `<button class="want" role="combobox"></button>${help}`,
+        '<div class="want" contenteditable="true"><span contenteditable="false" tabindex="0">@name</span></div>',
+        '<span contenteditable="false" tabindex="0">chip</span><input class="want">',
+      ]) {
         const el = document.createElement('div');
-        el.innerHTML = `<div data-field="a" data-invalid="true"><button>Help</button>${control}</div>`;
+        el.innerHTML = `<div data-field="a" data-invalid="true">${html}</div>`;
         document.body.append(el);
         expect(focusFirstInvalid(el)).toBe(el.querySelector('.want'));
         el.remove();

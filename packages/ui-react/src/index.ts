@@ -177,9 +177,10 @@ export function SchemaField<V = unknown>({
 
 /** What to focus in a field that marks no control, best first; last, what only a script can focus. */
 const CONTROLS = [
-  ':is(input, select, textarea, [tabindex]:not(button, [contenteditable]:not([contenteditable="false"]))):not([aria-hidden="true"], [tabindex="-1"])',
+  ':is(input, select, textarea, [tabindex]:not(button, [contenteditable])):not([aria-hidden="true"], [tabindex="-1"])',
   '[contenteditable]:not([contenteditable="false"], [aria-hidden="true"])',
-  'button[tabindex]:not([aria-hidden="true"], [tabindex="-1"])',
+  '[contenteditable="false"][tabindex]:not([aria-hidden="true"], [tabindex="-1"])', // a read-only editor, after a chip's own editor
+  'button:is([role="radio"], [role="combobox"], [role="checkbox"], [role="switch"]):not([aria-hidden="true"], [tabindex="-1"])',
   'button:not([aria-hidden="true"], [tabindex="-1"])',
   '[tabindex="-1"]:not([aria-hidden="true"])',
 ];
@@ -356,7 +357,9 @@ interface SubmitFocus {
   awaiting: boolean;
   /** Fields edited since `errors` last changed: their error may be an old one. */
   edited: Set<string>;
-  /** The element that had the focus once a control was focused for this submit. */
+  /** The control focused for this submit. */
+  control: HTMLElement | null;
+  /** The element that then had the focus: the control, or one inside it. */
   placed: Element | null;
   /** The focus is being moved here, not by the user. */
   placing: boolean;
@@ -365,11 +368,16 @@ interface SubmitFocus {
 }
 const submitFocus = new WeakMap<Element, SubmitFocus>();
 
-/** The element that has the focus, looked for inside open shadow roots too. */
-function focused(doc: Document): Element | null {
-  let active = doc.activeElement;
+/** The element that has the focus, looked for in the form's own root (a closed one too), then in the page and its open shadow roots. */
+function focused(form: Element): Element | null {
+  let active = (form.getRootNode() as Document | ShadowRoot).activeElement ?? form.ownerDocument.activeElement;
   while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
   return active;
+}
+/** Is `node` inside `control`, shadow roots included? */
+function isWithin(control: Element, node: Node | null): boolean {
+  for (let at = node; at; at = at.parentNode ?? (at as Partial<ShadowRoot>).host ?? null) if (at === control) return true;
+  return false;
 }
 
 /**
@@ -390,7 +398,7 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
   const formOf = useCallback((): { form: HTMLElement; state: SubmitFocus } | undefined => {
     const form = rootRef.current?.closest('form');
     if (!form) return undefined;
-    const state = submitFocus.get(form) ?? { awaiting: false, edited: new Set<string>(), placed: null, placing: false, mounted: 0 };
+    const state = submitFocus.get(form) ?? { awaiting: false, edited: new Set<string>(), control: null, placed: null, placing: false, mounted: 0 };
     submitFocus.set(form, state);
     return { form, state };
   }, []);
@@ -398,7 +406,9 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
   const tryFocus = useCallback((): void => {
     const { form, state } = formOf() ?? {};
     if (!form || !state?.awaiting) return;
-    const active = focused(form.ownerDocument);
+    const active = focused(form);
+    // A control may take the focus itself, then hand it to one inside it.
+    if (state.control && state.placed === state.control && isWithin(state.control, active)) state.placed = active;
     if (state.placed && active && active !== form.ownerDocument.body && active !== state.placed) {
       state.awaiting = false; // the user moved on where no `focusin` is seen: inside a shadow root, into an iframe
       return;
@@ -407,7 +417,8 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
     if (!Object.entries(latest.current ?? {}).some(([name, error]) => error && !isStale(name))) return;
     // From the form, so that two sections of one form agree on which control is first.
     state.placing = true;
-    if (focusFirstInvalid(form, { skip: isStale })) state.placed = focused(form.ownerDocument);
+    const control = focusFirstInvalid(form, { skip: isStale });
+    if (control) [state.control, state.placed] = [control, focused(form)];
     state.placing = false;
   }, [formOf]);
 
@@ -422,7 +433,7 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
     if (!form || !state) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const onSubmit = (): void => {
-      state.placed = null;
+      state.control = state.placed = null;
       clearTimeout(timer);
       timer = setTimeout(() => {
         state.awaiting = true;
