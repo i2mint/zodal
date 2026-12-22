@@ -140,6 +140,8 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
     }
     return state.items.length ? pick(state.items as Row[]) : undefined;
   };
+  /** The list has copies no mutation has seen: one put back after its change was undone is not known. */
+  let copies: Row[] = [];
   const steps: Record<string, () => void> = {
     create() {
       const token = `t${++count}`;
@@ -207,6 +209,7 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
     /** The host hides some rows, something else happens, and it shows them again as they were. */
     hide() {
       if (givesIds) return; // a new item may have the id of a hidden one: this host tells rows apart by id
+      if (copies.length) return;
       const before = [...state.items] as Row[];
       const hidden = before.filter(() => random() < 0.4);
       story.push(`hide ${hidden.map((x) => x.id)}`);
@@ -232,7 +235,8 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
     /** The host hands the list back, copied. */
     copy() {
       story.push('copy');
-      state.replaceItems(state.items.map((x: Row) => ({ ...x })));
+      copies = state.items.map((x: Row) => ({ ...x }));
+      state.replaceItems(copies);
     },
     tick() {
       if (!state.items.length) return;
@@ -257,6 +261,7 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
     const before: string[] = state.items.map((x: Row) => x.token);
     const name = pick(names);
     steps[name]!();
+    if (!copies.some((x) => state.items.includes(x))) copies = [];
     await tick();
     check();
     // Rows may come and go; those that stay keep their order, unless the list is read again or sorted.

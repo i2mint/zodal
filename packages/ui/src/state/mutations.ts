@@ -356,8 +356,9 @@ export function createMutations<T extends Record<string, any>>(
         error,
         retry: async () => {
           settle(id);
-          // Stored since, by another retry: this one makes another item.
-          const again = kind === 'create' && target.storedId !== undefined ? { ...spec, target: changes.newTarget(target.id) } : spec;
+          // Tried again already: this one makes another item.
+          const isTaken = kind === 'create' && (target.storedId !== undefined || changes.open().some((other) => other.target === target && other.effect.kind === 'create'));
+          const again = isTaken ? { ...spec, target: changes.newTarget(target.id) } : spec;
           await run(again, mode === 'undoable' ? 'optimistic' : mode);
         },
       });
@@ -431,7 +432,8 @@ export function createMutations<T extends Record<string, any>>(
         fail(error);
         throw error;
       }
-      const item = r && typeof r === 'object' ? r : undefined;
+      // An answer without an id (`{ ok: true }`) is not the item.
+      const item = r && typeof r === 'object' && r[idField as keyof T] != null ? r : undefined;
       // It is stored, also when a listener of the host throws while it is shown.
       all(
         () => answered(item),

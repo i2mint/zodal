@@ -523,6 +523,101 @@ describe('what the host and the server do meanwhile', () => {
     expect(h.state.items.at(-1)).toEqual({ id: '5', name: 'edited' });
   });
 
+  it('a create tried again twice at once makes two items, each with its own changes', async () => {
+    const h = await setup({ items: rows('1') });
+    h.isRefused.create = true;
+    h.state.createItem({ name: 'new' }).catch(() => {});
+    await h.settle();
+    let n = 0;
+    Object.assign(h.provider, { create: (data: Row) => h.inner.create({ ...data, id: `s${++n}` }) });
+    const { retry } = h.seen[0] as Extract<MutationFeedback, { kind: 'failed' }>;
+    await Promise.all([retry(), retry()]);
+    await h.state.updateItem('s1', { name: 'edited' });
+    await h.state.deleteItem('s2');
+    expect(h.sent.slice(-2)).toEqual(['update s1', 'delete s2']);
+    expect(h.state.items).toEqual([...rows('1'), { id: 's1', name: 'edited' }]);
+  });
+
+  it('a list the host read itself is taken as it is, whatever was asked of its rows before', async () => {
+    const h = await setup();
+    // Deleted, and made again elsewhere.
+    void h.state.updateItem('1', { name: 'edited' });
+    h.state.setItems(rows('2', '3'), 4);
+    await h.settle();
+    h.state.setItems(rows('1', '2'), 4);
+    await h.state.deleteItem('1');
+    h.state.setItems(rows('1', '2'), 4);
+    await h.state.updateItem('2', { name: 'other' });
+    expect(h.ids).toEqual(['1', '2']);
+    // Changed back elsewhere.
+    void h.state.updateItem('3', { name: 'edited' });
+    h.state.setItems(rows('1', '2'), 4);
+    await h.settle();
+    h.state.setItems(rows('3', '4'), 4);
+    await h.state.updateItem('4', { name: 'other' });
+    expect(h.state.items[0]).toEqual({ id: '3', name: 'item 3' });
+    // Reported as failed, and stored all the same.
+    h.isRefused.create = h.isHeld.create = true;
+    h.state.createItem({ id: '9', name: 'new' }).catch(() => {});
+    h.state.setItems(rows('3', '4'), 4);
+    await h.settle();
+    h.state.setItems([...rows('3'), { id: '9', name: 'new' }], 5);
+    await h.state.updateItem('3', { name: 'again' });
+    expect(h.ids).toEqual(['3', '9']);
+  });
+
+  it('a row whose edit was undone while the host hid it is shown again as it was, also after a mutation that shows nothing', async () => {
+    const h = await setup({ mode: 'undoable' });
+    void h.state.updateItem('2', { name: 'edited' });
+    h.state.replaceItems([...h.state.items].reverse());
+    await h.state.updateItem('nobody', { name: 'x' }, { mode: 'pessimistic' }).catch(() => {});
+    const all = h.state.items;
+    h.state.replaceItems(all.filter((x: Row) => x.id !== '2'));
+    h.undo(0);
+    h.state.replaceItems(all);
+    await h.state.updateItem('1', { name: 'other' }, { mode: 'optimistic' });
+    expect(h.state.items.find((x: Row) => x.id === '2')).toEqual({ id: '2', name: 'item 2' });
+  });
+
+  it('a row shown again whose item was deleted meanwhile is gone, or hidden while that may be undone', async () => {
+    for (const mode of ['optimistic', 'undoable'] as const) {
+      const h = await setup({ items: rows('1', '2'), assigns: 's1' });
+      const create = h.state.createItem({ name: 'new' });
+      const row = h.state.items.at(-1);
+      h.state.replaceItems(h.state.items.slice(0, 2));
+      await h.state.updateItem('1', { name: 'edited' });
+      await h.settle();
+      await create;
+      const deleted = h.state.deleteItem('s1', { mode });
+      if (mode === 'optimistic') await deleted;
+      h.state.replaceItems([...h.state.items, row]);
+      await h.state.updateItem('1', { name: 'again' });
+      expect(h.ids).toEqual(['1', '2']);
+      if (mode === 'optimistic') continue;
+      h.undo(0);
+      expect(h.ids).toEqual(['1', '2', 's1']);
+    }
+  });
+
+  it.each([undefined, { ok: true }])('an update answered with %o keeps the item, also one that was hidden, deleted and made again', async (answer) => {
+    const h = await setup();
+    h.isHeld.create = false;
+    Object.assign(h.provider, { update: async (id: string, data: Partial<Row>) => { h.sent.push(`update ${id}`); await h.inner.update(id, data); return answer; } });
+    const edit = h.state.updateItem('1', { name: 'edited' });
+    const all = h.state.items;
+    h.state.replaceItems(all.slice(1));
+    await h.state.updateItem('2', { name: 'other' });
+    await edit;
+    h.state.replaceItems([all[0], ...h.state.items]);
+    await h.state.deleteItem('1');
+    await h.state.createItem({ id: '1', name: 'new' });
+    await h.state.updateItem('1', { name: 'last' });
+    await h.state.updateItem('1', { name: 'very last' });
+    expect(h.sent.at(-1)).toBe('update 1');
+    expect(h.state.items.find((x: Row) => x.id === '1')).toEqual({ id: '1', name: 'very last' });
+    expect(h.state.pending).toEqual({});
+  });
+
   it('a new item read before its create is answered stays out when the host takes it out', async () => {
     const h = await setup({ mode: 'optimistic' });
     let answer = () => {};
