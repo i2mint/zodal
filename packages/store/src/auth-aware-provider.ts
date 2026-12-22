@@ -127,9 +127,11 @@ export function defaultTimeOf(value: unknown): number {
 
 const PAGE_SIZE = 500;
 
-/** Every item of a provider, page by page (an API may cap a list, also below the page size asked for). */
-const listAll = <T extends Record<string, any>>(provider: DataProvider<T>, idField: string): Promise<T[]> =>
-  walkPages((page, pageSize) => provider.getList({ pagination: { page, pageSize } }), (item) => String(item[idField]), { pageSize: PAGE_SIZE });
+/** Every item of a provider, page by page (an API may cap a list, also below the page size asked for). One without a key counts. */
+const listAll = <T extends Record<string, any>>(provider: DataProvider<T>, keyOf: (item: T) => unknown): Promise<T[]> => {
+  let unnamed = 0;
+  return walkPages((page, pageSize) => provider.getList({ pagination: { page, pageSize } }), (item) => String(keyOf(item) ?? `\u0000${++unnamed}`), { pageSize: PAGE_SIZE });
+};
 
 /**
  * The default merge: a record the account lacks is added; a record both have is
@@ -152,26 +154,34 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
   return async (records, remote) => {
     const result: MergeResult = { written: [], kept: [] };
     if (records.length === 0) return result;
-    const remoteById = new Map((await listAll(remote, idField)).map((item) => [String(item[idField]), item]));
+    const keyOf = (item: T) => item[idField];
+    const remoteById = new Map((await listAll(remote, keyOf)).map((item) => [String(keyOf(item)), item]));
     // An item in the account's Trash (`withTrash`) was deleted there: it stays there, and can be restored.
-    // A store that skips an operator it does not know lists live items there: they have no mark, and are in the main list.
     const trash = trashOf(remote);
-    const inTrash = new Set(
-      (trash ? await listAll(trash.trashed, idField) : [])
-        .filter((item) => item[trash!.trashField] != null || !remoteById.has(String(item[idField])))
-        .map((item) => String(item[idField])),
-    );
+    const listedInTrash = new Map((trash ? await listAll(trash.trashed, keyOf) : []).map((item) => [String(keyOf(item)), item]));
+    /** The account's item, read by itself where the lists do not say: `undefined` when it has none, `'trashed'` when that is in the Trash. */
+    const inAccount = async (id: string): Promise<T | 'trashed' | undefined> => {
+      const listed = remoteById.get(id);
+      const other = listedInTrash.get(id);
+      if (other && (isMark(other[trash!.trashField]) || !listed)) return 'trashed';
+      // In both lists, without a mark: a store that skips an operator it does not know lists live items in the Trash.
+      if (listed && !other) return listed;
+      const item = await readOne(remote, id);
+      if (item !== undefined) return item;
+      return listed || (trash && (await readOne(trash.trashed, id)) !== undefined) ? 'trashed' : undefined;
+    };
     const isHidden = !trash && hidesTrash(remote);
     const refused: string[] = [];
     let cause: unknown;
     for (const item of records) {
       const id = String(item[idField]);
-      const existing = remoteById.get(id);
-      const mark = trashField === false ? undefined : existing?.[trashField];
+      const found = await inAccount(id);
+      const existing = found === 'trashed' ? undefined : found;
+      const mark = trashField !== false && isMark(existing?.[trashField]) ? existing![trashField] : undefined;
       const markedAt = defaultTimeOf(mark); // one that cannot be read is kept
       const isRestored = mark != null && (trashField as string) in item && Number.isFinite(markedAt) && timeOf(item[updatedAtField]) > markedAt;
       const write =
-        !inTrash.has(id) &&
+        found !== 'trashed' &&
         (mark == null || isRestored) &&
         (existing === undefined || (!appendOnly && timeOf(item[updatedAtField]) > timeOf(existing[updatedAtField])));
       if (!write) {
@@ -200,6 +210,19 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
     }
     return result;
   };
+}
+
+/** Whether a field holds a deletion mark: a time, or anything else an app sets it to but "no". */
+const isMark = (value: unknown): boolean => value != null && value !== false && value !== '';
+
+/** An item, or `undefined` when there is none. A read that fails rejects: never "there is none". */
+async function readOne<T>(provider: DataProvider<T>, id: string): Promise<T | undefined> {
+  try {
+    return (await provider.getOne(id)) ?? undefined;
+  } catch (error) {
+    if (isNotFound(error)) return undefined;
+    throw error;
+  }
 }
 
 /** Whether a provider says it moves deleted items to a Trash. */
@@ -258,7 +281,7 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
 
   /** Merge the device records new or changed since the last merge into this account. */
   async function mergeUp(target: RemoteAccount<T>): Promise<void> {
-    const [mine, state] = await Promise.all([listAll(local, idField), listAll(mergeState, 'id')]);
+    const [mine, state] = await Promise.all([listAll(local, (item) => item[idField]), listAll(mergeState, (s) => stateId(s.account, s.record))]);
     const merged = new Map(state.filter((s) => s.account === target.key).map((s) => [s.record, s.stamp]));
     const dirty = mine.filter((item) => merged.get(idOf(item)) !== stampOf(item));
     if (dirty.length === 0) return;

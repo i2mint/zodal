@@ -477,9 +477,11 @@ export function createTieredProvider<T extends Record<string, any>>(
   const trash = trashOf(cold);
   if (!trash) return tier;
   const dropping = <A extends unknown[], R>(write: (...args: A) => Promise<R>, idsIn: (...args: A) => string[]) => async (...args: A): Promise<R> => {
-    const result = await write(...args);
-    await cacheJob(() => forget(idsIn(...args)));
-    return result;
+    try {
+      return await write(...args);
+    } finally {
+      await cacheJob(() => forget(idsIn(...args))); // also when it failed: some of it may be done
+    }
   };
   const { trashed, trashField } = trash;
   return Object.assign(tier, {
@@ -490,6 +492,9 @@ export function createTieredProvider<T extends Record<string, any>>(
       updateMany: dropping(trashed.updateMany, (ids) => ids),
       delete: dropping(trashed.delete, (id) => [id]),
       deleteMany: dropping(trashed.deleteMany, (ids) => ids),
+      ...(trashed.upsert && { upsert: dropping(trashed.upsert, (item) => [idOf(item as T)]) }),
+      ...(trashed.updateIfVersion && { updateIfVersion: dropping(trashed.updateIfVersion, (id) => [id]) }),
+      ...(trashed.deleteIfVersion && { deleteIfVersion: dropping(trashed.deleteIfVersion, (id) => [id]) }),
     },
   });
 }

@@ -19,7 +19,7 @@
  * - `trashed` is the Trash itself as a provider: its `getList` lists only marked items, its delete
  *   purges. `trashView` is the matching system view (`deletedAt isNotNull`).
  * - `emptyTrash()` and `purgeExpired()` delete for real; retention is off unless `retentionDays`.
- *   What a query finds is deleted for good only when the item itself has the mark: a store that skips
+ *   What a query finds is deleted for good only when the store shows its mark: a store that skips
  *   an operator it does not know also gives live items.
  *
  * The mark lives in the wrapped provider's own storage, as an ordinary field, so a server-side
@@ -33,7 +33,7 @@ import type { Version } from './versioning.js';
 import { NotFound, isNotFound } from './not-found.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
-import { fetchByIds, getManyByField } from './by-ids.js';
+import { fetchByIds, getManyByField, walkPages } from './by-ids.js';
 import { resolveSelectionIds, resolveSelectionItems } from './views.js';
 
 /** The default name of the deletion mark. */
@@ -133,12 +133,12 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
 
   /**
    * The ids of the items a query finds in the Trash. The store may not know `isNotNull`, and list live items
-   * too: they have no mark. When no row shows the field at all, the store may leave it out of its lists, so
-   * each is read by itself.
+   * too: they have no mark. When no row has a value for the field, `null` included, the store may leave it
+   * out of its lists, so each is read by itself.
    */
   async function idsInTrash(query: Extract<Selection, { kind: 'query' }>['query']): Promise<ItemId[]> {
     const { items } = await resolveSelectionItems(trashed, { kind: 'query', query }, { idOf });
-    if (items.some((item) => field in (item as object))) return items.filter((item) => markOf(item) != null).map(idOf);
+    if (items.some((item) => markOf(item) !== undefined)) return items.filter((item) => markOf(item) != null).map(idOf);
     const read = await fetchByIds(provider, items.map(idOf), { concurrency });
     return items.map(idOf).filter((id) => read.has(id) && markOf(read.get(id)!) != null);
   }
@@ -285,8 +285,11 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     async moveToTrash(target) {
       // What a query finds is live already; ids that were named (a list, a selection of ids, the
       // additions to a query) are checked.
-      const ids = await idsOf(target, wrapped);
       const selection = Array.isArray(target) ? undefined : (target as Selection);
+      // A store that skips `isNull` gives trashed ones too: a new mark would restart their retention.
+      const ids = selection?.kind === 'query'
+        ? (await resolveSelectionItems(wrapped, selection, { idOf })).items.filter((item) => markOf(item) == null).map(idOf)
+        : await idsOf(target, wrapped);
       const named = new Set(selection?.kind === 'query' ? (selection.include ?? []) : ids);
       const live = new Set(await liveAmong(ids.filter((id) => named.has(id))));
       const liveIds = ids.filter((id) => !named.has(id) || live.has(id));
@@ -311,19 +314,12 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     async purgeExpired() {
       if (retentionDays === undefined) return 0;
       const cutoff = now() - retentionDays * DAY_MS;
-      const old: ItemId[] = [];
-      let page = 1;
-      const pageSize = 500;
-      for (;;) {
-        const { data, total } = await trashed.getList({ pagination: { page, pageSize } });
-        for (const item of data) {
-          const at = markOf(item);
-          const t = typeof at === 'number' ? at : Date.parse(String(at));
-          if (Number.isFinite(t) && t < cutoff) old.push(idOf(item));
-        }
-        if (data.length < pageSize || page * pageSize >= total) break;
-        page++;
-      }
+      const items = await walkPages((page, pageSize) => trashed.getList({ pagination: { page, pageSize } }), (item) => String(idOf(item)), { pageSize: 500 });
+      const old = items.filter((item) => {
+        const at = markOf(item);
+        const t = typeof at === 'number' ? at : Date.parse(String(at));
+        return Number.isFinite(t) && t < cutoff;
+      }).map(idOf);
       return (await purgeIds(old)).length;
     },
   };

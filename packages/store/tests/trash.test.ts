@@ -388,6 +388,27 @@ describe('withTrash: what is deleted for good (#243)', () => {
     expect((await base.getList({})).total).toBe(4);
   });
 
+  it('rows whose mark is undefined are read by themselves', async () => {
+    const base = createInMemoryProvider<Song>(seed());
+    const songs = withTrash<Song>({ ...base, getList: async (params) => { const { data, total } = await base.getList(params); return { data: data.map((x) => ({ ...x, deletedAt: undefined })) as Song[], total }; } });
+    await songs.deleteMany(['s1', 's2']);
+    expect(await songs.emptyTrash()).toBe(2);
+  });
+
+  it('move to the Trash of all that matches leaves the mark, and the answer, of what is there already', async () => {
+    const base = createInMemoryProvider<Song>(seed());
+    const songs = withTrash<Song>({ ...base, getList: (params) => base.getList({ ...params, filter: (params as { filter?: any }).filter?.and?.[0] }) }, { stamp: () => 'now' });
+    await base.update('s1', { deletedAt: 'before' } as Partial<Song>);
+    expect(await songs.moveToTrash(selectMatching(jazz))).toEqual(['s3', 's4']);
+    expect((await base.getOne('s1')).deletedAt).toBe('before');
+  });
+
+  it('purgeExpired reads a capped Trash whole', async () => {
+    const base = createInMemoryProvider<any>(Array.from({ length: 30 }, (_, n) => ({ id: `i${n}`, deletedAt: '2020-01-01' })));
+    const capped = { ...base, getList: async (params: GetListParams) => { const { data, total } = await base.getList(params); return { data: data.slice(0, 10), total }; } };
+    expect(await withTrash<any>(capped, { retentionDays: 1 }).purgeExpired()).toBe(30);
+  });
+
   it('a purge through the Trash of a tiered provider drops the copy', async () => {
     const cold = withTrash(createInMemoryProvider<Song>(seed()));
     const tier = createTieredProvider<Song>({ hot: createInMemoryProvider<Song>([]), cold });
@@ -477,6 +498,35 @@ describe('the Trash and the sign-in merge, through wrappers (#243)', () => {
     expect(await mergeByUpdatedAt<any>()([device], account('2026-01-15'))).toEqual({ written: ['s1'], kept: [] });
     const { deletedAt: _, ...edited } = device;
     expect(await mergeByUpdatedAt<any>({ trashField: false })([edited], account('2026-03-01'))).toEqual({ written: ['s1'], kept: [] });
+  });
+
+  it('a record the account did not list is read by itself before it is written', async () => {
+    const all = Array.from({ length: 30 }, (_, n) => ({ id: `i${n}`, updatedAt: '2026-05-01', deletedAt: n === 25 ? '2026-05-02' : null }));
+    const device = [{ id: 'i25', updatedAt: '2026-06-01' }, { id: 'i28', updatedAt: '2026-02-01' }, { id: 'new', updatedAt: '2026-02-01' }];
+    const base = createInMemoryProvider<any>(all);
+    // Ten rows, whatever is asked.
+    const short: DataProvider<any> = { ...base, getList: async (params) => ({ ...(await base.getList({ ...params, pagination: { page: 1, pageSize: 10 } })) }) };
+    expect(await mergeByUpdatedAt<any>()(device, withTrash(short))).toEqual({ written: ['new'], kept: ['i25', 'i28'] });
+    // A read that fails is not "there is none".
+    const down = { ...withTrash(short), getOne: async () => { throw new Error('503'); } } as DataProvider<any>;
+    await expect(mergeByUpdatedAt<any>()([{ ...device[2], id: 'other' }], down)).rejects.toThrow('503');
+  });
+
+  it('a store that skips operators and does not show the mark: what is in the Trash stays there, the others merge', async () => {
+    const base = createInMemoryProvider<any>(seed());
+    const account = withTrash<any>({ ...base, getList: async () => { const { data, total } = await base.getList({}); return { data: data.map(({ deletedAt: _, ...x }: any) => x), total }; } });
+    await account.delete('s1');
+    const device = ['s1', 's2'].map((id) => ({ id, title: 'Edited', updatedAt: '2030-01-01' }));
+    expect(await mergeByUpdatedAt<any>()(device, account)).toEqual({ written: ['s2'], kept: ['s1'] });
+  });
+
+  it('a field that says "not deleted" is no mark, and records without an id are not taken for one', async () => {
+    const account = createInMemoryProvider<any>([{ id: 's1', updatedAt: '2026-01-01', deletedAt: false }]);
+    expect((await mergeByUpdatedAt<any>()([{ id: 's1', updatedAt: '2026-02-01' }], account)).written).toEqual(['s1']);
+    const merged: unknown[] = [];
+    const local: DataProvider<any> = { ...createInMemoryProvider<any>([]), getList: async () => ({ data: [{ name: 'a' }, { name: 'b' }], total: 2 }) };
+    await createAuthAwareProvider<any>({ local, remote: () => ({ key: 'alice', provider: account }), merge: async (records) => { merged.push(...records); return { written: [], kept: [] }; } }).refresh();
+    expect(merged).toHaveLength(2);
   });
 
   it('an account that caps its lists is read whole: nothing leaves its Trash, and nothing newer is overwritten', async () => {
