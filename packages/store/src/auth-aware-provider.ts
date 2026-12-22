@@ -133,7 +133,8 @@ async function listAll<T>(provider: DataProvider<T>): Promise<T[]> {
 /**
  * The default merge: a record the account lacks is added; a record both have is
  * overwritten with the device's only when its `updatedAt` is strictly newer (never, with
- * `appendOnly`). One in the account's Trash (`withTrash`) is kept there. Reads the account's whole
+ * `appendOnly`). One in the account's Trash (`withTrash`) is kept there, also when
+ * the device's copy is newer: that edit stays on the device. Reads the account's whole
  * collection, page by page.
  */
 export function mergeByUpdatedAt<T extends Record<string, any>>({

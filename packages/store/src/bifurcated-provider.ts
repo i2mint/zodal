@@ -130,12 +130,27 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     toContentRef = defaultContentRef,
   } = options;
 
-  if (metadataProvider.getCapabilities?.().softDelete) {
-    throw new Error(
-      'createBifurcatedProvider: the metadata provider moves deleted items to a Trash, but their content would be deleted for good. ' +
-        'Put the Trash outside: withTrash(createBifurcatedProvider({ ... })).',
-    );
+  /**
+   * Refuse to delete content for good beside a metadata store that keeps its items: one with a Trash,
+   * or one that deletes nothing. Asked when the provider is made, to say so early, and at each
+   * delete, since the answer may change (a sign-in).
+   */
+  function checkDeletes(when: 'made' | 'delete'): void {
+    let caps: ProviderCapabilities | undefined;
+    try {
+      caps = metadataProvider.getCapabilities?.();
+    } catch {
+      return; // it cannot say (not connected yet)
+    }
+    if (caps?.softDelete) {
+      throw new Error(
+        'createBifurcatedProvider: the metadata provider moves deleted items to a Trash, but their content would be deleted for good. ' +
+          'Put the Trash outside: withTrash(createBifurcatedProvider({ ... })).',
+      );
+    }
+    if (when === 'delete' && caps?.canDelete === false) throw new Error('The metadata provider deletes no items, so their content is kept too.');
   }
+  checkDeletes('made');
 
   const contentSet = new Set(contentFields);
 
@@ -330,6 +345,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     },
 
     async delete(id: string): Promise<void> {
+      checkDeletes('delete');
       // Content first: when that fails the item stays, so the delete can be repeated. Content left
       // behind would go to a later item with this id.
       await deleteContent(id);

@@ -781,4 +781,29 @@ describe('a delete the metadata store refuses', () => {
     metadataProvider.delete = async () => { throw Object.assign(new Error('forbidden'), { status: 403 }); };
     await expect(docs.delete('1')).rejects.toMatchObject({ message: 'Item 1 was not deleted, but any content it had was: forbidden', status: 403 });
   });
+
+  it('is not begun when the metadata store keeps its items: a Trash that came with a sign-in, a read-only store', async () => {
+    const make = () => ({
+      metadataProvider: createInMemoryProvider<any>([{ id: '1', title: 'A' }]),
+      contentProvider: createInMemoryProvider<any>([{ id: '1', body: 'text' }]),
+      contentFields: ['body'],
+    });
+    for (const [change, says] of [[{ softDelete: true }, /Put the Trash outside/], [{ canDelete: false }, /content is kept/]] as const) {
+      const parts = make();
+      const { getCapabilities } = parts.metadataProvider;
+      const docs = createBifurcatedProvider<any>(parts);
+      parts.metadataProvider.getCapabilities = () => ({ ...getCapabilities!(), ...change });
+      await expect(docs.delete('1')).rejects.toThrow(says);
+      await expect(docs.deleteMany(['1'])).rejects.toThrow(says);
+      expect(await docs.getContent!('1', 'body')).toBe('text');
+    }
+  });
+
+  it('a metadata store that cannot say yet what it does can still be used', async () => {
+    const metadataProvider = createInMemoryProvider<any>([{ id: '1', title: 'A' }]);
+    metadataProvider.getCapabilities = () => { throw new Error('not connected'); };
+    const docs = createBifurcatedProvider<any>({ metadataProvider, contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] });
+    await docs.delete('1');
+    expect((await metadataProvider.getList({})).total).toBe(0);
+  });
 });
