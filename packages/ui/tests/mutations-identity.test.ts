@@ -566,6 +566,24 @@ describe('what the host and the server do meanwhile', () => {
     expect(h.ids).toEqual(['3', '9']);
   });
 
+  it('an item asked about before it was made is one item: a row of it that was hidden is as the provider has it', async () => {
+    for (const isRead of [true, false]) {
+      const h = await setup();
+      h.isHeld.create = false;
+      await h.state.updateItem('5', { name: 'too early' }).catch(() => {});
+      const create = h.state.createItem({ id: '5', name: 'new' });
+      const edit = h.state.updateItem('5', { name: 'edited' });
+      await create;
+      const row = h.state.items.at(-1);
+      h.state.setItems(rows('1', '2'), 5);
+      void h.state.updateItem('1', { name: 'other' });
+      await edit;
+      h.state.setItems([...rows('2'), isRead ? await h.inner.getOne('5') : row], 5);
+      await h.state.updateItem('2', { name: 'other' });
+      expect(h.state.items.at(-1)).toEqual({ id: '5', name: 'edited' });
+    }
+  });
+
   it('a row whose edit was undone while the host hid it is shown again as it was, also after a mutation that shows nothing', async () => {
     const h = await setup({ mode: 'undoable' });
     void h.state.updateItem('2', { name: 'edited' });

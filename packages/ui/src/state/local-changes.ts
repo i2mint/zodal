@@ -329,14 +329,18 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     }
     return out as T;
   };
+  /** Whether two targets are one item: it may be known twice (an edit was asked before it was made, or read). */
+  const isOne = (a: Target, b: Target): boolean =>
+    a === b || (a.storedId !== undefined && a.storedId === b.storedId && !a.isGone === !b.isGone);
+  const awayOf = (target: Target): Away<T> | undefined => [...awayOpen.values()].find((back) => isOne(back.target, target));
   /** The host took out a row that was shown so. */
   const takeAway = (place: Place, row: Row<T>, shown: T, isChanged: boolean): void => {
     sinceOf.set(shown, row.since);
     if (!isChanged) return;
     const target = row.made ?? storedAs(idOf(row.item), row.since);
-    const back = Object.assign(awayOpen.get(target) ?? { target }, { place, row, shown });
+    const back = Object.assign(awayOf(target) ?? { target }, { place, row, shown });
     away.set(shown, back);
-    awayOpen.set(target, back);
+    awayOpen.set(back.target, back);
   };
   /** An item the host puts back: its row as it is without open changes, `'gone'`, or none when it is not known. */
   const putBack = (item: T, ids: ReadonlySet<string>, v: View<T>): readonly [Place, Row<T>] | 'gone' | undefined => {
@@ -441,7 +445,9 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
   /** A change is not open any more. */
   const close = (change: Change<T>): void => {
     log = log.filter((other) => other !== change);
-    if (!log.some(({ target }) => target === change.target)) awayOpen.delete(change.target);
+    if (!log.some(({ target }) => isOne(target, change.target))) {
+      for (const target of [...awayOpen.keys()]) if (isOne(target, change.target)) awayOpen.delete(target);
+    }
     stale();
   };
   /** An update gave the item another id: what is asked of it goes there. */
@@ -505,7 +511,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
       const answer: Answered<T> = { change, item, at: ++clock, from, isVoid, isReuse };
       for (const reading of readings) reading.push(answer);
       applyAnswer(base, answer, () => true);
-      const back = awayOpen.get(target);
+      const back = awayOf(target);
       if (back?.row && effect.kind !== 'delete') {
         back.row = { item: item ?? { ...back.row.item, ...(effect.kind === 'update' && effect.data) }, since: back.row.since || answer.at };
       }
