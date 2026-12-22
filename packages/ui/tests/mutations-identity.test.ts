@@ -714,15 +714,19 @@ describe('what the host and the server do meanwhile', () => {
     expect(h.state.items[2]).toBe(before[2]);
   });
 
-  it('many changes to a long list are quick', async () => {
-    const many = Array.from({ length: 5000 }, (_, n) => `${n}`);
-    const h = await setup({ items: rows(...many), pageSize: 5000 });
-    const start = performance.now();
-    for (let n = 0; n < 300; n++) void h.state.updateItem(`${n}`, { name: 'edited' });
-    const asked = performance.now() - start;
-    await h.state.flushMutations();
-    expect(h.state.items.filter((x: Row) => x.name === 'edited')).toHaveLength(300);
-    expect(asked).toBeLessThan(1000); // about 100 ms
+  it('a change costs about the same however many are open', async () => {
+    const h = await setup({ mode: 'undoable', items: rows(...Array.from({ length: 1000 }, (_, n) => `${n}`)), pageSize: 1000 });
+    /** The time 50 changes take: the best of four, as the machine may be busy with something else. */
+    const timeOf50 = (from: number) => Math.min(...[0, 1, 2, 3].map((part) => {
+      const start = performance.now();
+      for (let n = 0; n < 50; n++) void h.state.updateItem(`${from + part * 50 + n}`, { name: 'edited' });
+      return performance.now() - start;
+    }));
+    const first = timeOf50(0);
+    for (let n = 200; n < 800; n++) void h.state.updateItem(`${n}`, { name: 'edited' });
+    const last = timeOf50(800);
+    expect(h.state.items.every((x: Row) => x.name === 'edited')).toBe(true);
+    expect(last / first).toBeLessThan(10); // about 3; about 20 when each open change is found by going through the list
   });
 });
 
