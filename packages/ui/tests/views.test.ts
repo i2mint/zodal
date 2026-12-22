@@ -436,7 +436,7 @@ describe('lifecycle: no autosave', () => {
     it('a view over one that cannot be read at all is not shown as if unfiltered', async () => {
       const reports: string[] = [];
       const { views } = await opened(
-        [shared('team', 'jazz', { scope: 'everyone' as never }), shared('sorted', undefined, { base: 'team' }), shared('own', 'rock', { base: 'team' })],
+        [shared('team', 'jazz', { overlay: { values: 'jazz', unset: [] } as never }), shared('sorted', undefined, { base: 'team' }), shared('own', 'rock', { base: 'team' })],
         (_raw, error) => reports.push(String(error)),
       );
       expect(views.get().unreadable.sorted).toMatchObject({ showable: false });
@@ -1686,5 +1686,183 @@ describe('remove, when what it reads is late, gone or cannot be read (#187)', ()
     expect((await views.remove('b')).rebased).toEqual(['mine']);
     back();
     expect(await storage.getOne('mine')).toMatchObject({ base: null });
+  });
+});
+
+describe('saved-view store: edge cases (#221)', () => {
+  const rockRule = { rule: { filter: { field: 'genre', operator: 'eq' as const, value: 'rock' } } };
+  const over = (id: string, genre: string | undefined, more: Partial<StoredView> = {}): StoredView => ({
+    id, name: id, scope: 'shared', version: 1,
+    overlay: { values: genre ? { 'membership.rule.filter': { field: 'genre', operator: 'eq', value: genre } } : {}, unset: [] } as StoredView['overlay'],
+    ...more,
+  });
+  const opened = async (records: StoredView[], wrap: (p: ReturnType<typeof memory>) => ViewStoreProvider = (p) => p) => {
+    const storage = memory(records);
+    const reports: string[] = [];
+    const views = createViewStore(songs, wrap(storage), { onInvalid: (_raw, e) => reports.push((e as Error).message) });
+    await views.hydrate();
+    return { storage, views, reports };
+  };
+
+  it('another view picked while saveAs runs stays the one shown, as it is', async () => {
+    for (const go of ['select', 'link'] as const) {
+      const { views } = await opened([over('team', 'jazz')]);
+      views.edit({ ordering: byPlays });
+      const saving = views.saveAs('Most played');
+      if (go === 'select') views.select('team');
+      else views.fromUrlState({ view: 'team' });
+      expect(await saving).toMatchObject({ id: 'most-played', ordering: byPlays });
+      expect(views.get()).toMatchObject({ activeId: 'team', modified: false, draft: { membership: jazzRule } });
+    }
+  });
+
+  it('an edit of the same view while saveAs runs is an unsaved change over the new view', async () => {
+    const { views } = await opened([]);
+    const saving = views.saveAs('Mine');
+    views.edit({ ordering: byPlays });
+    await saving;
+    expect(views.get()).toMatchObject({ activeId: 'mine', modified: true, draft: { ordering: byPlays } });
+  });
+
+  it('saveAs over a view deleted elsewhere saves all that is shown', async () => {
+    const { storage, views } = await opened([over('team', 'jazz')]);
+    views.select('team');
+    await storage.delete('team');
+    views.edit({ ordering: byPlays });
+    expect(await views.saveAs('Mine')).toMatchObject({ membership: jazzRule, ordering: byPlays });
+    expect(((await storage.getOne('mine')) as StoredView).base ?? null).toBeNull();
+    expect(views.get()).toMatchObject({ activeId: 'mine', modified: false });
+    await views.refresh();
+    expect(views.get()).toMatchObject({ activeId: 'mine', modified: false, draft: { membership: jazzRule, ordering: byPlays } });
+  });
+
+  it('over a view that cannot be read, only what that one holds is unknown', async () => {
+    const odd = { scope: 'everyone' as never };
+    const { views } = await opened([
+      over('grid', undefined, { ...odd, overlay: { values: { 'presentation.mode': 'grid' }, unset: [] } as never }),
+      over('overGrid', undefined, { base: 'grid' }),
+      over('jazz', 'jazz', odd),
+      over('own', 'rock', { base: 'jazz' }),
+      over('inherits', undefined, { base: 'jazz' }),
+      over('between', undefined, { ...odd, base: 'jazz' }),
+      over('far', undefined, { base: 'between' }),
+      over('noBase', undefined, { ...odd, base: 3 as never }),
+      over('overNoBase', 'rock', { base: 'noBase' }),
+    ]);
+    const { unreadable } = views.get();
+    expect(unreadable.overGrid).toEqual({ parts: ['presentation.mode'], showable: true });
+    expect(unreadable.own).toBeUndefined();
+    for (const id of ['inherits', 'far', 'overNoBase']) expect(unreadable[id]).toMatchObject({ showable: false });
+    views.select('own');
+    expect(views.get().draft.membership).toEqual(rockRule);
+  });
+
+  it('a view whose base is missing is not shown as if unfiltered, and says why', async () => {
+    const { views, reports } = await opened([over('mine', undefined, { base: 'gone' })]);
+    expect(views.get().unreadable.mine).toMatchObject({ showable: false });
+    expect(() => views.select('mine')).toThrow(/its base 'gone' does not exist/);
+    expect(reports.join()).toMatch(/view 'mine': its base 'gone' does not exist/);
+    // A link that says the whole membership opens it, and a save then makes it whole again.
+    const all = ['membership.rule.filter', 'membership.rule.search', 'membership.pinned', 'membership.excluded', 'membership.limit'];
+    const link = { view: 'mine', changes: { values: { 'membership.rule.filter': jazzRule.rule.filter }, unset: all.slice(1) } };
+    expect(views.fromUrlState(link as never)).toBe(true);
+    await views.save();
+    expect(views.get().unreadable.mine?.showable ?? true).toBe(true);
+    expect(views.get().draft.membership).toEqual(jazzRule);
+  });
+
+  it('a save of a view whose bases loop keeps its filter', async () => {
+    const { storage, views } = await opened([over('a', 'jazz', { base: 'b' }), over('b', undefined, { base: 'a' })]);
+    views.select('a');
+    views.edit({ ordering: byPlays });
+    await views.save();
+    expect(views.get()).toMatchObject({ modified: false, draft: { membership: jazzRule, ordering: byPlays } });
+    const again = createViewStore(songs, storage, { onInvalid: () => {} });
+    await again.hydrate();
+    expect(again.get().views.find((v) => v.id === 'a')).toMatchObject({ membership: jazzRule, ordering: byPlays });
+  });
+
+  it('a list that lags neither puts an older version back, nor drops a view just saved', async () => {
+    let late: { data: unknown[]; total: number } | undefined;
+    const { storage, views } = await opened([over('team', 'jazz')], (p) => ({ ...plain(p), getList: async (q) => late ?? p.getList(q) }));
+    late = await storage.getList({});
+    late = { ...late, data: structuredClone(late.data) };
+    await views.rename('team', 'Team jazz');
+    await views.saveAs('Mine', { scope: 'shared' });
+    await views.refresh();
+    expect(views.get()).toMatchObject({ activeId: 'mine' });
+    expect(views.get().views.map((v) => v.name).slice(2)).toEqual(['Team jazz', 'Mine']);
+    await storage.delete('team');
+    late = undefined;
+    await views.refresh();
+    expect(views.get().views.map((v) => v.id).slice(2)).toEqual(['mine']);
+  });
+
+  it('the id of an unreadable record that is gone is free; one still there is not', async () => {
+    const { storage, views } = await opened([over('jazz', 'jazz', { scope: 'everyone' as never }), over('rock', 'rock', { scope: 'everyone' as never })]);
+    await storage.delete('jazz');
+    expect((await views.saveAs('Jazz')).id).toBe('jazz');
+    expect((await views.saveAs('Rock')).id).toBe('rock-2');
+    await expect(views.saveAs('Rock', { id: 'rock' })).rejects.toThrow(/already exists/);
+  });
+
+  /** A repeatable random number source. */
+  const randomOf = (seed: number) => () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+  };
+  /** Random calls on `stores` stores over one storage; with `overlap`, not waiting for each other. Then a new store reads what is left. */
+  const play = async (seed: number, { stores, overlap }: { stores: number; overlap: boolean }) => {
+    const random = randomOf(seed);
+    const pick = <X,>(of: readonly X[]): X => of[Math.floor(random() * of.length)]!;
+    const storage = memory([]);
+    const slow = async () => { for (let n = Math.floor(random() * 6); n > 0; n--) await null; };
+    const provider = Object.fromEntries(
+      Object.entries(overlap ? storage : plain(storage)).map(([name, f]) => [name, name === 'getCapabilities' ? f : async (...args: unknown[]) => { await slow(); const out = await (f as any)(...args); await slow(); return out; }]),
+    ) as unknown as ViewStoreProvider;
+    const all = await Promise.all(Array.from({ length: stores }, async () => { const v = createViewStore(songs, provider, { onInvalid: () => {} }); await v.hydrate(); return v; }));
+    const look = ({ membership, ordering, presentation }: Pick<View, 'membership' | 'ordering' | 'presentation'>) => JSON.parse(JSON.stringify({ membership, ordering, presentation }));
+    const looks = new Map<string, unknown>();
+    const running: Promise<unknown>[] = [];
+    for (let step = 0; step < 14; step++) {
+      const views = pick(all);
+      const { views: list } = views.get();
+      const mine = list.filter((v) => v.scope !== 'system');
+      const run = async () => {
+        const what = random();
+        if (what < 0.3) {
+          const shown = look(views.get().draft);
+          const saved = await views.saveAs(`V${step}`, { scope: pick(['shared', 'personal']) });
+          looks.set(saved.id, shown);
+        } else if (what < 0.5) views.select(pick(list).id);
+        else if (what < 0.75) views.edit(pick([{ ordering: byPlays }, { membership: rockRule }, { membership: jazzRule }, { presentation: { mode: 'grid' } }]) as never);
+        else if (what < 0.85 && mine.length) await views.remove(pick(mine).id);
+        else if (what < 0.92 && mine.length) await views.rename(pick(mine).id, `N${step}`);
+        else await views.refresh();
+      };
+      const done = run().catch(() => undefined); // a stale write, or a view gone meanwhile
+      if (overlap) running.push(done);
+      else await done;
+      if (random() < 0.5) await slow();
+    }
+    await Promise.all(running);
+    const after = createViewStore(songs, storage, { onInvalid: () => {} });
+    await after.hydrate();
+    const { data } = await storage.getList({});
+    for (const rec of data as StoredView[]) {
+      if (rec.base != null && !after.get().views.some((v) => v.id === rec.base)) throw new Error(`seed ${seed}: '${rec.id}' rests on '${rec.base}', which is gone`);
+      const now = look(after.get().views.find((v) => v.id === rec.id)!);
+      if (looks.has(rec.id)) expect(now, `seed ${seed}: the look of '${rec.id}'`).toEqual(looks.get(rec.id));
+    }
+    for (const views of all) if (!views.get().views.some((v) => v.id === views.get().activeId)) throw new Error(`seed ${seed}: shows a view it does not have`);
+  };
+  const SEEDS = Number(process.env.VIEW_SEEDS ?? 150);
+  it.each([
+    ['one store, calls that overlap', { stores: 1, overlap: true }],
+    ['two stores, one call after another', { stores: 2, overlap: false }],
+  ])('random calls never change the look of a view, nor leave one over nothing: %s', async (_name, how) => {
+    for (let seed = 1; seed <= SEEDS; seed++) await play(seed, how);
   });
 });
