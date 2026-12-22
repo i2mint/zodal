@@ -1042,7 +1042,7 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
     expect(JSON.stringify(v)).toBe('[{"apiKey":"[secret]"},null,3]');
   });
 
-  it('a listed function whose source holds a secret is withheld, wherever a copy would keep it (#218)', () => {
+  it('a function whose source holds a secret is withheld, wherever it is (#218)', () => {
     const leak = eval(`(() => '${NEEDLE}')`) as () => string;
     const fine = () => 1;
     expect(scrub([leak, fine])).toEqual([TOO_DEEP, fine]);
@@ -1051,8 +1051,36 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
     expect([...(scrub(new Map([['a', leak]])) as Map<string, unknown>)]).toEqual([['a', TOO_DEEP]]);
     leak.toString = () => 'nothing here';
     expect(scrub([leak])).toEqual([TOO_DEEP]);
-    const clean = [fine];
+    for (const hook of ['toJSON', 'toString', inspect.custom]) {
+      const out = scrub([Object.assign(() => 1, { [hook]: leak }), NEEDLE]);
+      for (const shown of [JSON.stringify(out), String(out), inspect(out, { showHidden: true })]) expect(shown).not.toContain(NEEDLE);
+    }
+    class Client {
+      log = leak;
+      get given() { return eval(`(() => '${NEEDLE}')`); }
+    }
+    const { v } = scrub({ v: new Client() }) as any;
+    for (const f of [v.log, v.given]) expect(String(f)).not.toContain(NEEDLE);
+    expect(String((scrub(Object.assign(new Error('x'), { leak })) as any).leak)).toBe(TOO_DEEP);
+    const clean = [fine, Date.now, fine.bind(null)];
     expect(scrub(clean)).toBe(clean);
+  });
+
+  it('a function referenced from many places has its source read once', () => {
+    let texts = 0;
+    const shared = () => 1;
+    scrubThrown([NEEDLE, ...Array.from({ length: 1000 }, () => ({ shared }))], { clean, cleanKey: (t) => (t.includes('=>') && texts++, t) });
+    expect(texts).toBe(1);
+  });
+
+  it('an accessor that gives a method of the class still does on the copy', () => {
+    class Client {
+      url = NEEDLE;
+      list() { return `list ${this.url}`; }
+      get all() { return this.list; }
+    }
+    const { v } = scrub({ v: new Client() }) as any;
+    expect(v.all()).toBe('list [secret]');
   });
 
   it('a method an accessor bound once and kept on the class does not lead back to the original (#218)', () => {
@@ -1067,15 +1095,18 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
   });
 
   it('an accessor that gives a function can be read on a copy made non-extensible, sealed or frozen (#218)', () => {
+    let runs = 0;
     class Client {
       url = NEEDLE;
       get show() { return () => this.url; }
-      get own(): unknown { return Object.hasOwn(this, 'own') ? this.own : () => this.url; }
+      get own(): unknown { return runs++, Object.hasOwn(this, 'own') ? this.own : () => this.url; }
     }
     for (const close of [Object.preventExtensions, Object.seal, Object.freeze]) {
       const { v } = scrub({ v: new Client() }) as any;
       close(v);
+      runs = 0;
       for (const _ of [1, 2]) expect([v.show(), v.own]).toEqual(['[secret]', undefined]);
+      expect(runs).toBe(2);
     }
   });
 
