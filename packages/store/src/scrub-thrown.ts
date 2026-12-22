@@ -23,19 +23,21 @@
  * **A copy** has the fields that were read as its own and keeps the class; what an accessor gave is
  * a hidden (non-enumerable) field, so the accessor does not run again. It has none of the class's
  * private state, so a method may throw on it. Those a logger calls (`toJSON`, `toString`,
- * `Symbol.toPrimitive`, Node's `inspect.custom`) are guarded: where the class's own throws, a
- * standard one answers (for JSON: the fields that hold no object, so also one the class left out),
- * and a text it returns is cleaned. An object it returns is not, so a class whose method reads a
- * secret kept outside the object (a module's `WeakMap`, a live object it closes over) can show it.
- * Functions that are an object's own fields may close over the original: an error's (a `ZodError`'s
- * `format`) are left out, and those a logger calls are replaced. These become a plain object of the
+ * `valueOf`, `Symbol.toPrimitive`, Node's `inspect.custom`) are guarded: once the class's own has
+ * thrown, a standard one answers (for JSON: the fields that hold no object, so also one the class
+ * left out), and a text it returns is cleaned. An object it returns is not, so a class whose method
+ * reads a secret kept outside the object (a module's `WeakMap`, a live object it closes over) can
+ * show it. Functions that are an object's own fields may close over the original: a copy has none
+ * (nor a `ZodError`'s `format`, nor a class's arrow-function fields), except one of a plain object;
+ * there, and on an error redefined in place, those a logger calls are replaced. These become a plain object of the
  * values read: a `Request` or `Response`, with all of them listed; a collection class that does not
  * show the cleaned entries; an object whose class holds the text on its prototype. A subclass of
  * `Array`, `Map`, `Set` or a platform class becomes that class.
  *
  * **Reading runs the accessors a class defines**, which may do anything: so not those of live
  * input or output (an emitter: a socket, a stream, a database client), of a function, of what only
- * a field under a symbol leads to (a class's internals), nor one whose name starts with `_`. A
+ * a field under a symbol leads to (a class's internals; its `Symbol.toStringTag` does run), nor one
+ * whose name starts with `_`. One that gives an object runs twice, to see if it makes a new one. A
  * promise an accessor returns is marked as handled, so its rejection is not reported again.
  *
  * **Withheld** ({@link TOO_DEEP} in the rebuilt parent), since nobody knows what they hold: an
@@ -92,9 +94,6 @@ const BASE_PROTOTYPES = new Set<object | null>([
 /** Node's hook for printing an object. */
 const INSPECT = Symbol.for('nodejs.util.inspect.custom');
 
-/** Methods that printing an object calls. */
-const HOOKS = new Set<PropertyKey>(['toString', 'toJSON', 'valueOf', INSPECT, Symbol.toPrimitive]);
-
 /** How an object is reached, when not by ordinary fields alone. */
 const BY_FUNCTION = 1;
 /** Through a field under a symbol: the internals of a class. */
@@ -116,6 +115,9 @@ const STANDARD_HOOKS: Record<PropertyKey, Method> = {
     return flatFields(this);
   },
   toString: Object.prototype.toString,
+  valueOf() {
+    return this; // `'' + copy` then asks `toString`
+  },
   [Symbol.toPrimitive](hint: unknown) {
     return hint === 'number' ? NaN : this.toString();
   },
@@ -130,20 +132,34 @@ const STANDARD_ERROR_HOOKS: Record<PropertyKey, Method> = {
   },
   toString: Error.prototype.toString,
 };
+/** The methods that printing an object calls. */
+const HOOKS = new Set<PropertyKey>(Reflect.ownKeys(STANDARD_HOOKS));
 
-/** `method` with the text it returns cleaned, or `standard` where it throws or fails later. It runs only when it is called, never while scrubbing. */
-const guarded = (method: Method, standard: Method, clean: (text: string) => string): Method =>
-  function (this: any, ...args) {
-    try {
-      const out = method.apply(this, args);
-      if (typeof out === 'string') return clean(out); // it may read text kept outside the object
-      if (!(out instanceof Promise)) return out;
-      markHandled(out);
-    } catch (error) {
-      if (error instanceof RangeError) throw error; // calls without end: trying more at each level would take forever
+/** Those that must give no object: JavaScript throws when they do. */
+const TEXT_HOOKS = new Set<PropertyKey>(['toString', Symbol.toPrimitive]);
+
+/**
+ * `method` with the text it returns cleaned, or `standard` from the first time it throws or gives a
+ * promise, or an object where only a text will do (another method it calls may be a standard one by now): trying it again at each call would double the work at each level of a chain. It runs only
+ * when it is called, never while scrubbing.
+ */
+const guarded = (method: Method, standard: Method, clean: (text: string) => string, textOnly: boolean): Method => {
+  let failed = false;
+  return function (this: any, ...args) {
+    if (!failed) {
+      try {
+        const out = method.apply(this, args);
+        if (typeof out === 'string') return clean(out); // it may read text kept outside the object
+        if (out instanceof Promise) markHandled(out);
+        else if (!textOnly || out === null || (typeof out !== 'object' && typeof out !== 'function')) return out;
+      } catch {
+        // private state the copy does not have
+      }
+      failed = true;
     }
     return standard.apply(this, args);
   };
+};
 
 /** The `Symbol.toStringTag` for a copy of `o` whose class has an accessor for it, which might throw on the copy. */
 const tagOf = (o: object): string | undefined => {
@@ -162,9 +178,21 @@ const tagOf = (o: object): string | undefined => {
   return undefined;
 };
 
-/** Do these pairs hold what `flat` lists (name, value, name, value...)? */
-const samePairs = (pairs: readonly [unknown, unknown][] | undefined, flat: readonly unknown[]): boolean =>
-  !!pairs && pairs.length * 2 === flat.length && pairs.every(([k, v], i) => Object.is(k, flat[2 * i]) && Object.is(v, flat[2 * i + 1]));
+/** Does this collection's own iterator give what `flat` lists (name, value, name, value...)? */
+const givesPairs = (o: object, flat: readonly unknown[]): boolean => {
+  try {
+    const pairs = customPairs(o);
+    return !!pairs && pairs.length * 2 === flat.length && pairs.every(([k, v], i) => Object.is(k, flat[2 * i]) && Object.is(v, flat[2 * i + 1]));
+  } catch {
+    return false; // no end
+  }
+};
+
+/** An object of no class, whose own functions are its content (`{ log() {} }`), as opposed to an instance's. */
+const isBare = (o: object): boolean => {
+  const proto = Object.getPrototypeOf(o);
+  return proto === null || Object.getPrototypeOf(proto) === null;
+};
 
 /** Platform classes read through their own interface, and how to make an empty one. A subclass comes before its parent. */
 const PLATFORM: Record<string, unknown[]> = {
@@ -649,7 +677,7 @@ export function scrubThrown(
       const desc = Reflect.getOwnPropertyDescriptor(holder, key)!;
       if (!desc.get && typeof desc.value !== 'function') continue; // a field that happens to have that name
       const ofClass = holder !== obj && isClassPrototype(holder) && typeof desc.value === 'function';
-      setHidden(copy, key, ofClass ? guarded(desc.value, standards[key]!, clean) : standards[key]);
+      setHidden(copy, key, ofClass ? guarded(desc.value, standards[key]!, clean, TEXT_HOOKS.has(key)) : standards[key]);
     }
     if (!Object.hasOwn(copy, Symbol.toStringTag)) {
       const tag = tagOf(obj);
@@ -717,12 +745,18 @@ export function scrubThrown(
       Object.defineProperty(copy, name, { value: list.length > 1 ? list : list[0], enumerable: true, writable: true, configurable: true });
     }
   };
-  /** Fill a copy with its own fields and entries. May be done again, when an error it holds became a copy. */
-  const fill = (obj: object): void => {
+  /** Fill a copy with its own fields and entries: all, or again the `changed` ones, where an error became a copy. */
+  const fill = (obj: object, changed?: readonly Slot[]): void => {
     const { kind, slots } = reads.get(obj)!;
     const copy = target.get(obj) as object;
-    for (const slot of slots) if (slot.from === 'own') define(copy, slot, slot.enumerable);
-    if (kind === 'map' || kind === 'set') fillEntries(kind, copy, slots.filter((s) => s.from === 'entry').map(scrubbed));
+    const withFunctions = kind === 'object' && isBare(obj);
+    for (const slot of changed ?? slots) {
+      if (slot.from !== 'own' || (typeof slot.value === 'function' && !withFunctions && !changes(slot))) continue; // may close over the original
+      define(copy, slot, slot.enumerable);
+    }
+    if ((kind === 'map' || kind === 'set') && (changed ?? slots).some((s) => s.from === 'entry')) {
+      fillEntries(kind, copy, slots.filter((s) => s.from === 'entry').map(scrubbed));
+    }
   };
 
   /** Redefine the changed fields of an error in place, or all of them in its copy. False when it must become a copy. */
@@ -735,9 +769,10 @@ export function scrubThrown(
         define(t, slot, slot.from === 'own' && slot.enumerable);
         continue;
       }
-      if (slot.from === 'accessor' || !changes(slot)) continue; // an accessor is checked by `shows`
-      const hook = typeof slot.value === 'function' && HOOKS.has(slot.key!);
-      const out = hook ? (slot.key === 'toString' ? Error.prototype.toString : undefined) : scrubbed(slot);
+      if (slot.from === 'accessor') continue; // checked by `shows`
+      const hook = typeof slot.value === 'function' && HOOKS.has(slot.key!) && (slot.from === 'own' || changes(slot));
+      if (!hook && !changes(slot)) continue;
+      const out = hook ? STANDARD_ERROR_HOOKS[slot.key!] : scrubbed(slot);
       if (out === slot.value) continue;
       try {
         const own = Reflect.getOwnPropertyDescriptor(obj, slot.key!);
@@ -776,11 +811,14 @@ export function scrubThrown(
     }
     for (const obj of stuck) target.set(obj, errorShell(obj));
     pending = new Map();
-    const refill = new Set<object>();
+    const refill = new Map<object, Slot[]>();
     for (const obj of stuck) {
       for (const [p, slots] of reads.get(obj)!.parents) {
         if (reads.get(p)!.kind !== 'error') {
-          if (typeof target.get(p) === 'object') refill.add(p);
+          if (typeof target.get(p) !== 'object') continue;
+          const again = refill.get(p) ?? [];
+          for (const slot of slots) again.push(slot);
+          refill.set(p, again);
           continue;
         }
         unchecked.add(p);
@@ -789,7 +827,7 @@ export function scrubThrown(
         pending.set(p, more);
       }
     }
-    for (const p of refill) fill(p);
+    for (const [p, slots] of refill) fill(p, slots);
     for (const obj of stuck) pending.set(obj, reads.get(obj)!.slots);
   }
   for (const obj of errors) if (target.get(obj) !== obj) setHooks(obj, target.get(obj) as object);
@@ -805,7 +843,7 @@ export function scrubThrown(
       kind === 'object' &&
       (isMessage ||
         slots.some((s) => s.from === 'inherited' && changes(s)) || // its class's prototype holds the text
-        (entries.length > 0 && !samePairs(customPairs(copy), entries.map(scrubbed))));
+        (entries.length > 0 && !givesPairs(copy, entries.map(scrubbed))));
     if (isPlain) {
       Object.setPrototypeOf(copy, Object.prototype);
       for (const key of Object.getOwnPropertySymbols(copy)) delete copy[key]; // a class's internals

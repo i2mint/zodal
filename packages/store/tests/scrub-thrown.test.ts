@@ -874,4 +874,93 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
     scrub(new Failed(NEEDLE));
     expect(started).toBe(0);
   });
+
+  it('functions that are fields of a class instance, a collection or an error do not lead back to the original', () => {
+    class Client {
+      url = `https://h/?k=${NEEDLE}`;
+      toObject = () => ({ url: this.url });
+      toJSON() { return this.toObject(); }
+      [inspect.custom]() { return this.toObject(); }
+    }
+    const own = <T extends object>(live: T, text: () => unknown): T => Object.assign(live, { toJSON: text, toString: text, valueOf: text, [inspect.custom]: text });
+    const list = [NEEDLE];
+    const map = new Map([['k', NEEDLE]]);
+    const headers = new Headers({ k: NEEDLE });
+    const url = new URL(`https://h/?k=${NEEDLE}`);
+    const cfg = { key: NEEDLE };
+    const values = [new Client(), own(list, () => list.join()), own(map, () => map.get('k')), own(headers, () => headers.get('k')), own(url, () => url.href), own(new Error(NEEDLE), () => cfg.key), own(Object.assign(new Error('x'), { cfg }), () => cfg.key)];
+    for (const v of values) {
+      const copy = (scrub({ v }) as any).v;
+      for (const shown of [JSON.stringify(copy), String(copy), '' + copy, inspect(copy)]) expect(shown).not.toContain(NEEDLE);
+    }
+    const log = () => 'called';
+    expect((scrub({ v: { key: NEEDLE, log } }) as any).v.log).toBe(log); // a plain object is what its functions are for
+  });
+
+  it('a method that failed once is not tried again: a chain prints in time in proportion to its length', () => {
+    const ids = new WeakMap<object, string>();
+    let calls = 0;
+    class Node {
+      key = NEEDLE;
+      constructor(public next: Node | null) { ids.set(this, 'id'); }
+      [inspect.custom]() { calls++; return `N(${inspect(this.next)}, ${ids.get(this)!.length})`; }
+      toString() { calls++; return `N(${String(this.next)}, ${ids.get(this)!.length})`; }
+      [Symbol.toPrimitive]() { calls++; return `P(${String(this.next)}, ${ids.get(this)!.length})`; }
+    }
+    let chain: Node | null = null;
+    for (let i = 0; i < 40; i++) chain = new Node(chain);
+    const { v } = scrub({ v: chain }) as any;
+    for (const shown of [inspect(v), String(v), `${v}`]) expect(shown).not.toContain(NEEDLE);
+    expect(calls).toBeLessThanOrEqual(3 * 40);
+  });
+
+  it('any error a method throws on the copy gives way to the standard one, a RangeError too', () => {
+    const started = new WeakMap<object, number>();
+    class Job {
+      key = NEEDLE;
+      constructor() { started.set(this, 0); }
+      toJSON() { return new Date(started.get(this)!).toISOString(); }
+      toString() { return this.toJSON(); }
+      [inspect.custom]() { return this.toJSON(); }
+    }
+    const { v } = scrub({ v: new Job() }) as any;
+    expect([JSON.stringify(v), String(v)]).toEqual(['{"key":"[secret]"}', '[object Object]']);
+    expect(inspect(v)).toBe("{ key: '[secret]' }");
+  });
+
+  it('valueOf over private state, and boxed values', () => {
+    class Money {
+      #cents = 5;
+      note = NEEDLE;
+      valueOf() { return this.#cents; }
+    }
+    for (const live of [new Money(), Object.assign(new Number(5), { note: NEEDLE }), Object.assign(new Boolean(true), { note: NEEDLE })]) {
+      const { v } = scrub({ v: live }) as any;
+      expect(() => '' + v).not.toThrow();
+      expect(v.note).toBe('[secret]');
+    }
+  });
+
+  it('a library collection whose iterator does not end on the copy becomes a plain object', () => {
+    const data = new WeakMap<object, [string, string][]>();
+    class Bag {
+      constructor() { data.set(this, [['k', NEEDLE]]); }
+      append() {}
+      get() {}
+      *[Symbol.iterator]() { for (let i = 0; i !== data.get(this)?.length; i++) yield data.get(this)?.[i] ?? ['k', 'v']; }
+    }
+    expect((scrub({ v: new Bag() }) as any).v).toEqual({ k: '[secret]' });
+  });
+
+  it('the toStringTag accessor of an emitter is not run', () => {
+    let runs = 0;
+    class Socket {
+      key = NEEDLE;
+      on() {}
+      emit() {}
+      get [Symbol.toStringTag]() { runs++; return 'Socket'; }
+    }
+    scrub({ v: new Socket() });
+    expect(runs).toBe(0);
+  });
 });
