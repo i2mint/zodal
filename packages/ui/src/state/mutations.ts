@@ -119,12 +119,22 @@ let seq = 0;
 const defaultNewId = (): string =>
   typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID() : `tmp-${Date.now().toString(36)}-${++seq}`;
 
+/** The names a host gives items (the keys of a selection), which may differ from the provider's ids. */
+export interface ItemKeys {
+  /** The key of the item with this id, when the list shows it. */
+  keyOf: (itemId: string) => string | undefined;
+  /** The item with this key is gone for good. */
+  forget: (key: string) => void;
+}
+
 /** Build the mutation runner over a state holder and a provider. */
 export function createMutations<T extends Record<string, any>>(
   provider: DataProvider<T>,
   get: () => State<T>,
   set: (fn: (s: State<T>) => Partial<State<T>> | State<T>) => void,
   options: MutationOptions = {},
+  /** How the host names items, when it keeps their names (a selection), and what to call when one is gone for good. */
+  { keyOf, forget }: ItemKeys = { keyOf: () => undefined, forget: () => {} },
 ): Mutations<T> {
   const {
     mode: defaultMode = 'pessimistic',
@@ -165,6 +175,15 @@ export function createMutations<T extends Record<string, any>>(
       else delete pending[id];
       return { pending };
     });
+  /** The key of the item each unsettled or failed mutation is on: the item may not be shown any more. */
+  const noted = new Map<string, { itemId: string; key: string }>();
+  const settle = (id: string) => {
+    noted.delete(id);
+    setPending(null, id);
+  };
+  /** The key of an item now, or as the last mutation on it that is still open, or failed, noted it. */
+  const keyNow = (itemId: string, counts: (mutationId: string) => boolean = () => true): string | undefined =>
+    keyOf(itemId) ?? [...noted].reverse().find(([id, n]) => n.itemId === itemId && counts(id))?.[1].key;
   /** Replace the list, keeping `totalCount` in step with rows added or removed. */
   const edit = (fn: (items: T[]) => T[]) =>
     set((s) => {
@@ -200,6 +219,10 @@ export function createMutations<T extends Record<string, any>>(
     send: () => Promise<R>;
     /** Show the provider's answer. */
     answer: (r: R) => void;
+    /** Of a delete: the key of its item, noted when it was asked for, so a retry forgets the same item. */
+    key?: string;
+    /** Of a create: the key of the item that had this id already, if one did. */
+    keyBefore?: string;
   }
 
   function run<R>(spec: Spec<R>, mode: MutationMode): Promise<R | undefined> {
@@ -224,7 +247,7 @@ export function createMutations<T extends Record<string, any>>(
         mutation: mutation('failed', error),
         error,
         retry: async () => {
-          setPending(null, id);
+          settle(id);
           await run(spec, mode === 'undoable' ? 'optimistic' : mode);
         },
       });
@@ -235,7 +258,8 @@ export function createMutations<T extends Record<string, any>>(
         const r = await spec.send();
         overlays.delete(id);
         spec.answer(r);
-        setPending(null, id);
+        if (spec.key !== undefined) forget(spec.key);
+        settle(id);
         feedback({ kind: 'committed', mutation: mutation('pending') });
         return r;
       } catch (error) {
@@ -248,6 +272,8 @@ export function createMutations<T extends Record<string, any>>(
       overlays.set(id, spec.overlay);
       edit(spec.overlay);
     }
+    const key = spec.key ?? (spec.kind === 'create' ? keyOf(spec.itemId) : undefined);
+    if (key !== undefined) noted.set(id, { itemId: spec.itemId, key });
     if (mode !== 'undoable') {
       setPending(mutation('pending'), id);
       return quiet(enqueue(spec.itemId, send));
@@ -308,8 +334,10 @@ export function createMutations<T extends Record<string, any>>(
       if (!w) return false; // already sent: too late to undo
       w.cancel();
       overlays.delete(id);
+      const key = spec.kind === 'create' ? keyNow(spec.itemId) : undefined; // as it is now: it may have been renamed
       spec.rollback();
-      setPending(null, id);
+      if (key !== undefined && key !== spec.keyBefore) forget(key);
+      settle(id);
       feedback({ kind: 'undone', mutation: mutation('scheduled') });
       // Undoing a create also drops what was scheduled on the item it created.
       if (spec.kind === 'create') {
@@ -325,7 +353,7 @@ export function createMutations<T extends Record<string, any>>(
   function cancelScheduled(mid: string): void {
     windows.get(mid)?.cancel();
     overlays.delete(mid);
-    setPending(null, mid);
+    settle(mid);
   }
 
   // ---- precise local effects ---------------------------------------------------------------
@@ -343,6 +371,8 @@ export function createMutations<T extends Record<string, any>>(
         {
           kind: 'create',
           itemId,
+          // Not what a failed mutation noted: no item came of it, or it is gone from the list.
+          keyBefore: keyNow(itemId, (id) => get().pending?.[id]?.status !== 'failed'),
           overlay: (items) => (indexOf(items, itemId) === -1 ? [...items, item] : items),
           rollback: () => edit((items) => items.filter((x) => idOf(x) !== itemId)),
           send: () => provider.create(item),
@@ -411,6 +441,7 @@ export function createMutations<T extends Record<string, any>>(
         {
           kind: 'delete',
           itemId: id,
+          key: keyNow(id) ?? id,
           overlay: (items) => {
             const at = indexOf(items, id);
             if (at === -1) return items;
@@ -440,11 +471,12 @@ export function createMutations<T extends Record<string, any>>(
     },
 
     dismiss(mutationId) {
-      if (get().pending?.[mutationId]?.status === 'failed') setPending(null, mutationId);
+      if (get().pending?.[mutationId]?.status === 'failed') settle(mutationId);
     },
 
     cancelAll() {
       for (const mid of [...windows.keys()]) cancelScheduled(mid);
+      noted.clear();
       set(() => ({ pending: {} }));
     },
 

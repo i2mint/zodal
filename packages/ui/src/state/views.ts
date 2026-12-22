@@ -94,20 +94,26 @@ export interface ViewStoreProvider {
   /** Conditional writes (`capabilities.versioned`): used, when present, to make a write atomic. */
   getVersioned?(id: string): Promise<{ item: unknown; version: string | number }>;
   updateIfVersion?(id: string, patch: Partial<StoredView>, expected: string | number): Promise<unknown>;
+  deleteIfVersion?(id: string, expected: string | number): Promise<unknown>;
 }
 
-/** A write refused because the stored view changed (or was deleted) since this store read it. */
+/** A write or a delete refused because the stored view changed (or was deleted) since this store read it. */
 export class StaleViewError extends Error {
   constructor(
     readonly viewId: string,
     readonly expected: number,
-    /** The stored version now, or `undefined` when the view was deleted. */
+    /** The stored version now, or `undefined` when the view was deleted, or is one this version cannot read. */
     readonly actual: number | undefined,
+    readonly unreadable = false,
+    /** From `remove`: the views over the one to remove that were already re-based when it was refused. */
+    readonly rebased: readonly string[] = [],
   ) {
     super(
-      actual === undefined
+      unreadable
+        ? `view '${viewId}' was changed since it was read, into one this version cannot read`
+        : actual === undefined
         ? `view '${viewId}' was deleted since it was read`
-        : `view '${viewId}' changed since it was read (version ${expected}, now ${actual}): your changes are kept over the new version; save again`,
+        : `view '${viewId}' changed since it was read (version ${expected}, now ${actual}): it is shown as it is now, with unsaved changes kept over it; try again`,
     );
     this.name = 'StaleViewError';
   }
@@ -298,6 +304,12 @@ export interface SaveAsOptions {
   kind?: 'view' | 'filter';
 }
 
+/** What `ViewStore.remove` did. */
+export interface RemovedView {
+  /** The ids of the views that rested on the removed one, now stored over its base. */
+  rebased: string[];
+}
+
 export interface ViewStore {
   get(): ViewStoreState;
   /** Called after every change. Returns the unsubscribe. */
@@ -336,11 +348,13 @@ export interface ViewStore {
   rename(id: string, name: string): Promise<View>;
   setPinned(id: string, pinned: boolean): Promise<View>;
   /**
-   * Delete a stored view; views made over it keep how they look (re-based onto its base). Refused when
-   * a view resting on it holds parts this version cannot read, in its own record or the removed one, or
+   * Delete a stored view; views made over it, also those made elsewhere since the last read, keep how
+   * they look: re-based onto its base, and named in `rebased`. Reads the views again first, and is
+   * refused (`StaleViewError`, the new version now shown) when this one changed since it was read;
+   * one already deleted elsewhere is no error. Also refused when a view resting on it holds parts this version cannot read, in its own record or the removed one, or
    * when the removed one clears a part this version does not know: it could not keep how it looks.
    */
-  remove(id: string): Promise<void>;
+  remove(id: string): Promise<RemovedView>;
   /** Which layer set each part of the draft (`'default'`, a view id, `'changes'`). */
   provenance(): Partial<Record<ViewPart, string>>;
   /** The active view and its changes, for the URL; a personal view is inlined over a view others can read. */
@@ -411,8 +425,12 @@ export function createViewStore(
   let hydrated = false;
   let pendingUrl: ViewUrlState | null | undefined;
 
+  /** Stored records this store could not read, by id (still taken), with the base each names. */
+  let unreadableIds = new Map<string, unknown>();
+  /** What a base that cannot be read at all may hold, of the parts that decide which items show and in what order. */
+  const OF_UNREADABLE_BASE = VIEW_PARTS.filter((part) => part === 'ordering' || isMembershipPart(part));
   /** The layers of a view, lowest first (a system view is one layer over the default). */
-  const layersOf = (id: string): { layers: ViewLayer[]; broken?: string } => {
+  const layersOf = (id: string): { layers: ViewLayer[]; broken?: string; unreadableBase?: boolean } => {
     const layers: ViewLayer[] = [];
     const seen = new Set<string>();
     let cur: string | null | undefined = id;
@@ -425,6 +443,7 @@ export function createViewStore(
         return { layers };
       }
       const rec = stored.get(cur);
+      if (!rec && unreadableIds.has(cur)) return { layers, broken: `its base '${cur}' cannot be read`, unreadableBase: true };
       if (!rec) return { layers, broken: `its base '${cur}' does not exist` };
       layers.unshift({ source: rec.id, overlay: rec.overlay });
       cur = rec.base;
@@ -440,10 +459,12 @@ export function createViewStore(
   const unreadableIn = (id: string): string[] => {
     const parts = new Set<string>();
     const covered = new Set<string>();
-    for (const layer of [...layersOf(id).layers].reverse()) {
+    const { layers, unreadableBase } = layersOf(id);
+    for (const layer of [...layers].reverse()) {
       for (const part of setAsideIn(layer.source)) if (!covered.has(part)) parts.add(part);
       for (const part of [...Object.keys(layer.overlay.values), ...layer.overlay.unset, ...(setAside.get(layer.source)?.cleared ?? [])]) covered.add(part);
     }
+    if (unreadableBase) for (const part of OF_UNREADABLE_BASE) if (!covered.has(part)) parts.add(part);
     return [...parts];
   };
   const reindex = () => {
@@ -482,8 +503,9 @@ export function createViewStore(
     const out = new Set<string>();
     if (source == null) return out;
     const uncovered = new Set(unreadableIn(source));
-    for (const layer of layersOf(source).layers) {
-      for (const part of setAsideIn(layer.source)) if (!uncovered.has(part) || touches(extra, part)) out.add(part);
+    const { layers, unreadableBase } = layersOf(source);
+    for (const part of [...layers.flatMap((layer) => setAsideIn(layer.source)), ...(unreadableBase ? OF_UNREADABLE_BASE : [])]) {
+      if (!uncovered.has(part) || touches(extra, part)) out.add(part);
     }
     return out;
   };
@@ -552,8 +574,6 @@ export function createViewStore(
     if (!rec) throw new Error(`${action}: no stored view '${id}'`);
     return rec;
   };
-  /** Ids of stored records this store could not read: still taken. */
-  let unreadableIds = new Set<string>();
   const uniqueId = (name: string): string => {
     const base = name.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || 'view';
     let id = base;
@@ -644,22 +664,40 @@ export function createViewStore(
     return run;
   };
 
-  /** The stored version of a view now (`undefined`: deleted). Other read failures are thrown as they are. */
-  const storedVersion = async (id: string): Promise<{ version: number | undefined; raw?: ReadRecord; opaque?: string | number }> => {
+  /** A view as stored now: no `raw` when it was deleted. Other read failures are thrown as they are. */
+  type StoredNow = { version: number | undefined; raw?: ReadRecord; rec?: StoredView; opaque?: string | number };
+  const storedVersion = async (id: string): Promise<StoredNow> => {
     try {
-      if (provider.getVersioned && provider.updateIfVersion) {
-        const { item, version } = await provider.getVersioned(id);
-        const read = readOf(item);
-        const p = parse(read);
-        return { version: p.success ? p.data.version : undefined, raw: read, opaque: version };
-      }
-      const read = readOf(await provider.getOne(id));
-      const p = parse(read);
-      return { version: p.success ? p.data.version : undefined, raw: read };
+      const versioned = provider.getVersioned && provider.updateIfVersion ? await provider.getVersioned(id) : undefined;
+      const item = versioned ? versioned.item : await provider.getOne(id);
+      if (item === null || item === undefined) return { version: undefined };
+      const read = readOf(item);
+      const rec = parse(read).data;
+      return { version: rec?.version, raw: read, ...(rec ? { rec } : {}), ...(versioned ? { opaque: versioned.version } : {}) };
     } catch (e) {
       if (isNotFound(e)) return { version: undefined };
       throw e; // offline, forbidden...: not a conflict
     }
+  };
+
+  const staleNow = (id: string, expected: number, now: StoredNow, rebased?: readonly string[]) =>
+    new StaleViewError(id, expected, now.version, now.raw !== undefined && now.version === undefined, rebased);
+  /** The same record: an id deleted and used again can come back with the same version. A storage may write an absent field as `null` or as its default (`pinned`), or drop one. */
+  const isSame = (a: StoredView | undefined, b: StoredView) => {
+    const plain = (rec: StoredView) => JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(rec).filter(([key, value]) => value != null && !(key === 'pinned' && value === false))))) as unknown;
+    return !!a && jsonEqual(plain(a), plain(b));
+  };
+  /** The views asked to be removed, each as it was seen then, or as this store wrote it over that since. */
+  type Removal = { seen: StoredView; aside: ReturnType<typeof setAside.get> };
+  const asked = new Set<Removal>();
+  /**
+   * The view being removed, as it was seen. It is held so until its removal ends, whatever is read
+   * meanwhile: the views over it are re-based from it, and are never shown without it.
+   */
+  let removing: { rec: StoredView; aside: ReturnType<typeof setAside.get>; /** What the last list had for it, if anything. */ listed?: ReadRecord } | undefined;
+  /** Put a record that was read in `stored`; one read back unchanged stays the same object (`asked` goes by it). */
+  const take = (rec: StoredView, before: StoredView | undefined) => {
+    stored.set(rec.id, before && isSame(before, rec) ? before : rec);
   };
 
   /** The whole membership shown over the active view: the replaced parts and anything else the changes narrow. */
@@ -684,21 +722,31 @@ export function createViewStore(
     activeId = ALL_VIEW_ID;
     changes = viewOverlay(viewOrThrow(ALL_VIEW_ID), shown);
   };
+  /** Settle what is shown after a read, before anything is emitted: never one state with the view unfiltered. */
+  const settleActive = (shown: ViewShape) => {
+    if (byId.has(activeId)) return keepShownIfUnreadable(shown);
+    // Deleted: its changes now apply over "All". Rewritten into a record this version cannot read: what was shown stays.
+    if (unreadableIds.has(activeId)) changes = viewOverlay(viewOrThrow(ALL_VIEW_ID), shown);
+    activeId = ALL_VIEW_ID;
+  };
+  const noteUnreadable = (id: string, read: ReadRecord) => unreadableIds.set(id, (read.migrated as { base?: unknown } | null)?.base);
   /** Read one stored view back after a conflict; the active view's changes stay on top of it. */
   const reload = (id: string, read: ReadRecord | undefined) => {
     const shown = state.draft;
     const p = read === undefined ? undefined : parse(read);
     if (read && p?.success) {
-      stored.set(id, p.data);
+      take(p.data, stored.get(id));
       noteSetAside(p.data, read);
+      unreadableIds.delete(id);
     } else {
       stored.delete(id);
       setAside.delete(id);
+      if (read) noteUnreadable(id, read);
+      else unreadableIds.delete(id);
     }
     touch(id);
     reindex();
-    if (!byId.has(activeId)) activeId = ALL_VIEW_ID; // the view is gone: its changes now apply over "All"
-    else keepShownIfUnreadable(shown);
+    settleActive(shown);
     emit();
   };
 
@@ -711,7 +759,7 @@ export function createViewStore(
       const now = await storedVersion(id);
       if (now.version !== rec.version) {
         reload(id, now.raw);
-        throw new StaleViewError(id, rec.version, now.version);
+        throw staleNow(id, rec.version, now);
       }
       // What a newer version wrote in the record just read, and this one cannot read, goes back as it was.
       const foreign = now.raw ? foreignIn(now.raw) : undefined;
@@ -723,9 +771,10 @@ export function createViewStore(
         if (!isWriteConflict(e) && !isNotFound(e)) throw e;
         const after = await storedVersion(id);
         reload(id, after.raw);
-        throw new StaleViewError(id, rec.version, after.version);
+        throw staleNow(id, rec.version, after);
       }
       stored.set(id, next);
+      for (const removal of asked) if (removal.seen === rec) removal.seen = next;
       // Only the parts written back as they were: one the new overlay sets or clears is no longer set aside.
       const kept = (parts: string[]) => parts.filter((part) => !touches(next.overlay, part));
       noteParts(id, kept(Object.keys(foreign?.values ?? {})), kept(foreign?.unset ?? []));
@@ -765,47 +814,110 @@ export function createViewStore(
     return !url || !!view;
   };
 
+  const idOf = (read: ReadRecord): unknown => (read.raw as { id?: unknown } | null)?.id;
+  /**
+   * The records of a list. While a view is removed, one that this store holds and the list leaves
+   * out, or gives in an older version, is read by itself: a view that rests on the removed one, or
+   * the view below it, is not taken for gone because a list lags. One that cannot be read by itself
+   * stays as it is here (`kept`): it may have nothing to do with the removal, and moving it reads it
+   * again. One below the removed view fails the read: what is moved onto it is stored as the
+   * difference from it, and would lose the rest.
+   */
+  const readList = async (data: readonly unknown[]): Promise<{ reads: ReadRecord[]; kept: string[] }> => {
+    const reads = data.map(readOf);
+    const kept: string[] = [];
+    if (!removing) return { reads, kept };
+    const isBelow = (id: string) => {
+      const passed = new Set<string>();
+      for (let cur = removing?.rec.base; cur != null && !passed.has(cur); cur = stored.get(cur)?.base) {
+        if (cur === id) return true;
+        passed.add(cur);
+      }
+      return false;
+    };
+    for (const id of new Set([...stored.keys(), ...unreadableIds.keys()])) {
+      if (id === removing?.rec.id) continue;
+      const at = reads.findIndex((read) => idOf(read) === id);
+      const version = at < 0 ? undefined : (reads[at]!.migrated as { version?: unknown } | null)?.version;
+      if (at >= 0 && !(typeof version === 'number' && version < (stored.get(id)?.version ?? 0))) continue;
+      const now = await storedVersion(id).catch((error: unknown) => {
+        if (isBelow(id)) throw error;
+        return undefined;
+      });
+      if (at >= 0) reads.splice(at, 1);
+      if (!now) kept.push(id);
+      else if (now.raw) reads.push(now.raw);
+    }
+    return { reads, kept };
+  };
+  /** Reads of all views, numbered as they start: one that ends after a later one was used is dropped. */
+  let started = 0;
+  let used = 0;
+
   function hydrate(): Promise<ViewStoreState> {
     if (hydrating) return hydrating;
     const since = seq;
-    hydrating = provider.getList({}).then(
-      ({ data }) => {
+    const nth = ++started;
+    hydrating = provider.getList({}).then(({ data }) => (removing ? readList(data) : { reads: data.map(readOf), kept: [] })).then(
+      ({ reads, kept }) => {
+        if (nth < used) return state;
         const shown = state.draft;
         const prior = stored;
         const priorSetAside = setAside;
+        const priorUnreadable = unreadableIds;
         stored = new Map();
         setAside = new Map();
-        unreadableIds = new Set();
-        for (const raw of data) {
-          const read = readOf(raw);
+        unreadableIds = new Map();
+        for (const read of reads) {
+          const { raw } = read;
           const p = parse(read);
           if (!p.success) {
-            const id = (raw as { id?: unknown } | null)?.id;
-            if (typeof id === 'string') unreadableIds.add(id);
+            const id = idOf(read);
+            if (typeof id === 'string') noteUnreadable(id, read);
             report(raw, p.error);
           } else if (systemById.has(p.data.id)) report(raw, new Error(`'${p.data.id}' is a system view id`));
           else {
-            stored.set(p.data.id, p.data);
+            take(p.data, prior.get(p.data.id));
             noteSetAside(p.data, read);
           }
         }
-        // A write made here since the read started stands: the read may predate it.
+        for (const id of kept) {
+          const mine = prior.get(id);
+          const aside = priorSetAside.get(id);
+          if (mine) stored.set(id, mine);
+          else if (priorUnreadable.has(id)) unreadableIds.set(id, priorUnreadable.get(id));
+          if (mine && aside) setAside.set(id, aside);
+        }
+        // A write made here since the read started stands, the read may predate it; unless it read a
+        // later version, someone else's over mine.
         for (const [id, at] of touched) {
           if (at <= since) continue;
           const mine = prior.get(id);
+          if (mine && (stored.get(id)?.version ?? 0) > mine.version) continue;
           if (mine) stored.set(id, mine);
           else stored.delete(id);
+          if (mine) unreadableIds.delete(id);
+          else if (priorUnreadable.has(id)) unreadableIds.set(id, priorUnreadable.get(id));
           const aside = priorSetAside.get(id);
           if (mine && aside) setAside.set(id, aside);
           else setAside.delete(id);
         }
+        if (removing) {
+          const { id } = removing.rec;
+          removing.listed = reads.find((read) => idOf(read) === id);
+          unreadableIds.delete(id);
+          stored.set(id, removing.rec);
+          if (removing.aside) setAside.set(id, removing.aside);
+          else setAside.delete(id);
+        }
         for (const rec of stored.values()) {
-          const { broken } = layersOf(rec.id);
-          if (broken) report(rec, new Error(`view '${rec.id}': ${broken}; it shows over the default view`));
+          const { broken, unreadableBase } = layersOf(rec.id);
+          if (broken) report(rec, new Error(`view '${rec.id}': ${broken}; ${unreadableBase ? 'what it holds is not known' : 'it shows over the default view'}`));
         }
         hydrated = true;
         reindex();
-        keepShownIfUnreadable(shown); // before anything is emitted: never one state with the view unfiltered
+        used = nth;
+        settleActive(shown);
         if (pendingUrl !== undefined) {
           const url = pendingUrl;
           pendingUrl = undefined;
@@ -843,22 +955,197 @@ export function createViewStore(
     if (byId.has(viewId)) throw new Error(`saveAs: a view '${viewId}' already exists`);
     // What the shown view chose holds over any base; a filter carries only its membership.
     const chosen = new Set([...shown.chosen].filter((part) => kind !== 'filter' || isMembershipPart(part)));
-    const overlay = overlayOver(onto, target, chosen);
-    if (onto !== undefined && !coversMembership(onto, overlay)) {
-      throw new Error(`saveAs: the membership of '${onto}' cannot be read by this version, so a view over it could not be shown`);
-    }
-    const rec = StoredViewSchema.parse({ id: viewId, name, scope, version: 1, ...(onto !== undefined ? { base: onto } : {}), overlay });
-    await provider.create(rec);
-    stored.set(viewId, rec);
-    setAside.delete(viewId);
-    touch(viewId);
-    reindex();
+    const overlayOn = (below: string | undefined) => {
+      const overlay = overlayOver(below, target, chosen);
+      if (below !== undefined && !coversMembership(below, overlay)) {
+        throw new Error(`saveAs: the membership of '${below}' cannot be read by this version, so a view over it could not be shown`);
+      }
+      return overlay;
+    };
+    overlayOn(onto);
+    const create = async () => {
+      // Removed while this waited: what is shown is saved whole, over the default view.
+      const below = onto !== undefined && byId.has(onto) ? onto : undefined;
+      const rec = StoredViewSchema.parse({ id: viewId, name, scope, version: 1, ...(below !== undefined ? { base: below } : {}), overlay: overlayOn(below) });
+      await provider.create(rec);
+      stored.set(viewId, rec);
+      setAside.delete(viewId);
+      touch(viewId);
+      reindex();
+    };
+    // After what is being written to the view below it: one being removed must not get a new view over it.
+    await (onto !== undefined && stored.has(onto) ? serial(onto, create) : create());
     activeId = viewId;
-    const shownNow = state.draft; // edited since, or its base rewritten by a newer version meanwhile
+    // Edited since, or its base rewritten by a newer version meanwhile; not "All" where a removal of the view left the person.
+    const shownNow = byId.has(shown.activeId) || state.modified ? state.draft : shown.draft;
     changes = changesFor(viewId, shownNow);
     keepShownIfUnreadable(shownNow);
     emit();
     return viewOrThrow(viewId);
+  };
+
+  const refresh = async (): Promise<ViewStoreState> => {
+    if (hydrating && !hydrated) await hydrating.catch(() => undefined); // a first read in flight: let it apply a pending link
+    hydrating = null;
+    await hydrate();
+    // The unsaved changes stay changes over the active view's new version: never what it looked
+    // like before (a later Save would undo someone else's change without a conflict).
+    if (!byId.has(activeId)) activeId = ALL_VIEW_ID; // deleted elsewhere: the changes apply over "All"
+    changes = changesFor(activeId, applyViewOverlay(viewOrThrow(activeId), changes), changes);
+    emit();
+    return state;
+  };
+
+  /**
+   * Delete a stored view (see `ViewStore.remove`). One removal at a time, in the view's write queue:
+   * after this store's own writes to it. It takes the queues of the views over it one by one, and
+   * nothing that holds one of those waits for a removal.
+   */
+  const remove = async (id: string): Promise<RemovedView> => {
+    const removal: Removal = { seen: storedOrThrow(id, 'remove'), aside: setAside.get(id) };
+    asked.add(removal);
+    return serial('\u0000remove', () => serial(id, () => removeNow(id, removal))).finally(() => asked.delete(removal));
+  };
+  const removeNow = async (id: string, { seen, aside }: Removal): Promise<RemovedView> => {
+    const rebased: string[] = [];
+    const refuse = (now: StoredNow) => {
+      removing = undefined;
+      reload(id, now.raw);
+      return staleNow(id, seen.version, now, rebased);
+    };
+    /** Whether the last list had a later version of it, or one that cannot be read. */
+    const isOvertaken = () => {
+      if (!removing?.listed) return false;
+      const { data } = parse(removing.listed);
+      return !data || (data.version >= seen.version && !isSame(data, seen));
+    };
+    const refuseLost = () => {
+      const lost = [...unreadableIds].filter(([, base]) => base === id).map(([child]) => child);
+      if (lost.length) throw new Error(`remove: the views ${lost.map((c) => `'${c}'`).join(', ')} rest on '${id}' and cannot be read by this version, so they could not keep how they look`);
+    };
+    const now = await storedVersion(id);
+    if (now.raw) {
+      if (!isSame(now.rec, seen)) throw refuse(now);
+      noteSetAside(seen, now.raw);
+    } else {
+      // Already deleted. Whoever did it may not have known all the views over it: they are moved as below.
+      if (activeId === id) {
+        activeId = ALL_VIEW_ID;
+        changes = emptyViewOverlay();
+        emit();
+      }
+      if (!stored.has(id) && !childrenOf(id).length) return { rebased };
+      if (stored.get(id) !== seen) noteParts(id, aside?.set ?? [], aside?.cleared ?? []);
+    }
+
+    stored.set(id, seen);
+    unreadableIds.delete(id);
+    reindex();
+    removing = { rec: seen, aside: setAside.get(id) };
+    try {
+      await refresh(); // the views made over it elsewhere
+      if (isOvertaken()) {
+        const later = await storedVersion(id);
+        if (later.raw && !isSame(later.rec, seen)) throw refuse(later);
+      }
+      refuseLost();
+      refuseBlind(id, childrenOf(id));
+
+      // Views made over it keep how they look: re-based onto its base, overlay recomputed. One may
+      // come to rest on it while others are moved, so look again until none does.
+      let last: StoredNow;
+      do {
+        for (let child = childrenOf(id)[0]; child; child = childrenOf(id)[0]) {
+          try {
+            if (await rebaseOff(seen, child.id)) rebased.push(child.id);
+          } catch (e) {
+            throw e instanceof StaleViewError ? new StaleViewError(e.viewId, e.expected, e.actual, e.unreadable, rebased) : e;
+          }
+        }
+        last = await storedVersion(id);
+        refuseLost();
+      } while (childrenOf(id).length);
+
+      if (last.raw) {
+        if (!isSame(last.rec, seen)) throw refuse(last);
+        try {
+          if (last.opaque !== undefined && provider.deleteIfVersion) await provider.deleteIfVersion(id, last.opaque);
+          else await provider.delete(id);
+        } catch (e) {
+          if (!isWriteConflict(e) && !isNotFound(e)) throw e;
+          const after = await storedVersion(id);
+          if (after.raw) throw refuse(after);
+        }
+      }
+      removing = undefined;
+      if (activeId === id) {
+        activeId = ALL_VIEW_ID;
+        changes = emptyViewOverlay();
+      }
+      forget(id);
+      return { rebased };
+    } finally {
+      // It failed for another reason: a later version read meanwhile is shown now. One the list left
+      // out stays until the next read, so that the removal can be asked for again.
+      const later = isOvertaken() ? removing?.listed : undefined;
+      removing = undefined;
+      if (later) reload(id, later);
+    }
+  };
+  /** The views made over `id` (not itself, which a damaged record may name). */
+  const childrenOf = (id: string) => [...stored.values()].filter((s) => s.base === id && s.id !== id);
+  const forget = (id: string) => {
+    stored.delete(id);
+    setAside.delete(id);
+    touch(id);
+    reindex();
+    emit();
+  };
+  /**
+   * A child's look includes what this version cannot read (in its record or the one it rests on):
+   * re-basing it would lose that. So does what it does not show thanks to the view below, which
+   * clears a part this version does not know and the base sets. Where the bases form a loop, the
+   * child comes to rest on nothing, and all it cannot read further round would be lost.
+   */
+  const refuseBlind = (id: string, children: readonly StoredView[]) => {
+    const removed = stored.get(id);
+    const base = removed?.base;
+    const below = new Set(base != null ? unreadableIn(base) : []);
+    const clearedHere = (setAside.get(id)?.cleared ?? []).filter((part) => below.has(part));
+    const blindParts = (c: StoredView): string[] => [
+      ...(unreadable[c.id]?.parts ?? []).filter((part) => setAsideIn(id).includes(part) || setAsideIn(c.id).includes(part) || (removed && base != null && baseAfter(removed, c.id) === null)),
+      ...clearedHere.filter((part) => !setAsideIn(c.id).includes(part) && !setAside.get(c.id)?.cleared.includes(part)),
+    ];
+    const blind = children.filter((c) => blindParts(c).length);
+    if (blind.length) {
+      throw new Error(`remove: the views ${blind.map((c) => `'${c.id}'`).join(', ')} rest on '${id}' and have parts this version cannot read (${blind.map((c) => blindParts(c).join(', ')).join('; ')}), so they could not keep how they look`);
+    }
+  };
+  /** What a view over `removed` rests on after it: its base, or nothing where that leads back to one of the two. */
+  const baseAfter = (removed: StoredView, childId: string): string | null => {
+    const passed = new Set([removed.id, childId]);
+    for (let cur = removed.base; cur != null; cur = stored.get(cur)?.base) {
+      if (passed.has(cur)) return null;
+      passed.add(cur);
+    }
+    return removed.base ?? null;
+  };
+  /** Move one view off `removed`, onto its base. False when there is nothing left to move. */
+  const rebaseOff = async (removed: StoredView, childId: string): Promise<boolean> => {
+    for (let attempt = 1; ; attempt++) {
+      const child = stored.get(childId);
+      if (child?.base !== removed.id) return false;
+      refuseBlind(removed.id, [child]);
+      const below = baseAfter(removed, childId);
+      try {
+        // The look is taken when its turn comes: after a save of it that is still running.
+        await write(childId, () => ({ base: below, overlay: overlayOver(below, resolve(childId).view, chosenIn(childId), childId) }));
+        return true;
+      } catch (e) {
+        if (!stored.has(childId) && !unreadableIds.has(childId)) return false; // deleted elsewhere
+        if (!(e instanceof StaleViewError) || e.unreadable || attempt > 1) throw e; // changed elsewhere, and again: ask the person
+      }
+    }
   };
 
   return {
@@ -933,17 +1220,7 @@ export function createViewStore(
       const now = { draft: state.draft, activeId, chosen: chosenIn(activeId, changes) };
       return serial('\u0000saveAs', () => saveAsNow(name, options, now));
     },
-    async refresh() {
-      if (hydrating && !hydrated) await hydrating.catch(() => undefined); // a first read in flight: let it apply a pending link
-      hydrating = null;
-      await hydrate();
-      // The unsaved changes stay changes over the active view's new version: never what it looked
-      // like before (a later Save would undo someone else's change without a conflict).
-      if (!byId.has(activeId)) activeId = ALL_VIEW_ID; // deleted elsewhere: the changes apply over "All"
-      changes = changesFor(activeId, applyViewOverlay(viewOrThrow(activeId), changes), changes);
-      emit();
-      return state;
-    },
+    refresh,
     async rename(id, name) {
       await write(id, () => ({ name }));
       emit();
@@ -954,38 +1231,7 @@ export function createViewStore(
       emit();
       return viewOrThrow(id);
     },
-    async remove(id) {
-      const rec = storedOrThrow(id, 'remove');
-      const children = [...stored.values()].filter((s) => s.base === id);
-      // A child's look includes what this version cannot read (in its record or this one): re-basing it would lose that.
-      // So does what it does not show thanks to this one, which clears a part this version does not know and the base sets.
-      const below = new Set(rec.base != null ? unreadableIn(rec.base) : []);
-      const clearedHere = (setAside.get(id)?.cleared ?? []).filter((part) => below.has(part));
-      const blindParts = (c: StoredView): string[] => [
-        ...(unreadable[c.id]?.parts ?? []).filter((part) => setAsideIn(id).includes(part) || setAsideIn(c.id).includes(part)),
-        ...clearedHere.filter((part) => !setAsideIn(c.id).includes(part) && !setAside.get(c.id)?.cleared.includes(part)),
-      ];
-      const blind = children.filter((c) => blindParts(c).length);
-      if (blind.length) {
-        throw new Error(`remove: the views ${blind.map((c) => `'${c.id}'`).join(', ')} rest on '${id}' and have parts this version cannot read (${blind.map((c) => blindParts(c).join(', ')).join('; ')}), so they could not keep how they look`);
-      }
-      // Views made over this one keep how they look: re-based onto its base, overlay recomputed.
-      const under = rec.base != null ? resolve(rec.base).view : defaults;
-      for (const child of children) {
-        const look = resolve(child.id).view;
-        await write(child.id, () => ({ base: rec.base ?? null, overlay: overlayOver(rec.base, look, chosenIn(child.id), child.id) }));
-      }
-      await serial(id, () => Promise.resolve(provider.delete(id)));
-      stored.delete(id);
-      setAside.delete(id);
-      touch(id);
-      reindex();
-      if (activeId === id) {
-        activeId = ALL_VIEW_ID;
-        changes = emptyViewOverlay();
-      }
-      emit();
-    },
+    remove,
     provenance() {
       const { provenance } = resolve(activeId);
       for (const part of changes.unset) delete provenance[part];

@@ -42,6 +42,7 @@ const PROPERTIES: Record<string, string[]> = {
   BoundCollectionActions: ['fetchData'],
   ViewStoreState: ['modified', 'unreadable'],
   ViewStoreOptions: ['onInvalid'],
+  RemovedView: ['rebased'],
   UnreadableView: ['showable'],
   SelectionSchema: ['expectedCount'],
   ViewStateSchema: ['savedViews'],
