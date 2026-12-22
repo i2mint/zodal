@@ -7,6 +7,7 @@
 
 import type { DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { Codec } from '@zodal/core';
+import { trashOf, type WithTrashOf } from './trash.js';
 
 /**
  * Wrap a DataProvider with a value codec.
@@ -27,8 +28,12 @@ import type { Codec } from '@zodal/core';
 export function wrapProvider<TStored extends Record<string, any>, TApp extends Record<string, any>>(
   provider: DataProvider<TStored>,
   codec: Codec<TStored, TApp>,
-): DataProvider<TApp> {
+): DataProvider<TApp> & WithTrashOf<TApp> {
+  const trash = trashOf(provider);
   return {
+    // The Trash of `withTrash`, decoded as the items are: a sign-in merge must see what is in it.
+    ...(trash ? { trashed: wrapProvider(trash.trashed, codec), trashField: trash.trashField } : {}),
+
     async getList(params: GetListParams): Promise<GetListResult<TApp>> {
       const result = await provider.getList(params);
       return {
