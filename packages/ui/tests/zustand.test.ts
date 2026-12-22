@@ -693,6 +693,10 @@ describe('createZustandStoreSlice: the list, its views and the mutations togethe
     state().setGlobalFilter('Alp');
     state().selectAllMatching();
     expect(state().selection).toMatchObject({ query: { filter: active, search: 'Alp' } });
+    state().setGlobalFilter('');
+    await state().fetchData!({ filter: active, search: 'Gam' });
+    state().selectAllMatching();
+    expect((await resolveSelectionIds(provider, state().selection)).ids).toEqual(['3']);
   });
 
   it('shows the answer to the newest fetch, whichever comes last, and an older failure says nothing', async () => {
@@ -738,6 +742,36 @@ describe('createZustandStoreSlice: the list, its views and the mutations togethe
       await state().fetchData!();
       expect(shown()).toEqual(['2', '3']);
     }
+  });
+
+  it('an item created meanwhile is not added to a view it does not match, nor to a page', async () => {
+    const calls = [
+      [{ filter: inactive }, ['2'], 1],
+      [{ search: 'Beta' }, ['2'], 1],
+      [{ pagination: { page: 1, pageSize: 2 } }, ['1', '2'], 4],
+      [{ filter: active }, ['1', '3', '9'], 3],
+    ] as const;
+    for (const [params, expected, total] of calls) {
+      const { provider, state, shown } = await make('pessimistic');
+      const { getList } = provider;
+      const slow = deferred();
+      provider.getList = async (p) => { await slow.held; return getList(p); };
+      const fetched = state().fetchData!(params as never);
+      await state().createItem!({ id: '9', name: 'New', status: 'active', priority: 1 });
+      slow.open();
+      await fetched;
+      expect(shown()).toEqual(expected);
+      expect(state().totalCount).toBe(total);
+    }
+  });
+
+  it('a delete taken back puts the item where the list it came back to has it', async () => {
+    const { seen, state, shown } = await make('undoable');
+    void state().deleteItem!('3');
+    await state().fetchData!({ sort: [{ id: 'priority', desc: true }] });
+    expect(shown()).toEqual(['1', '2']);
+    seen[0].undo();
+    expect(shown()).toEqual(['3', '1', '2']);
   });
 
   it('a delete taken back in another view puts nothing in it, and is there again in its own', async () => {

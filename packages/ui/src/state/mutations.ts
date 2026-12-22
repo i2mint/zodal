@@ -113,9 +113,10 @@ export interface Mutations<T> {
   /**
    * Call it before reading the list again: gives the function that shows the answer. Like `overlay`, and
    * with what was stored after the reading began, which the answer may not have (a deleted item would be
-   * back). Call `end` when the reading is over, whatever came of it.
+   * back). An item created meanwhile is added only where `belongs` says the list should have it. Call
+   * `end` when the reading is over, whatever came of it.
    */
-  startRead(): { overlay: (items: T[]) => T[]; end: () => void };
+  startRead(): { overlay: (items: T[], belongs: (item: T) => boolean) => T[]; end: () => void };
   /** `items` with every unsettled mutation applied: re-apply after a refetch replaced the list. */
   overlay(items: readonly T[]): T[];
 }
@@ -169,8 +170,9 @@ export function createMutations<T extends Record<string, any>>(
   const overlays = new Map<string, (items: T[]) => T[]>();
   /** Undoable mutations in their window: release (send now) or cancel (undo). */
   const windows = new Map<string, { release: () => void; cancel: () => void; hold: (on: boolean) => void; itemId: string; takeBack: () => void; isOwn?: () => boolean; madeBy?: string }>();
+  type Stored = (items: T[], belongs: (item: T) => boolean) => T[];
   /** Readings of the list under way: what was stored since each began. */
-  const readings = new Set<((items: T[]) => T[])[]>();
+  const readings = new Set<Stored[]>();
   /** The keys of deleted items, in order: a create open then no longer takes one for another item's. */
   const deletedKeys: string[] = [];
 
@@ -286,7 +288,7 @@ export function createMutations<T extends Record<string, any>>(
         overlays.delete(id);
         const from = local ? madeKey() : undefined;
         spec.answer(r);
-        for (const stored of readings) stored.push((items) => withStored(items, spec.kind, spec.itemId, r));
+        for (const stored of readings) stored.push((items, belongs) => withStored(items, belongs, spec.kind, spec.itemId, r));
         const storedId = from === undefined ? spec.itemId : idOf(r as unknown as T);
         // Only for another id: with a key of its own, an answer may show a value that a later change replaces.
         const to = storedId === spec.itemId ? undefined : keyOf(storedId);
@@ -399,11 +401,11 @@ export function createMutations<T extends Record<string, any>>(
   const indexOf = (items: T[], id: string) => items.findIndex((x) => idOf(x) === id);
 
   /** The list with the outcome of a mutation the provider has carried out. */
-  function withStored(items: T[], kind: MutationKind, itemId: string, answer: unknown): T[] {
+  function withStored(items: T[], belongs: (item: T) => boolean, kind: MutationKind, itemId: string, answer: unknown): T[] {
     if (kind === 'delete') return items.filter((x) => idOf(x) !== itemId);
     const item = answer as T;
     const at = indexOf(items, idOf(item));
-    if (at === -1) return kind === 'create' ? [...items, item] : items;
+    if (at === -1) return kind === 'create' && belongs(item) ? [...items, item] : items;
     return items.map((x, i) => (i === at ? item : x));
   }
 
@@ -507,7 +509,7 @@ export function createMutations<T extends Record<string, any>>(
               removed = undefined;
               return items;
             }
-            if (!removed) removed = { item: items[at]!, before: at > 0 ? idOf(items[at - 1]!) : undefined };
+            removed = { item: items[at]!, before: at > 0 ? idOf(items[at - 1]!) : undefined };
             return items.filter((_, i) => i !== at);
           },
           rollback: () =>
@@ -548,10 +550,10 @@ export function createMutations<T extends Record<string, any>>(
     overlay,
 
     startRead() {
-      const stored: ((items: T[]) => T[])[] = [];
+      const stored: Stored[] = [];
       readings.add(stored);
       return {
-        overlay: (items) => overlay(stored.reduce((out, f) => f(out), items)),
+        overlay: (items, belongs) => overlay(stored.reduce((out, f) => f(out, belongs), items)),
         end: () => void readings.delete(stored),
       };
     },
