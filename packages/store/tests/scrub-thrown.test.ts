@@ -582,7 +582,7 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
   it('an old-style error class keeps its class and methods, unless its prototype holds the text', () => {
     function MyError(this: any, message: string) { this.message = message; }
     MyError.prototype = new Error();
-    MyError.prototype.retry = () => 'again';
+    (MyError.prototype as any).retry = () => 'again';
     const out = scrubThrown(new (MyError as any)(`no ${NEEDLE}`), { clean }) as any;
     expect(out).toBeInstanceOf(MyError);
     expect([out.message, out.retry()]).toEqual(['no [secret]', 'again']);
