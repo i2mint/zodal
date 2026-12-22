@@ -15,7 +15,7 @@
  * ```
  */
 
-import type { CollectionDefinition } from '@zodal/core';
+import { evaluateQuery, type CollectionDefinition } from '@zodal/core';
 import type { DataProvider, GetListParams } from '@zodal/store';
 import { createCollectionStore, type CollectionState, type CollectionStore, type CollectionStoreOptions, type ItemsSource } from './store.js';
 import { namesItem, renameSelected, type RowSelectionUpdate } from './selection.js';
@@ -128,6 +128,9 @@ export function createZustandStoreSlice<T>(
   };
   // Mutations in the slice's mode (zodal#110); their overlays survive a refetch.
   const m = provider ? createMutations<any>(provider as DataProvider<any>, get, setSynced, { ...mutations, idField: collection.idField }, itemKeys) : undefined;
+  /** The number of the newest `fetchData`: an older one that answers later is not shown. */
+  let lastFetch = 0;
+  let reading: ReturnType<NonNullable<typeof m>['startRead']> | undefined;
   return {
     ...store.initialState,
     getCollectionStore: () => store,
@@ -222,6 +225,9 @@ export function createZustandStoreSlice<T>(
     ...(provider ? {
       async fetchData(params?: Partial<GetListParams>) {
         const state = get() as CollectionState<T>;
+        const thisFetch = ++lastFetch;
+        reading?.end(); // the answer to the fetch before this one is not shown
+        const thisReading = (reading = m?.startRead());
         set((s: CollectionState<T>) => store.actions.setLoading(s, true));
         try {
           const request: GetListParams = {
@@ -234,11 +240,21 @@ export function createZustandStoreSlice<T>(
             ...params,
           };
           const { data, total } = await provider.getList(request);
+          if (thisFetch !== lastFetch) return; // a newer one was asked for: its answer is the one to show
           // The query the provider ran, read from the request sent.
           const ran = { ...(request.filter ? { filter: request.filter } : {}), ...(request.search ? { search: request.search } : {}) };
+          // A new item is added to a list that is whole and that it matches; on a page, its place is unknown.
+          const belongs = (item: T): boolean => {
+            if (data.length < total) return false;
+            try {
+              return (evaluate ?? evaluateQuery)([item], ran).length > 0;
+            } catch {
+              return false; // an operator only the provider knows
+            }
+          };
           set((s: CollectionState<T>) => {
-            // Unsettled mutations stay visible over the fresh list.
-            const shown = m ? (m.overlay(data as any[]) as T[]) : data;
+            // Unsettled mutations stay visible over the fresh list, and so do those stored since it was asked for.
+            const shown = thisReading ? (thisReading.overlay(data as any[], belongs) as T[]) : data;
             // Record what the provider answered, and which rows it sent (not the local overlays).
             let next = store.actions.setItems(s, shown, total + (shown.length - data.length), { query: ran, rows: data, total });
             next = store.actions.setLoading(next, false);
@@ -246,11 +262,14 @@ export function createZustandStoreSlice<T>(
             return next;
           });
         } catch (err) {
+          if (thisFetch !== lastFetch) return;
           set((s: CollectionState<T>) => {
             let next = store.actions.setLoading(s, false);
             next = store.actions.setError(next, err instanceof Error ? err.message : String(err));
             return next;
           });
+        } finally {
+          thisReading?.end();
         }
       },
     } : {}),

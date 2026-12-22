@@ -293,6 +293,13 @@ describe('view state and groups opening collapsed', () => {
 });
 
 describe('the active view (one field, shared state)', () => {
+  it('a defaultView with no views listed is the one offered', () => {
+    const only = defineCollection(z.object({ id: z.string(), title: z.string() }), { affordances: { defaultView: 'grid' } } as never);
+    expect(availableViews(only)).toEqual(['grid']);
+    expect(createCollectionStore(only).initialState.activeView).toBe('grid');
+    expect(availableViews(defineCollection(z.object({ id: z.string() })))).toEqual(['table']);
+  });
+
   it('availableViews / initialView follow the declaration, defaultView first when offered', () => {
     expect(availableViews(instruments())).toEqual(['list', 'grid']);
     expect(initialView(instruments())).toBe('list');

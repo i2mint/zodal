@@ -295,6 +295,8 @@ function resolveCollectionAffordances(
   explicit?: CollectionAffordances,
 ): CollectionAffordances {
   const merged = { ...DEFAULT_COLLECTION_AFFORDANCES, ...explicit };
+  // A view to open on, and none listed: it is the one offered.
+  if (!explicit?.views && explicit?.defaultView) merged.views = [explicit.defaultView];
 
   // Normalize pagination
   if (merged.pagination === true) {

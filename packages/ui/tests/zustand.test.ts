@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { defineCollection } from '@zodal/core';
-import { createInMemoryProvider } from '@zodal/store';
+import { createInMemoryProvider, resolveSelectionIds } from '@zodal/store';
 import { createZustandStoreSlice } from '../src/state/zustand.js';
 
 const TestSchema = z.object({
@@ -663,5 +663,205 @@ describe('createZustandStoreSlice: selection', () => {
     expect(store.getState().rowSelection).toEqual({ '1': true });
     await store.getState().createItem!({ id: '9', name: 'Zed', status: 'active', priority: 1 });
     expect(store.getState().rowSelection['9']).toBeUndefined();
+  });
+});
+
+describe('createZustandStoreSlice: the list, its views and the mutations together', () => {
+  const active = { field: 'status', operator: 'eq' as const, value: 'active' };
+  const inactive = { ...active, value: 'inactive' };
+  const deferred = () => {
+    let open!: () => void;
+    const held = new Promise<void>((done) => (open = done));
+    return { held, open };
+  };
+  const make = async (mode: 'optimistic' | 'undoable' | 'pessimistic' = 'optimistic', options: { evaluate?: (items: readonly TestItem[]) => readonly TestItem[] } = {}) => {
+    const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
+    const seen: any[] = [];
+    let state: any;
+    const slice = createZustandStoreSlice<TestItem>(defineCollection(TestSchema), provider, { mode, undoSeconds: 60, onFeedback: (f) => seen.push(f), ...options });
+    state = slice((fn) => { state = { ...state, ...fn(state) }; }, () => state);
+    await state.fetchData();
+    return { provider, seen, state: () => state as ReturnType<typeof slice>, shown: () => state.items.map((x: TestItem) => x.id) as string[] };
+  };
+
+  it('"all matching" keeps to the filter the list was fetched with', async () => {
+    const { provider, state } = await make();
+    await state().fetchData!({ filter: active });
+    state().selectAllMatching();
+    expect(state().selection).toMatchObject({ kind: 'query', query: { filter: active } });
+    expect((await resolveSelectionIds(provider, state().selection)).ids).toEqual(['1', '3']);
+    state().setGlobalFilter('Alp');
+    state().selectAllMatching();
+    expect(state().selection).toMatchObject({ query: { filter: active, search: 'Alp' } });
+    state().setGlobalFilter('');
+    await state().fetchData!({ filter: active, search: 'Gam' });
+    state().selectAllMatching();
+    expect(state().selection).toMatchObject({ query: { search: 'Gam' } });
+    state().setGlobalFilter('Alp'); // the store's own search goes first
+    state().selectAllMatching();
+    expect(state().selection).toMatchObject({ query: { search: 'Alp' } });
+    state().setGlobalFilter('');
+    state().selectAllMatching();
+    expect((await resolveSelectionIds(provider, state().selection)).ids).toEqual(['3']);
+  });
+
+  it('shows the answer to the newest fetch, whichever comes last, and an older failure says nothing', async () => {
+    for (const isRefused of [false, true]) {
+      const { provider, state, shown } = await make();
+      const { getList } = provider;
+      const slow = deferred();
+      provider.getList = async (params) => {
+        if (params.filter === active) {
+          await slow.held;
+          if (isRefused) throw new Error('offline');
+        }
+        return getList(params);
+      };
+      const older = state().fetchData!({ filter: active });
+      const newer = state().fetchData!({ filter: inactive });
+      await newer;
+      expect(state().loading).toBe(false);
+      slow.open();
+      await older;
+      expect(shown()).toEqual(['2']);
+      expect(state()).toMatchObject({ totalCount: 1, loading: false, error: null });
+    }
+  });
+
+  it('what was stored while a fetch was under way is in the list it gives', async () => {
+    for (const mode of ['optimistic', 'pessimistic'] as const) {
+      const { provider, state, shown } = await make(mode);
+      const { getList } = provider;
+      const slow = deferred();
+      provider.getList = async (params) => { const answer = await getList(params); await slow.held; return answer; };
+      const fetched = state().fetchData!();
+      await state().deleteItem!('1');
+      await state().updateItem!('2', { name: 'Edited' });
+      await state().createItem!({ id: '9', name: 'New', status: 'active', priority: 1 });
+      slow.open();
+      await fetched;
+      expect(shown()).toEqual(['2', '3', '9']);
+      expect(state().items[0]).toMatchObject({ name: 'Edited' });
+      expect(state().totalCount).toBe(3);
+      provider.getList = getList;
+      await provider.delete('9'); // by someone else: a later fetch shows what the provider says
+      await state().fetchData!();
+      expect(shown()).toEqual(['2', '3']);
+    }
+  });
+
+  it('an item created meanwhile is not added to a view it does not match, nor to a page', async () => {
+    const calls = [
+      [{ filter: inactive }, ['2'], 1],
+      [{ search: 'Beta' }, ['2'], 1],
+      [{ pagination: { page: 1, pageSize: 2 } }, ['1', '2'], 4],
+      [{ filter: active }, ['1', '3', '9'], 3],
+    ] as const;
+    for (const [params, expected, total] of calls) {
+      const { provider, state, shown } = await make('pessimistic');
+      const { getList } = provider;
+      const slow = deferred();
+      provider.getList = async (p) => { await slow.held; return getList(p); };
+      const fetched = state().fetchData!(params as never);
+      await state().createItem!({ id: '9', name: 'New', status: 'active', priority: 1 });
+      slow.open();
+      await fetched;
+      expect(shown()).toEqual(expected);
+      expect(state().totalCount).toBe(total);
+    }
+  });
+
+  it('whether a new item matches is for the `evaluate` option to say, and one that cannot say adds nothing', async () => {
+    const cases = [
+      [(items: readonly TestItem[]) => items, ['1', '2', '3', '9']],
+      [() => [], ['1', '2', '3']],
+      [() => { throw new Error('unknown operator'); }, ['1', '2', '3']],
+    ] as const;
+    for (const [evaluate, expected] of cases) {
+      const { provider, state, shown } = await make('pessimistic', { evaluate });
+      const { getList } = provider;
+      const slow = deferred();
+      provider.getList = async (p) => { const answer = await getList(p); await slow.held; return answer; };
+      const fetched = state().fetchData!();
+      await state().createItem!({ id: '9', name: 'New', status: 'active', priority: 1 });
+      slow.open();
+      await fetched;
+      expect(shown()).toEqual(expected);
+      expect(state().error).toBe(null);
+    }
+  });
+
+  it('an update stored meanwhile may change the id, or be answered with nothing', async () => {
+    for (const answers of [true, false]) {
+      const { provider, state, shown } = await make('pessimistic');
+      const { getList } = provider;
+      const slow = deferred();
+      provider.getList = async (p) => { const answer = await getList(p); await slow.held; return answer; };
+      provider.update = (async (id: string, data: Partial<TestItem>) =>
+        answers ? { ...sampleData.find((x) => x.id === id)!, ...data } : undefined) as typeof provider.update;
+      const fetched = state().fetchData!();
+      await Promise.resolve(state().updateItem!('2', { id: '20' })).catch(() => {});
+      slow.open();
+      await fetched;
+      expect(shown()).toEqual(['1', answers ? '20' : '2', '3']);
+      expect(state().error).toBe(null);
+    }
+  });
+
+  it('a new item may take the id that another gave up while the list was read', async () => {
+    const { provider, state, shown } = await make('pessimistic');
+    const { getList } = provider;
+    const slow = deferred();
+    provider.getList = async () => { await slow.held; return { data: [sampleData[0]!, { ...sampleData[1]!, id: '20' }, sampleData[2]!, { ...sampleData[1]!, name: 'New' }], total: 4 }; };
+    provider.update = async (_id, data) => ({ ...sampleData[1]!, ...data });
+    provider.create = async (data) => data as TestItem;
+    const fetched = state().fetchData!();
+    await state().updateItem!('2', { id: '20' });
+    await state().createItem!({ ...sampleData[1]!, name: 'New' });
+    slow.open();
+    await fetched;
+    expect(shown()).toEqual(['1', '20', '3', '2']);
+    provider.getList = getList;
+  });
+
+  it('a delete taken back puts the item where the list it came back to has it', async () => {
+    const { seen, state, shown } = await make('undoable');
+    void state().deleteItem!('3');
+    await state().fetchData!({ sort: [{ id: 'priority', desc: true }] });
+    expect(shown()).toEqual(['1', '2']);
+    seen[0].undo();
+    expect(shown()).toEqual(['3', '1', '2']);
+  });
+
+  it('a delete taken back in another view puts nothing in it, and is there again in its own', async () => {
+    const { seen, state, shown } = await make('undoable');
+    await state().fetchData!({ filter: active });
+    void state().deleteItem!('1');
+    await state().fetchData!({ filter: inactive });
+    seen[0].undo();
+    expect(shown()).toEqual(['2']);
+    expect(state().totalCount).toBe(1);
+
+    await state().fetchData!({ filter: active });
+    void state().deleteItem!('1');
+    await state().fetchData!({ filter: inactive });
+    await state().fetchData!({ filter: active });
+    expect(shown()).toEqual(['3']);
+    seen.at(-1).undo();
+    expect(shown()).toEqual(['1', '3']);
+  });
+
+  it('reset takes scheduled changes off the screen, newest first', async () => {
+    const { provider, state, shown } = await make('undoable');
+    void state().deleteItem!('1');
+    void state().createItem!({ id: '9', name: 'New', status: 'active', priority: 1 });
+    void state().updateItem!('2', { name: 'One' });
+    void state().updateItem!('2', { name: 'Two' });
+    state().reset();
+    expect(shown()).toEqual(['1', '2', '3']);
+    expect(state().items[1]).toMatchObject({ name: 'Beta' });
+    expect(state()).toMatchObject({ totalCount: 3, pending: {} });
+    await state().flushMutations!();
+    expect((await provider.getList({})).data).toEqual(sampleData);
   });
 });

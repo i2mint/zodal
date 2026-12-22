@@ -39,7 +39,7 @@ const PROPERTIES: Record<string, string[]> = {
   CollectionAffordances: ['filterPresets', 'trash'],
   CollectionState: ['rowSelection', 'itemsAnswer'],
   SelectionState: ['selection'],
-  BoundCollectionActions: ['fetchData'],
+  BoundCollectionActions: ['fetchData', 'flushMutations'],
   ViewStoreState: ['modified', 'unreadable'],
   ViewStoreOptions: ['onInvalid'],
   RemovedView: ['rebased'],

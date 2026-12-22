@@ -551,7 +551,8 @@ export interface CollectionStoreOptions<T> {
   key?: (item: T) => string | undefined;
   /**
    * The query the current search and filters stand for, for "select all matching". Default: the
-   * search text; column filters have no portable meaning, so with any set the default throws
+   * search text, else the search the loaded items were fetched with, and the filter they were
+   * fetched with (`itemsAnswer`): a view's rule, say; column filters have no portable meaning, so with any set the default throws
    * (pass a `toQuery` that knows them, or the query to `selectAllMatching`).
    */
   toQuery?: (state: CollectionState<T>) => Query;
@@ -585,7 +586,10 @@ function defaultToQuery(state: CollectionState<unknown>): Query {
         'or give createCollectionStore a toQuery option',
     );
   }
-  return state.globalFilter ? { search: state.globalFilter } : {};
+  // What the loaded items were fetched with (a view's rule, say) is part of what "all matching" means to who sees them.
+  const { filter, search: fetched } = state.itemsAnswer?.query ?? {};
+  const search = state.globalFilter || fetched;
+  return { ...(filter ? { filter } : {}), ...(search ? { search } : {}) };
 }
 
 function buildInitialVisibility(collection: CollectionDefinition<any>): Record<string, boolean> {
