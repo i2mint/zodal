@@ -235,7 +235,7 @@ const isBare = (o: object): boolean => {
 const PLATFORM: Record<string, unknown[]> = {
   URL: ['http://h/'], Headers: [], URLSearchParams: [], FormData: [], File: [[], ''], Blob: [],
 };
-export const PAIR_CLASSES: ReadonlySet<string> = new Set(['Headers', 'URLSearchParams', 'FormData']);
+const PAIR_CLASSES = new Set(['Headers', 'URLSearchParams', 'FormData']);
 
 /** Is the function in `slot` content, which a copy keeps: listed in an array or a collection, or a field of a plain object? */
 const isContent = (holder: object, kind: Kind, slot: Slot): boolean =>
@@ -283,8 +283,7 @@ interface Atom {
   copy: () => unknown;
 }
 
-/** Is `o` an instance of the platform class `name`, where the runtime has it? */
-export const isInstance = (o: object, name: string): boolean => {
+const isInstance = (o: object, name: string): boolean => {
   const ctor = (globalThis as any)[name];
   return typeof ctor === 'function' && o instanceof ctor;
 };

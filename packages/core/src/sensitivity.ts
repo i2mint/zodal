@@ -124,15 +124,18 @@ export const REDACTED = '[secret]';
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
 
+/** What an object that is one header or setting of a list may hold: `{ name, value }`, as clients and exports write it. */
+const ENTRY_FIELDS = new Set(['name', 'key', 'value', 'enabled', 'disabled', 'type', 'description']);
+
 /**
- * The name and value of an object that is one header or setting in a list of them:
- * `{ name: 'Authorization', value }`, or with `key` for `name`. Only its own fields count.
+ * Is this object one header or setting with a secret name (`{ name: 'Authorization', value }`, or with
+ * `key` for `name`)? Its secret is its `value`. One with any other field is a record that has a name and a value.
  */
-export function nameValueOf(node: object): [name: string, value: unknown] | undefined {
-  if (!Object.hasOwn(node, 'value')) return undefined;
-  const { name, key, value } = node as Record<string, unknown>;
-  if (Object.hasOwn(node, 'name') && typeof name === 'string') return [name, value];
-  return Object.hasOwn(node, 'key') && typeof key === 'string' ? [key, value] : undefined;
+function isSecretEntry(node: object): node is { value: unknown } {
+  const fields = Object.keys(node);
+  if (!fields.includes('value') || !fields.every((field) => ENTRY_FIELDS.has(field))) return false;
+  const { name, key } = node as Record<string, unknown>;
+  return [fields.includes('name') && name, fields.includes('key') && key].some((text) => typeof text === 'string' && isSecretName(text));
 }
 
 /**
@@ -167,11 +170,10 @@ function redactNode(
   }
   if (isPlainObject(node)) {
     const out: Record<string, unknown> = {};
-    const named = nameValueOf(node);
-    const isNamedSecret = named !== undefined && isSecretName(named[0]);
+    const isEntry = isSecretEntry(node);
     for (const [k, v] of Object.entries(node)) {
       const allowed = childPaths(allow, k).some((p) => p.length === 0);
-      out[k] = (isSecretName(k) || (isNamedSecret && k === 'value')) && !allowed && v !== undefined
+      out[k] = (isSecretName(k) || (isEntry && k === 'value')) && !allowed && v !== undefined
         ? REDACTED
         : redactNode(v, childPaths(paths, k), depth + 1, seen, childPaths(allow, k));
     }
@@ -213,8 +215,7 @@ export function holdsSecretName(value: unknown, publicPaths: readonly SecretPath
     if (before.has(under)) return false;
     seen.set(node, before.add(under));
     if (Array.isArray(node) || node instanceof Set) return [...node].some((v, i) => below(v, depth + 1, childPaths(allow, i), true));
-    const named = nameValueOf(node);
-    if (named && isSecret(named[0], named[1], [])) return true;
+    if (isSecretEntry(node) && holdsText(node.value)) return true;
     const entries: [unknown, unknown][] = node instanceof Map ? [...node] : Object.entries(node);
     return entries.some(([k, v]) => {
       const names = typeof k === 'string' || typeof k === 'number' ? childPaths(allow, k) : [];
@@ -237,7 +238,8 @@ function holdsText(value: unknown): boolean {
 
 /**
  * Every primitive at a secret path in `value` (strings and numbers, any length; Map and Set contents too),
- * and the credentials written inside a text there ({@link credentialsIn}): used to scrub text.
+ * and the credentials written inside a text there (the password of a connection string, the token after
+ * `Bearer`): used to scrub text.
  */
 export function secretValues(value: unknown, paths: readonly SecretPath[]): string[] {
   const found = new Set<string>();
@@ -245,32 +247,67 @@ export function secretValues(value: unknown, paths: readonly SecretPath[]): stri
   return [...found].filter((s) => s.length > 0);
 }
 
-/**
- * The credentials written in a text, each as written and decoded: the password of a URL, a user name
- * there that is as long as a token, and the query values with a secret name. When the text is itself
- * secret (`isSecret`) also a user name with no password, any long query value, the secrets of a
- * connection string (`Server=h;Password=p`), and what follows `Bearer`.
- */
-export const credentialsIn = (text: string, { isSecret = false }: { isSecret?: boolean } = {}): string[] =>
-  findCredentials(text, { isSecretName, isSecret });
+const credentialsIn = (text: string, isSecret: boolean): string[] => findCredentials(text, { isSecretName, isSecret });
+
+const isInstance = (node: object, name: string): boolean => {
+  const platformClass = (globalThis as Record<string, unknown>)[name];
+  return typeof platformClass === 'function' && node instanceof platformClass;
+};
+
+/** What a platform class keeps to itself, by name; `undefined` for any other object. */
+function platformEntries(node: object): [name: string, value: unknown][] | undefined {
+  if (['Headers', 'URLSearchParams', 'FormData'].some((name) => isInstance(node, name))) return [...(node as Iterable<[string, unknown]>)];
+  if (isInstance(node, 'URL')) return [['href', (node as URL).href]];
+  if (isInstance(node, 'Request')) return [['url', (node as Request).url], ['headers', (node as Request).headers]];
+  return undefined;
+}
 
 /** The values in an object, with those that a `Map` or a platform class (`Headers`, `URL`, `FormData`, `Request`...) keeps to itself. */
 function contentsOf(node: object): unknown[] {
   const own = [...childrenOf(node)];
   if (node instanceof Map) return [...own, ...node.keys(), ...node.values()];
-  if (typeof Headers === 'function' && node instanceof Headers) return [...own, ...node.values()];
-  if (typeof URLSearchParams === 'function' && node instanceof URLSearchParams) return [...own, ...node.values()];
-  if (typeof FormData === 'function' && node instanceof FormData) return [...own, ...node.values()];
-  if (typeof URL === 'function' && node instanceof URL) return [...own, node.href];
-  if (typeof Request === 'function' && node instanceof Request) return [...own, node.url, node.headers];
-  return own;
+  return [...own, ...(platformEntries(node) ?? []).map(([, value]) => value)];
+}
+
+/**
+ * The secrets in `value` that no schema need declare: what is under a name that reads as a secret, at
+ * any depth (a key, a `[name, value]` pair, a `{ name, value }` header), and the credentials written in a
+ * URL. Each as it is found: a text, or an object that holds it ({@link secretValues} gives its texts).
+ *
+ * With `plainOnly`, a class instance other than a collection or one of the fetch API is not entered:
+ * it may be a live client. Nothing past {@link MAX_DEPTH} is.
+ */
+export function* unmarkedSecrets(value: unknown, { plainOnly = false }: { plainOnly?: boolean } = {}): Generator<unknown> {
+  const seen = new WeakSet<object>();
+  function* walk(node: unknown, depth: number): Generator<unknown> {
+    if (typeof node === 'string') yield* credentialsIn(node, false);
+    if (node === null || typeof node !== 'object' || depth > MAX_DEPTH || seen.has(node)) return;
+    seen.add(node);
+    const proto = Object.getPrototypeOf(node);
+    let entries: [unknown, unknown][];
+    if (Array.isArray(node) || node instanceof Set) {
+      entries = [...node].map((v, i) => [i, v]);
+      if (Array.isArray(node) && node.length === 2 && typeof node[0] === 'string') entries.unshift([node[0], node[1]]); // an HTTP header tuple
+    } else if (node instanceof Map) entries = [...node];
+    else {
+      const own = proto === Object.prototype || proto === null ? undefined : platformEntries(node);
+      if (plainOnly && !own && proto !== Object.prototype && proto !== null) return;
+      entries = [...(own ?? []), ...Object.entries(node)];
+      if (isSecretEntry(node)) yield node.value;
+    }
+    for (const [name, v] of entries) {
+      if (typeof name === 'string' && isSecretName(name)) yield v;
+      yield* walk(v, depth + 1);
+    }
+  }
+  yield* walk(value, 0);
 }
 
 function collectPrimitives(node: unknown, into: Set<string>, depth: number, seen: WeakSet<object>): void {
   if (depth > MAX_DEPTH) return;
   if (typeof node === 'string' || typeof node === 'number' || typeof node === 'bigint') {
     into.add(String(node));
-    if (typeof node === 'string') for (const v of credentialsIn(node, { isSecret: true })) into.add(v);
+    if (typeof node === 'string') for (const v of credentialsIn(node, true)) into.add(v);
     return;
   }
   if (node && typeof node === 'object') {

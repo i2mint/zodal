@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { readFileSync } from 'node:fs';
-import { isSecretName, holdsSecretName, nameValueOf, credentialsIn, redact, secretValues, scrubSecrets, REDACTED } from '../src/sensitivity.js';
+import { findCredentials } from '../src/credential-text.js';
+import { isSecretName, holdsSecretName, unmarkedSecrets, redact, secretValues, scrubSecrets, REDACTED } from '../src/sensitivity.js';
 import { inspectSecrets, secretPaths, SchemaIntrospectionError, hasDefault } from '../src/schema-secrets.js';
 
 const secret = z.string().meta({ sensitivity: 'secret' });
@@ -302,16 +303,29 @@ describe('a { name, value } object is one header (#243)', () => {
     expect(holdsSecretName([{ name: 'Authorization', value: 'x' }])).toBe(true);
     expect(holdsSecretName([{ name: 'Accept', value: 'json' }, { name: 'token' }, { name: 'token', value: '' }])).toBe(false);
   });
-  it('reads own fields only', () => {
-    expect(nameValueOf({ name: 'a', value: 1 })).toEqual(['a', 1]);
-    expect(nameValueOf({ key: 'a', value: 1 })).toEqual(['a', 1]);
-    expect(nameValueOf({ name: 'a' })).toBeUndefined();
-    expect(nameValueOf({ name: 3, value: 1 })).toBeUndefined();
-    expect(nameValueOf(Object.create({ name: 'a', value: 1 }))).toBeUndefined();
+  it('goes by its name or its key; a record with other fields is no header', () => {
+    for (const v of [{ name: 'token', value: 1 }, { key: 'x-token', value: 1, enabled: true }, { key: 'Authorization', name: 'auth header 1', value: 1 }]) expect(redact(v, []).value, JSON.stringify(v)).toBe(REDACTED);
+    for (const v of [{ name: 'a', value: 1 }, { name: 3, value: 1 }, { id: 1, name: 'Cookie', value: 3 }]) expect(redact(v, []), JSON.stringify(v)).toEqual(v);
   });
 });
 
-describe('credentialsIn (#243)', () => {
+describe('unmarkedSecrets (#243)', () => {
+  it('gives what is under a secret name and the credentials of a URL, wherever they are', () => {
+    const url = 'https://me:pa55@h/x';
+    for (const v of [{ a: [{ token: 'pa55' }] }, new Map([['token', 'pa55']]), new Set([['token', 'pa55']]), new Headers({ apiKey: 'pa55' }), [{ name: 'token', value: 'pa55' }], { a: url }, [new URL(url)], new URLSearchParams({ next: url })]) {
+      expect([...unmarkedSecrets(v)], String(v)).toContain('pa55');
+      expect([...unmarkedSecrets(v, { plainOnly: true })], String(v)).toContain('pa55');
+    }
+  });
+  it('enters a class instance only when asked to', () => {
+    class Client { token = 'pa55'; }
+    expect([...unmarkedSecrets({ client: new Client() }, { plainOnly: true })]).toEqual([]);
+    expect([...unmarkedSecrets({ client: new Client() })]).toEqual(['pa55']);
+  });
+});
+
+describe('credentials inside a text (#243)', () => {
+  const credentialsIn = (text: string, { isSecret = false } = {}) => findCredentials(text, { isSecretName, isSecret });
   const TOKEN = 'ghp_0123456789abcdef';
   it('in any text: the password of a URL, a user name as long as a token, a query value with a secret name', () => {
     const cases: [string, string[]][] = [
@@ -320,20 +334,27 @@ describe('credentialsIn (#243)', () => {
       ['mongodb://me:pa55@h1:27017,h2:27017/x', ['pa55']],
       ['jdbc:postgresql://h/x?user=me&password=pa55', ['pa55']],
       ['postgres://me:pa/ss#1@h/x', ['pa/ss#1']],
+      ['postgres://me:pa/ss@1@h/x', ['pa/ss@1']],
+      ['https://me:p@s&w@h/x', ['p@s&w', 'p%40s&w']],
+      ['https:me:pa55@h/x', ['pa55']],
+      ['nats://a:pw11@h1,nats://b:pw22@h2', ['pw11', 'pw22']],
+      ['jdbc:sqlserver://h;user=me;password=pa55', ['pa55']],
+      ['https://me:100%p%40ss@h', ['100%p@ss']],
       [`https://${TOKEN}@h/x`, [TOKEN]],
       [`https://${TOKEN}:x-oauth-basic@h/x`, ['x-oauth-basic', TOKEN]],
       ['https://h/x?limit=10&api_key=a+b', ['a+b', 'a b']],
       ['https://h/x?se=2026&sig=abc%3D', ['abc%3D', 'abc=']],
       ['https://h/cb#access_token=abc', ['abc']],
     ];
-    for (const [text, found] of cases) expect(credentialsIn(text), text).toEqual(found);
+    for (const [text, found] of cases) expect(credentialsIn(text), text).toEqual(expect.arrayContaining(found));
+    expect(credentialsIn('https://me:pa55@h/x')).toEqual(['pa55']);
   });
   it('an ordinary text or URL has none', () => {
-    for (const text of ['', 'a@b.c', 'password=x', 'https://h:8080/x@y?limit=1000', 'https://git@h/x', 'see https://me:pa55@h', 'Bearer x', '://', 'https://']) {
+    for (const text of ['', 'a@b.c', 'password=x', 'https://h:8080/x@y?limit=1000', 'https://git@h/x', 'https://h/x?key=name&auth=true', 'http://[::1]:8080/a@b', 'mongodb://h1:27017,h2:27017/x?u=a@b', 'see https://me:pa55@h', 'Bearer x', '://', 'https://']) {
       expect(credentialsIn(text), text).toEqual([]);
     }
   });
-  it('in a text that is itself secret, also a connection string, a scheme, a short user name and long query values', () => {
+  it('in a text that is itself secret, also a connection string, a scheme, and long query values', () => {
     const cases: [string, string[]][] = [
       ['Bearer sk-1', ['sk-1']],
       [`Basic ${btoa('me:pa55')}`, [btoa('me:pa55'), 'me:pa55', 'pa55']],
@@ -342,19 +363,36 @@ describe('credentialsIn (#243)', () => {
       ["host=h user=me password='p w'", ['p w']],
       ["Server=h;Password=it's;Database=d", ["it's"]],
       ['AccountName=n;AccountKey=abc==;EndpointSuffix=s', ['abc==']],
-      ['https://me@h', ['me']],
-      ['https://h/x?mode=on&ticket=12345678', ['12345678']],
+      ['Uid=me;Pwd={pa;55};', ['pa;55']],
+      ['host = h password = pa55 user = me', ['pa55']],
+      ["host=h password='pa;5\\'5' user=me", ["pa;5'5"]],
+      ['Server=h;Password="p""w"', ['p"w']],
+      ['h:6380,password=pa55,ssl=True', ['pa55']],
+      ['me:pa55@tcp(h:3306)/db', ['pa55']],
+      ['jdbc:oracle:thin:me/pa55@//h:1521/x', ['pa55']],
+      ['postgres://me:2024#pa55@h/x', ['2024#pa55']],
+      ['SharedAccessSignature=sv=1&sig=pa55', ['pa55']],
+      ['SSWS abc-1', ['abc-1']],
+      [`Basic ${btoa('me:p\u00c3\u00a4ss')}`, ['p\u00e4ss']],
+      ['https://h/x?mode=on&ticket=0123456789abcdef', ['0123456789abcdef']],
     ];
     for (const [text, found] of cases) expect(credentialsIn(text, { isSecret: true }), text).toEqual(expect.arrayContaining(found));
-    expect(credentialsIn('https://h/x?mode=on', { isSecret: true })).toEqual([]);
+    for (const text of ['https://h/x?mode=on', 'postgres://postgres@h/app?application_name=accounts-app', 'mongodb+srv://admin@h/app?w=majority', 'Server=h;Trusted_Auth=yes']) {
+      expect(credentialsIn(text, { isSecret: true }), text).toEqual([]);
+    }
     expect(credentialsIn('correct horse battery', { isSecret: true })).toEqual([]);
+    expect(credentialsIn('no secret here: a = b', { isSecret: true })).toEqual([]);
   });
-  it('takes a time that grows with the length of the text, whatever is in it', () => {
-    const n = 200_000;
-    for (const text of ['a'.repeat(n), 'a:'.repeat(n), ' '.repeat(n), '='.repeat(n), "='".repeat(n), 'a;'.repeat(n) + '=', `http://${':1'.repeat(n)}`, `http://h?${'a=b&'.repeat(n)}`, `Bearer ${' '.repeat(n)}`]) {
-      const from = performance.now();
-      credentialsIn(text, { isSecret: true });
-      expect(performance.now() - from, text.slice(0, 12)).toBeLessThan(2000);
+  it('ends soon, whatever the text', () => {
+    for (const n of [10_000, 200_000]) {
+      for (const part of ['a', 'A', 'a:', ' ', '=', "='", 'key=', 'key="', 'a;', ':1', '&a=b', '@', ',a', '%41', 'data.']) {
+        for (const start of ['', 'http://h?', 'http://me:']) {
+          const text = (start + part.repeat(n)).slice(0, n - 2) + '=x';
+          const from = performance.now();
+          credentialsIn(text, { isSecret: true });
+          expect(performance.now() - from, `${start}${part} x ${n}`).toBeLessThan(1000);
+        }
+      }
     }
   });
 });
