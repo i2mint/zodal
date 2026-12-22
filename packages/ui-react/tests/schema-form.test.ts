@@ -378,6 +378,23 @@ describe('SchemaForm', () => {
       await inside.unmount();
       host.remove();
 
+      const outer = document.createElement('div');
+      document.body.append(outer);
+      const around = outer.attachShadow({ mode: 'open' });
+      const inner = document.createElement('div');
+      const beside = document.createElement('input');
+      around.append(inner, beside);
+      const nested = await mountRecord(inner.attachShadow({ mode: 'open' }));
+      await nested.render(['1'], {});
+      await nested.submit();
+      await nested.render(['1'], { count: 'Too small' });
+      expect(inner.shadowRoot!.activeElement).toBe(nested.field('count'));
+      beside.focus(); // out of the form's own root, into the one around it
+      await nested.render(['1'], { name: 'Required' });
+      expect(around.activeElement).toBe(beside);
+      await nested.unmount();
+      outer.remove();
+
       const deaf = (e: Event) => e.stopImmediatePropagation();
       const page = await mountRecord(document.body);
       await page.render(['1', 'more'], {});
@@ -432,6 +449,16 @@ describe('SchemaForm', () => {
       document.body.append(el);
       expect(focusFirstInvalid(el)).toBe(el.querySelector('[contenteditable]'));
       el.remove();
+    });
+
+    it('a read-only editor, and a button that is a tab stop, come before a plain button', () => {
+      for (const control of ['<div class="want" contenteditable="false" tabindex="0"></div>', '<button class="want" role="radio" tabindex="0"></button>']) {
+        const el = document.createElement('div');
+        el.innerHTML = `<div data-field="a" data-invalid="true"><button>Help</button>${control}</div>`;
+        document.body.append(el);
+        expect(focusFirstInvalid(el)).toBe(el.querySelector('.want'));
+        el.remove();
+      }
     });
 
     it('goes in page order, prefers the marked control of a field, and passes over what cannot take focus', () => {
