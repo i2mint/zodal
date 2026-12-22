@@ -522,3 +522,138 @@ describe('scrubThrown: values no own field shows (#195)', () => {
     expect((scrub(new Error(NEEDLE), Infinity) as Error).message).toBe('[secret]');
   });
 });
+
+describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
+  const carry = (data: unknown) => Object.assign(new Error('x'), { data });
+  const data = (error: unknown) => (scrubThrown(error, { clean }) as any).data;
+
+  it('a field whose name is cleaned appears once, also when its value turns into a copy', () => {
+    const inner = Object.freeze(Object.assign(new Error('inner'), { note: NEEDLE }));
+    const out = scrubThrown(Object.assign(new Error('x'), { [`k-${NEEDLE}`]: inner, 'k-[secret]': 1 }), { clean, cleanKey: clean }) as any;
+    expect(Object.keys(out)).toEqual(['k-[secret] (2)', 'k-[secret]']);
+    expect(out['k-[secret] (2)'].note).toBe('[secret]');
+  });
+
+  it('what an own getter makes anew is read, or withheld past the budget', () => {
+    const chain = (depth: number): object => ({ get next() { return depth ? chain(depth - 1) : { token: NEEDLE }; } });
+    expect(JSON.stringify(data(carry(chain(8))))).not.toContain(NEEDLE);
+    const rows = Array.from({ length: 30 }, () => ({ get cfg() { return { token: NEEDLE }; } }));
+    const out = scrubThrown(Object.assign(new Error(NEEDLE), { rows }), { clean, maxObjects: 40 }) as any;
+    expect(JSON.stringify(out.rows)).not.toContain(NEEDLE);
+  });
+
+  it('an array of another realm is read like any other', async () => {
+    const { runInNewContext } = await import('node:vm');
+    expect(data(carry(runInNewContext('[key, 1]', { key: NEEDLE })))).toEqual(['[secret]', 1]);
+  });
+
+  it('a stream keeps its class and can still be written as JSON', async () => {
+    const { createReadStream } = await import('node:fs');
+    const stream = createReadStream(`/nope/${NEEDLE}`);
+    stream.on('error', () => {});
+    const out = scrubThrown(Object.assign(new Error('x'), { stream }), { clean }) as any;
+    expect(out.stream).toBeInstanceOf(stream.constructor);
+    expect(out.stream.path).toBe('/nope/[secret]');
+    expect(JSON.stringify(out)).not.toContain(NEEDLE);
+  });
+
+  it('the accessors of an emitter and of a function are not run, and a promise one returns is handled', async () => {
+    const { EventEmitter } = await import('node:events');
+    let runs = 0;
+    class Client extends EventEmitter { get activeQuery() { runs++; return null; } }
+    const chalk = Object.defineProperty(() => {}, 'red', { get: () => (runs++, 'x'), enumerable: true });
+    const error = Object.assign(new Error('x'), { client: new Client(), chalk });
+    expect(scrubThrown(error, { clean })).toBe(error);
+    expect(error.chalk).toBe(chalk);
+    expect(runs).toBe(0);
+    const failed = vi.fn();
+    process.on('unhandledRejection', failed);
+    try {
+      class Lazy { get profile() { runs++; return Promise.reject(new Error('later')); } }
+      scrubThrown(Object.assign(new Error('x'), { user: new Lazy() }), { clean });
+      await new Promise((r) => setTimeout(r, 5));
+      expect(failed).not.toHaveBeenCalled();
+      expect(runs).toBe(1);
+    } finally {
+      process.off('unhandledRejection', failed);
+    }
+  });
+
+  it('an old-style error class keeps its class and methods, unless its prototype holds the text', () => {
+    function MyError(this: any, message: string) { this.message = message; }
+    MyError.prototype = new Error();
+    MyError.prototype.retry = () => 'again';
+    const out = scrubThrown(new (MyError as any)(`no ${NEEDLE}`), { clean }) as any;
+    expect(out).toBeInstanceOf(MyError);
+    expect([out.message, out.retry()]).toEqual(['no [secret]', 'again']);
+    const base = Object.create(Error.prototype, { note: { value: NEEDLE } });
+    const made = scrubThrown(Object.assign(Object.create(base, { note: { value: 'x', enumerable: true } }), { message: 'm' }), { clean }) as any;
+    expect(Object.getPrototypeOf(made).note).toBeUndefined();
+  });
+
+  it('a value can be printed when every text is withheld, and its methods called', () => {
+    const all = () => '[withheld]';
+    const error = Object.assign(new Error('x'), { toString: () => 'mine', retry: () => 'again' });
+    const out = scrubThrown(error, { clean: all }) as any;
+    expect(typeof String(out)).toBe('string');
+    expect(out.retry()).toBe('again');
+    const tagged = Object.assign(() => NEEDLE, { hint: NEEDLE });
+    for (const key of ['toString', Symbol.toPrimitive] as const) {
+      expect(String(scrubThrown(Object.assign(new Error('x'), { [key]: tagged }), { clean }))).not.toContain(NEEDLE);
+      expect(String(data(carry({ [key]: tagged, a: NEEDLE })))).not.toContain(NEEDLE);
+    }
+    const names = scrubThrown(carry(new Map([['a', 1], ['b', 2]])), { clean: all }) as any;
+    expect([...names.data.values()]).toEqual([1, 2]);
+  });
+
+  it('a Proxy around a Map is read, and passed on when it is clean', () => {
+    const reactive = (map: Map<string, string>) =>
+      new Proxy(map, { get: (t, k) => { const v = Reflect.get(t, k, t); return typeof v === 'function' ? v.bind(t) : v; } });
+    const quiet = reactive(new Map([['a', 'b']]));
+    expect(data(carry(quiet))).toBe(quiet);
+    expect([...data(carry(reactive(new Map([['a', NEEDLE]]))))]).toEqual([['a', '[secret]']]);
+  });
+
+  it('an accessor over a field of the error itself does not cost it its identity', () => {
+    class HttpFailure extends Error {
+      constructor(readonly config: { url: string }) { super('failed'); }
+      get url() { return this.config.url; }
+    }
+    const error = new HttpFailure({ url: `https://h/?k=${NEEDLE}` });
+    const out = scrubThrown(error, { clean }) as HttpFailure;
+    expect(out).toBe(error);
+    expect(out.url).toBe('https://h/?k=[secret]');
+  });
+
+  it('a copy keeps a toJSON that can be called, and a class that only shows its own fields', () => {
+    class Bag {
+      [key: string]: unknown;
+      get(name: string) { return this[name]; }
+      get size() { return Object.keys(this).length; }
+      toJSON() { return { ...this }; }
+    }
+    const out = data(carry(Object.assign(new Bag(), { auth: NEEDLE })));
+    expect(out).toBeInstanceOf(Bag);
+    expect([out.get('auth'), out.size, out.toJSON()]).toEqual(['[secret]', 1, { auth: '[secret]' }]);
+  });
+
+  it('live state whose class happens to be named Error is copied, not written', () => {
+    const state = new ({ Error: class Error { detail = NEEDLE; } }.Error)();
+    expect(data(carry(state)).detail).toBe('[secret]');
+    expect(state.detail).toBe(NEEDLE);
+  });
+
+  it('a repeated name keeps all its values, and a tag over private state still prints', async () => {
+    const { inspect } = await import('node:util');
+    class Pairs {
+      #list: [string, string][] = [['set-cookie', 'a=1'], ['set-cookie', `b=${NEEDLE}`]];
+      append() {}
+      get() {}
+      [Symbol.iterator]() { return this.#list[Symbol.iterator](); }
+      get [Symbol.toStringTag]() { return `Pairs${this.#list.length}`; }
+    }
+    const out = data(carry(new Pairs()));
+    expect(out['set-cookie']).toEqual(['a=1', 'b=[secret]']);
+    expect(inspect(out)).toContain('[secret]');
+  });
+});
