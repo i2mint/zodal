@@ -1067,3 +1067,88 @@ describe('saved-view store follow-ups, review round 1 (#187)', () => {
     expect(Object.keys(views.get().unreadable)).toContain('__proto__');
   });
 });
+
+describe('saved-view store: what a link or a refresh left does not outlive it (#198)', () => {
+  const F = 'membership.rule.filter';
+  const badFilter = { field: 'stars', operator: 'fuzzyNear', value: 4 };
+  const f = (value: string) => ({ field: 'genre', operator: 'eq', value });
+  const sort = (field: string) => ({ kind: 'sort', keys: [{ field }] });
+  const over = (id: string, values: Record<string, unknown> = {}) => ({ id, name: id, scope: 'shared', version: 1, overlay: { values, unset: [] } }) as unknown as StoredView;
+  const open = async (...records: StoredView[]) => {
+    const storage = memory(records);
+    const views = createViewStore(songs, storage, { onInvalid: () => {} });
+    await views.hydrate();
+    const remote = async (id: string, values: Record<string, unknown>) => {
+      const { version } = (await storage.getOne(id)) as StoredView;
+      await storage.update(id, { version: version + 1, overlay: { values, unset: [] } } as never);
+      await views.refresh();
+    };
+    return { storage, views, remote };
+  };
+
+  it('revert goes back to what covered the view when it became unreadable, not to an older link', async () => {
+    const { views, remote } = await open(over('j', { [F]: badFilter }));
+    views.fromUrlState({ view: 'j', changes: { values: { [F]: f('LINK') }, unset: [] } } as never);
+    await remote('j', { [F]: f('readable') });
+    views.select('j');
+    views.edit({ membership: { rule: { filter: f('EDIT') } } } as never);
+    await remote('j', { [F]: badFilter });
+    views.revert();
+    expect(views.get().activeId).toBe('j');
+    expect(views.get().draft.membership.rule?.filter).toEqual(f('EDIT'));
+
+    const saved = await open(over('j', { [F]: badFilter }));
+    saved.views.fromUrlState({ view: 'j', changes: { values: { [F]: f('LINK') }, unset: [] } } as never);
+    await saved.views.save();
+    saved.views.edit({ membership: { rule: { filter: f('EDIT') } } } as never);
+    await saved.remote('j', { [F]: badFilter });
+    saved.views.revert();
+    expect(saved.views.get().draft.membership.rule?.filter).toEqual(f('EDIT'));
+  });
+
+  it('an ordering a link set is the link\'s until it is saved, or the view selected again', async () => {
+    const later = { kind: 'shuffle' };
+    for (const leave of ['save', 'select'] as const) {
+      const { storage, views, remote } = await open(over('S', leave === 'select' ? { ordering: later } : {}));
+      views.fromUrlState({ view: 'S', changes: { values: { ordering: sort('plays') }, unset: [] } } as never);
+      if (leave === 'save') {
+        await views.save();
+        await remote('S', { ordering: later });
+      } else views.select('S');
+      const shown = views.get().draft.ordering;
+      views.edit({ ordering: sort('genre') } as never);
+      views.edit({ ordering: shown } as never);
+      expect(views.get().modified, leave).toBe(false);
+      expect(((await storage.getOne('S')) as StoredView).overlay.values.ordering).toEqual(later);
+    }
+  });
+
+  it('an ordering chosen while the view was readable survives an edit of another part', async () => {
+    const { views, remote } = await open(over('S', { ordering: sort('genre') }));
+    views.select('S');
+    const fallback = views.get().views.find((v) => v.id === ALL_VIEW_ID)!.ordering;
+    views.edit({ ordering: fallback } as never);
+    await remote('S', { ordering: { kind: 'shuffle' } });
+    views.edit({ presentation: { density: 'compact' } } as never);
+    expect(views.get().changes.values.ordering).toEqual(fallback);
+  });
+
+  it('a base rewritten while saveAs runs does not leave the new view shown without its filter', async () => {
+    const { storage, views, remote } = await open(over('j'));
+    views.select('j');
+    views.edit({ ordering: sort('plays') } as never);
+    const create = storage.create.bind(storage);
+    let go!: () => void;
+    const gate = new Promise<void>((done) => (go = done));
+    storage.create = async (x: never) => (await gate, create(x));
+    const saving = views.saveAs('Mine');
+    await Promise.resolve();
+    await remote('j', { [F]: badFilter });
+    go();
+    await saving;
+    const { activeId, unreadable, changes, modified } = views.get();
+    expect([activeId, unreadable.mine?.showable]).toEqual(['mine', false]);
+    expect(modified).toBe(true); // what is shown is said to be a change over it, so not taken for what it holds
+    expect([...Object.keys(changes.values), ...changes.unset]).toContain(F);
+  });
+});

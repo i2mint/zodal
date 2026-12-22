@@ -342,8 +342,8 @@ export interface ViewStore {
   setPinned(id: string, pinned: boolean): Promise<View>;
   /**
    * Delete a stored view; views made over it keep how they look (re-based onto its base). Refused when
-   * a view resting on it holds parts this version cannot read, in its own record or the removed one: it
-   * could not keep how it looks.
+   * a view resting on it holds parts this version cannot read, in its own record or the removed one, or
+   * when the removed one clears a part this version does not know: it could not keep how it looks.
    */
   remove(id: string): Promise<void>;
   /** Which layer set each part of the draft (`'default'`, a view id, `'changes'`). */
@@ -536,6 +536,12 @@ export function createViewStore(
   };
   state = snapshot();
   const emit = () => {
+    // What a link set, and what covers an unreadable membership, count only while they still do.
+    if (cover && (cover.id !== activeId || !membershipUnreadable(activeId))) cover = undefined;
+    if (fromLink) {
+      const kept = [...Object.keys(fromLink.changes.values), ...fromLink.changes.unset].filter((part) => touches(changes, part));
+      fromLink = fromLink.id === activeId && kept.length ? { id: activeId, changes: { values: {}, unset: kept as ViewPart[] } } : undefined;
+    }
     state = snapshot();
     for (const l of listeners) l(state);
   };
@@ -853,7 +859,9 @@ export function createViewStore(
     touch(viewId);
     reindex();
     activeId = viewId;
-    changes = viewOverlay(viewOrThrow(viewId), state.draft);
+    const shownNow = state.draft; // edited since, or its base rewritten by a newer version meanwhile
+    changes = changesFor(viewId, shownNow);
+    keepShownIfUnreadable(shownNow);
     emit();
     return viewOrThrow(viewId);
   };
@@ -900,8 +908,8 @@ export function createViewStore(
       emit();
     },
     /**
-     * Drop the unsaved changes. A view entered through a link that replaces the membership it
-     * cannot read goes back to the link's replacement, not to nothing (the view would then show
+     * Drop the unsaved changes. A view whose membership cannot be read (entered through a link that
+     * replaces it, or rewritten elsewhere) goes back to that replacement, not to nothing (the view would then show
      * other items than it holds): its changes stay that replacement, so `modified` stays true.
      */
     revert() {
