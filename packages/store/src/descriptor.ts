@@ -394,7 +394,10 @@ function hasSecretsIn(descriptor: ProviderDescriptor, options: unknown): boolean
     || hasSecretNamedKey(options, 0, new WeakSet());
 }
 
-/** A secret-named key with a value anywhere in the plain parts of `value` (record keys, loose-object extras). */
+/**
+ * A secret-named key with a value anywhere in the plain parts of `value` (record keys, loose-object extras).
+ * Not core's `holdsSecretName`, which also walks class instances: options may hold a live client.
+ */
 function hasSecretNamedKey(value: unknown, depth: number, seen: WeakSet<object>): boolean {
   if (value === null || typeof value !== 'object' || depth > 32 || seen.has(value)) return false;
   seen.add(value);

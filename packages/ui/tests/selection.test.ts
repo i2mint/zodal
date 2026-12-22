@@ -218,11 +218,13 @@ describe('selection: review fixes', () => {
 
   it('a filter operator the browser does not know matches nothing locally (never everything)', () => {
     const { store } = setup();
-    const query = { filter: { field: 'title', operator: 'fullText', value: 'x' } } as never;
-    let s = store.actions.setItems(store.initialState, songs.slice(0, 1), 1, { query });
-    s = store.actions.selectAllMatching(s, query);
-    s = store.actions.replaceItems(s, [...s.items, songs[1]!]);
-    expect(s.rowSelection).toEqual({ s1: true });
+    for (const filter of [{ field: 'title', operator: 'fullText', value: 'x' }, { operator: 'eq', value: 'x' }, { not: undefined }, { and: [undefined] }]) {
+      const query = { filter } as never;
+      let s = store.actions.setItems(store.initialState, songs.slice(0, 1), 1, { query });
+      s = store.actions.selectAllMatching(s, query);
+      s = store.actions.replaceItems(s, [...s.items, songs[1]!]);
+      expect(s.rowSelection, JSON.stringify(filter)).toEqual({ s1: true });
+    }
   });
 
   it('a custom evaluator runs only for rows the provider did not vouch for', () => {

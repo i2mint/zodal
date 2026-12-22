@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { readFileSync } from 'node:fs';
-import { isSecretName, redact, secretValues, scrubSecrets, REDACTED } from '../src/sensitivity.js';
-import { secretPaths, SchemaIntrospectionError, hasDefault } from '../src/schema-secrets.js';
+import { isSecretName, holdsSecretName, redact, secretValues, scrubSecrets, REDACTED } from '../src/sensitivity.js';
+import { inspectSecrets, secretPaths, SchemaIntrospectionError, hasDefault } from '../src/schema-secrets.js';
 
 const secret = z.string().meta({ sensitivity: 'secret' });
 
@@ -154,7 +154,7 @@ describe('round 4: the name rule, calibrated', () => {
 });
 
 describe('names a dependent could not rely on (#202)', () => {
-  it.each(['privateKeyFormat', 'privateKeyAlgorithm', 'private_key_type', 'privateKeyBits', 'privateKeysEnabled', 'privateKeyEncoding'])('%s only describes a private key', (name) => {
+  it.each(['privateKeyHint', 'privateKeyTitle', 'private_key.help', 'privateKeyFormat', 'privateKeyAlgorithm', 'private_key_type', 'privateKeyBits', 'privateKeysEnabled', 'privateKeyEncoding'])('%s only describes a private key', (name) => {
     expect(isSecretName(name)).toBe(false);
   });
 
@@ -185,4 +185,98 @@ describe('names a dependent could not rely on (#202)', () => {
     const query = new URLSearchParams({ key: value }).toString();
     expect(scrubSecrets(`GET /?${query}`, [value])).toBe(`GET /?key=${REDACTED}`);
   });
+});
+
+describe('names that are paths (#210)', () => {
+  it.each(['use:apiKey', 'use.apiKey', 'allow/token', 'has__password', ' use:apiKey', 'useStripe.apiKey', 'use-proxy.password', 'useProxy/token', 'IS_PROD__API_KEY', '/use/apiKey', '_use:apiKey', 'ConnectionString:Default', 'ConnectionString__Default', 'CONNECTION_STRING__MAIN', 'conn-string.main'])(
+    '%s is secret', (k) => expect(isSecretName(k)).toBe(true));
+  it.each(['useApiKey', 'use_api_key', 'use-api-key', 'withCredentials', 'has token', 'use:cache', 'is:active', 'has/x', '_useApiKey', 'useApiKey_', '/useApiKey', 'connectionString.help', 'form.connectionString.title', 'connectionStringName', 'ConnectionString:Length'])(
+    '%s is not', (k) => expect(isSecretName(k)).toBe(false));
+});
+
+describe('holdsSecretName', () => {
+  it('finds a value under a secret-looking name, at any depth', () => {
+    for (const v of [{ openaiApiKey: 'sk' }, { a: [{ token: 'x' }] }, new Map([['apiKey', 'x']]), { h: [['Authorization', 'Bearer x']] }, { pin: 1234 }, { credentials: { user: 'u' } }, new Set([{ password: 'x' }]), new Set([['token', 'x']])]) {
+      expect(holdsSecretName(v), JSON.stringify(v)).toBe(true);
+    }
+  });
+  it('not an ordinary value, an empty secret, a flag, or a name declared public', () => {
+    for (const v of [undefined, null, 'apiKey', 3, [], ['apiKey'], ['a', 'token'], ['password', 'otp'], new Set(['password', 'otp']), { sort: ['key', 'asc'] }, new Uint8Array(9), { maxTokens: 5 }, { apiKey: '' }, { apiKey: null }, { useApiKey: 'x' }, { token: false }]) {
+      expect(holdsSecretName(v), JSON.stringify(v)).toBe(false);
+    }
+    expect(holdsSecretName({ init: { credentials: 'include' } }, [['init', 'credentials']])).toBe(false);
+    expect(holdsSecretName({ init: { credentials: 'include' }, credentials: 'x' }, [['init', 'credentials']])).toBe(true);
+  });
+  it('ends on a cycle and on shared objects, and does not vouch for what is too deep', () => {
+    const cycle: any = { name: 'n' };
+    cycle.self = cycle;
+    expect(holdsSecretName(cycle)).toBe(false);
+    expect(holdsSecretName(cycle, [['self', 'self', 'apiKey']])).toBe(false);
+    let wide: any = {};
+    for (let i = 0; i < 30; i++) wide = { a: wide, b: wide };
+    expect(holdsSecretName(wide)).toBe(false);
+    expect(holdsSecretName(wide, Array.from({ length: 24 }, (_, i) => [...Array(i).fill('*'), 'key']))).toBe(false);
+    let deep: any = {};
+    for (let i = 0; i < 40; i++) deep = { deep };
+    expect(holdsSecretName(deep)).toBe(true);
+    expect(holdsSecretName({ get x() { throw new Error('no'); } })).toBe(true);
+    expect(holdsSecretName(new Map([[Object.create(null), 'x']]), [['a']])).toBe(false);
+  });
+});
+
+describe('a record whose values are marked public (#210)', () => {
+  const open = z.record(z.string(), z.number().meta({ sensitivity: 'public' }));
+  const texts = z.record(z.string(), z.string());
+  const shown = (schema: z.ZodType, value: unknown) => {
+    const { paths, publicPaths } = inspectSecrets(schema);
+    return redact(value, paths, publicPaths);
+  };
+
+  it('its keys are ordinary names; a secret inside a value stays one', () => {
+    expect(shown(z.object({ widths: open }), { widths: { key: 120 } })).toEqual({ widths: { key: 120 } });
+    expect(shown(z.looseObject({ widths: open, other: z.string() }), { widths: { key: 120 }, apiKey: 'x' })).toEqual({ widths: { key: 120 }, apiKey: REDACTED });
+    expect(shown(z.object({ widths: z.union([open, z.string(), z.null()]).optional() }), { widths: { key: 120 } })).toEqual({ widths: { key: 120 } });
+    expect(shown(z.object({ widths: z.preprocess((v) => v, open) }), { widths: { key: 120 } })).toEqual({ widths: { key: 120 } });
+    const nested = z.record(z.string(), z.object({ label: z.string(), pw: z.string().meta({ sensitivity: 'secret' }) }).meta({ sensitivity: 'public' }));
+    expect(shown(nested, { key: { label: 'a', pw: 'b' } })).toEqual({ key: { label: 'a', pw: REDACTED } });
+  });
+
+  it.each<[string, z.ZodType]>([
+    ['a field with a secret name', z.object({ apiKey: z.string(), at: open })],
+    ['a record', z.record(z.string(), open)],
+    ['a record of objects', z.record(z.string(), z.object({ at: open }))],
+    ['a list of objects with a token', z.object({ at: z.array(z.object({ token: z.string(), at: open })) })],
+    ['a catchall', z.object({ a: z.string().optional() }).catchall(open)],
+    ['a strict option of a union', z.union([z.object({ at: open }), z.strictObject({ k: z.string() })])],
+  ])('works beside or inside %s', (_what, schema) => {
+    const value = (schema as any)._zod.def.shape?.at?._zod.def.type === 'array' ? { at: [{ token: 't', at: { key: 120 } }] } : { at: _what === 'a record of objects' ? { at: { key: 120 } } : { key: 120 } };
+    expect(JSON.stringify(shown(schema, value))).toContain('{"key":120}');
+  });
+
+  it.each<[string, z.ZodType, unknown]>([
+    ['keys a loose record lets through', z.looseRecord(z.string().regex(/^w_/), z.number().meta({ sensitivity: 'public' })), { w_a: 1, password: 'x' }],
+    ['keys an object lets through', z.union([open, z.object({ name: z.string() })]), { name: 'n', password: 'x' }],
+    ['a field another option lets through', z.union([z.object({ e: open }), z.object({ k: z.string() })]), { k: 'k', e: { password: 'x' } }],
+    ['a tuple beside an object with a number for a name', z.union([z.tuple([open]), z.object({ '0': texts })]), { '0': { password: 'x' } }],
+    ['another record', z.object({ extra: z.union([open, texts]) }), { extra: { openaiApiKey: 'x' } }],
+    ['a loose object', z.object({ extra: z.union([open, z.looseObject({})]) }), { extra: { openaiApiKey: 'x' } }],
+    ['the other side of an intersection', z.object({ extra: z.intersection(open, z.looseObject({ name: z.string() })) }), { extra: { openaiApiKey: 'x' } }],
+    ['anything', z.object({ extra: z.union([open, z.unknown()]) }), { extra: { openaiApiKey: 'x' } }],
+    ['a variant with the same field', z.discriminatedUnion('kind', [z.object({ kind: z.literal('a'), extra: open }), z.object({ kind: z.literal('b'), extra: texts })]), { kind: 'b', extra: { openaiApiKey: 'x' } }],
+    ['a variant that allows any field', z.union([z.object({ extra: open }), z.looseObject({ kind: z.string() })]), { kind: 'b', extra: { openaiApiKey: 'x' } }],
+    ['a list beside a tuple', z.union([z.array(open), z.tuple([texts])]), [{ openaiApiKey: 'x' }]],
+  ])('does not vouch for %s in its place', (_what, schema, value) => {
+    expect(JSON.stringify(shown(schema, value))).not.toContain('"x"');
+  });
+
+  it('nor for a group of fields under a secret name', () => {
+    const schema = z.object({ extra: z.union([open, z.object({ credentials: z.object({ user: z.string(), password: z.string() }) })]) });
+    expect(shown(schema, { extra: { credentials: { user: 'u', password: 'p' } } })).toEqual({ extra: { credentials: REDACTED } });
+  });
+});
+
+it('a name with a very long run of separators is read in no time', () => {
+  const started = performance.now();
+  isSecretName(`use${':'.repeat(100_000)}b`);
+  expect(performance.now() - started).toBeLessThan(1000);
 });

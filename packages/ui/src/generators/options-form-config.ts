@@ -24,11 +24,14 @@ import {
   checkHistoryText,
   getChoiceArity,
   getZodMeta,
+  holdsSecretName,
   humanizeFieldName,
   inferSticky,
+  inspectSecrets,
   getStringFormat,
   isPlainObject,
   secretPaths as schemaSecretPaths,
+  secretValues,
   unwrapZodSchema,
 } from '@zodal/core';
 import type { SecretPath } from '@zodal/core';
@@ -81,6 +84,8 @@ const MASKABLE_TYPES = new Set(['string', 'number', 'int', 'float', 'bigint']);
 interface PathIndex {
   covers(path: string[]): boolean;
   below(path: string[]): boolean;
+  /** The paths below `path`, from there. */
+  under(path: string[]): SecretPath[];
 }
 
 /**
@@ -96,6 +101,7 @@ function pathIndex(paths: readonly SecretPath[]): PathIndex {
   return {
     covers: (path) => paths.some((p) => p.length <= path.length && prefixMatches(p, path, p.length)),
     below: (path) => paths.some((p) => p.length > path.length && prefixMatches(p, path, path.length)),
+    under: (path) => paths.filter((p) => p.length > path.length && prefixMatches(p, path, path.length)).map((p) => p.slice(path.length)),
   };
 }
 
@@ -157,8 +163,10 @@ function fieldOf(key: string, fieldSchema: z.ZodType, path: string[], index: num
   // The schema's vocabulary only: an options object has no collection affordances to curate it.
   const options: VocabularyOption[] | undefined = suppliedInCode || secret ? undefined : fieldOptions(fieldSchema, {});
   const isList = zodType === 'array' || zodType === 'set';
-  // A secret's default would be shown in the form: leave it out.
-  const defaultValue = secret ? undefined : defaultOf(fieldSchema);
+  // The default of a secret, or one that holds a secret, would be shown in the form: leave it out.
+  const given = secret ? undefined : defaultOf(fieldSchema);
+  const showsSecret = given !== undefined && (secretValues(given, ctx.secrets.under(path)).length > 0 || holdsSecretName(given, inspectSecrets(fieldSchema).publicPaths));
+  const defaultValue = showsSecret ? undefined : given;
 
   // History stores what people typed: refused on a secret (whoever marked it), as defineCollection does.
   const declaresHistory = meta.history !== undefined && meta.history !== false;

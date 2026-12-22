@@ -21,7 +21,7 @@ Lower-casing follows each runtime's Unicode version, so a few recently added let
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cmp_to_key
@@ -258,6 +258,14 @@ FILTER_OPERATORS = (
 _NOT_A_CONDITION = 'Not a filter condition ({field, operator, value}, or and / or / not)'
 
 
+def _compile_parts(expression, name):
+    parts = expression[name]
+    # An empty dict or string would match every row.
+    if not isinstance(parts, Iterable) or isinstance(parts, (str, bytes, Mapping)):
+        raise ValueError(f'{name!r} takes a list of filter conditions, got {parts!r}')
+    return [filter_to_function(part) for part in parts]
+
+
 def filter_to_function(expression):
     """Compile a zodal ``FilterExpression`` into a predicate over rows.
 
@@ -272,10 +280,10 @@ def filter_to_function(expression):
     if not isinstance(expression, Mapping):
         raise ValueError(_NOT_A_CONDITION)
     if 'and' in expression:
-        parts = [filter_to_function(e) for e in expression['and']]
+        parts = _compile_parts(expression, 'and')
         return lambda row: all(p(row) for p in parts)
     if 'or' in expression:
-        parts = [filter_to_function(e) for e in expression['or']]
+        parts = _compile_parts(expression, 'or')
         return lambda row: any(p(row) for p in parts)
     if 'not' in expression:
         inner = filter_to_function(expression['not'])
@@ -351,7 +359,8 @@ def apply_query(rows, params=None, *, search_fields=None, exclude_from_search=()
     params = params or {}
     result = list(rows)
     expression = params.get('filter')
-    if expression or isinstance(expression, (dict, list)):  # what JavaScript calls truthy
+    is_container = isinstance(expression, Collection) and not isinstance(expression, str)
+    if expression or is_container:  # what JavaScript calls truthy: an empty object or list too
         result = list(filter(filter_to_function(expression), result))
     if params.get('search'):
         result = [
