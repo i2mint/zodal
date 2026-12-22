@@ -811,28 +811,38 @@ export function createViewStore(
   /**
    * The records of a list. While a view is removed, one that this store holds and the list leaves
    * out, or gives in an older version, is read by itself: a view that rests on the removed one, or
-   * the view below it, is not taken for gone because a list lags.
+   * the view below it, is not taken for gone because a list lags. One that cannot be read by itself
+   * stays as it is here (`kept`): it may have nothing to do with the removal, and moving it reads it
+   * again.
    */
-  const readList = async (data: readonly unknown[]): Promise<ReadRecord[]> => {
+  const readList = async (data: readonly unknown[]): Promise<{ reads: ReadRecord[]; kept: string[] }> => {
     const reads = data.map(readOf);
-    if (!removing) return reads;
-    for (const rec of [...stored.values()]) {
-      if (rec.id === removing?.rec.id) continue;
-      const at = reads.findIndex((read) => idOf(read) === rec.id);
+    const kept: string[] = [];
+    if (!removing) return { reads, kept };
+    for (const id of new Set([...stored.keys(), ...unreadableIds.keys()])) {
+      if (id === removing?.rec.id) continue;
+      const at = reads.findIndex((read) => idOf(read) === id);
       const version = at < 0 ? undefined : (reads[at]!.migrated as { version?: unknown } | null)?.version;
-      if (at >= 0 && !(typeof version === 'number' && version < rec.version)) continue;
-      const now = await storedVersion(rec.id);
+      if (at >= 0 && !(typeof version === 'number' && version < (stored.get(id)?.version ?? 0))) continue;
+      const now = await storedVersion(id).catch(() => undefined);
       if (at >= 0) reads.splice(at, 1);
-      if (now.raw) reads.push(now.raw);
+      if (!now) kept.push(id);
+      else if (now.raw) reads.push(now.raw);
     }
-    return reads;
+    return { reads, kept };
   };
+  /** Reads of all views, numbered as they start: one that ends after a later one was used is dropped. */
+  let started = 0;
+  let used = 0;
 
   function hydrate(): Promise<ViewStoreState> {
     if (hydrating) return hydrating;
     const since = seq;
-    hydrating = provider.getList({}).then(({ data }) => (removing ? readList(data) : data.map(readOf))).then(
-      (reads) => {
+    const nth = ++started;
+    hydrating = provider.getList({}).then(({ data }) => (removing ? readList(data) : { reads: data.map(readOf), kept: [] })).then(
+      ({ reads, kept }) => {
+        if (nth < used) return state;
+        used = nth;
         const shown = state.draft;
         const prior = stored;
         const priorSetAside = setAside;
@@ -852,6 +862,13 @@ export function createViewStore(
             take(p.data, prior.get(p.data.id));
             noteSetAside(p.data, read);
           }
+        }
+        for (const id of kept) {
+          const mine = prior.get(id);
+          const aside = priorSetAside.get(id);
+          if (mine) stored.set(id, mine);
+          else if (priorUnreadable.has(id)) unreadableIds.set(id, priorUnreadable.get(id));
+          if (mine && aside) setAside.set(id, aside);
         }
         // A write made here since the read started stands, the read may predate it; unless it read a
         // later version, someone else's over mine.
@@ -998,15 +1015,12 @@ export function createViewStore(
         changes = emptyViewOverlay();
         emit();
       }
-      if (!stored.has(id)) {
-        await refresh();
-        forget(id);
-        return { rebased };
-      }
+      if (!stored.has(id) && !childrenOf(id).length) return { rebased };
       if (stored.get(id) !== seen) noteParts(id, aside?.set ?? [], aside?.cleared ?? []);
     }
 
     stored.set(id, seen);
+    unreadableIds.delete(id);
     reindex();
     removing = { rec: seen, aside: setAside.get(id) };
     try {
