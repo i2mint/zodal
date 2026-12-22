@@ -8,7 +8,8 @@
  *
  * A day is a `YYYY-MM-DD` string and a month a `YYYY-MM` string, with no time and no zone, so nothing
  * shifts by a day. Ends are inclusive: `{ start: '2026-12-24', end: '2026-12-26' }` is three days.
- * Arithmetic goes through `Date.UTC`, wording through `Intl.DateTimeFormat`. For an instant (a
+ * Years go from 0000 to 9999. Arithmetic goes through `Date.UTC`, wording through
+ * `Intl.DateTimeFormat`, in the Gregorian calendar the grid is drawn in. For an instant (a
  * `Date`, a timestamp), `dayOf(value, timeZone)` says which day it is, and `dayOf(Date.now())` is today.
  */
 
@@ -29,9 +30,17 @@ export interface ItemDates {
   approximate?: boolean;
 }
 
-/** One item in one week row. */
-export interface CalendarBar<T> {
+/** An item and the days it covers, as they were read. */
+export interface PlacedItem<T> {
   item: T;
+  start: Day;
+  /** Its last day, inclusive. */
+  end: Day;
+  approximate: boolean;
+}
+
+/** One item in one week row. It has one bar in each week it touches: the item and the week make a stable key. */
+export interface CalendarBar<T> extends PlacedItem<T> {
   /** Its row in the week, from `0`. */
   lane: number;
   /** The column it starts in, `0` to `6`. */
@@ -41,7 +50,6 @@ export interface CalendarBar<T> {
   /** It began before this week, or goes on after it: leave that side of the bar open. */
   continuesBefore: boolean;
   continuesAfter: boolean;
-  approximate: boolean;
 }
 
 export interface CalendarDay<T> {
@@ -50,7 +58,7 @@ export interface CalendarDay<T> {
   inMonth: boolean;
   isToday: boolean;
   /** The items of this day with no lane left: the "+n", and what opening it lists. */
-  hidden: T[];
+  hidden: PlacedItem<T>[];
 }
 
 export interface CalendarWeek<T> {
@@ -65,25 +73,35 @@ export interface MonthGrid<T> {
   weeks: CalendarWeek<T>[];
   /** What the grid does not show, to say so beside it. */
   leftOut: {
-    /** Items with no `start`. */
+    /** Of all the items, those with no `start`. */
     undated: T[];
-    /** Items in these weeks that last more than `maxDays`. */
-    long: T[];
-    /** Items whose dates are no days, or end before they start. */
+    /** Of the items in these weeks, those that last more than `maxDays`. */
+    long: PlacedItem<T>[];
+    /** Of all the items, those whose dates are no days, or end before they start. */
     invalid: T[];
   };
 }
 
-export interface MonthGridOptions<T> {
+/** When an item takes place: needed unless the items themselves have `start`, `end` and `approximate`. */
+type DatesOf<T> = 'start' extends keyof T
+  ? [T] extends [ItemDates]
+    ? { datesOf?: (item: T) => ItemDates }
+    : { datesOf: (item: T) => ItemDates }
+  : { datesOf: (item: T) => ItemDates };
+
+export type MonthGridOptions<T> = MonthGridSettings & DatesOf<T>;
+
+export interface MonthGridSettings {
   /** The month to show, `YYYY-MM`. */
   month: Month;
-  /** When an item takes place. Default: its own `start`, `end` and `approximate`. */
-  datesOf?: (item: T) => ItemDates;
   /** The first day of a week. Default: `1`, Monday. */
   weekStartsOn?: Weekday;
   /** The day to mark as today. Default: today in the browser's time zone. */
   today?: Day;
-  /** How many bars a week shows one above the other. Default: `3`; `Infinity` for all. */
+  /**
+   * How many bars a week shows one above the other. Default: `3`; `Infinity` for all. One more never
+   * moves those before it: to show the last item rather than a "+1", lay out again with one more.
+   */
   maxLanes?: number;
   /** Leave out items that last longer than this many days (a season, an open window). Default: none. */
   maxDays?: number;
@@ -108,10 +126,19 @@ const numberOrThrow = (day: Day): number => {
   if (n === undefined) throw new RangeError(`${JSON.stringify(day)} is not a day (YYYY-MM-DD)`);
   return n;
 };
-const dayAt = (n: number): Day => new Date(n * MS_PER_DAY).toISOString().slice(0, 10);
+const dayAt = (n: number): Day => {
+  const iso = new Date(n * MS_PER_DAY).toISOString();
+  if (iso.length !== '0000-01-01T00:00:00.000Z'.length) throw new RangeError('a day outside the years 0000 to 9999');
+  return iso.slice(0, 10);
+};
+/** The first day of the month `count` months from the one that starts on day number `first`. */
+const shiftMonth = (first: number, count: number): number => {
+  const at = new Date(first * MS_PER_DAY);
+  return at.setUTCMonth(at.getUTCMonth() + count) / MS_PER_DAY;
+};
 
-/** Is this string a day that exists, as `YYYY-MM-DD`? */
-export const isDay = (value: unknown): value is Day => typeof value === 'string' && dayNumber(value) !== undefined;
+/** Is this a day that exists, as `YYYY-MM-DD`? */
+export const isDay = (value: unknown): boolean => typeof value === 'string' && dayNumber(value) !== undefined;
 
 /** The day `count` days after (or, negative, before) `day`. */
 export const addDays = (day: Day, count: number): Day => dayAt(numberOrThrow(day) + count);
@@ -120,31 +147,53 @@ export const addDays = (day: Day, count: number): Day => dayAt(numberOrThrow(day
 export const daysBetween = (from: Day, to: Day): number => numberOrThrow(to) - numberOrThrow(from);
 
 /** The month `count` months after (or before) `month`. */
-export function addMonths(month: Month, count: number): Month {
-  const first = new Date(numberOrThrow(`${month}-01`) * MS_PER_DAY);
-  first.setUTCMonth(first.getUTCMonth() + count);
-  return first.toISOString().slice(0, 7);
-}
+export const addMonths = (month: Month, count: number): Month => dayAt(shiftMonth(numberOrThrow(`${month}-01`), count)).slice(0, 7);
 
 /** The month a day is in. */
 export const monthOf = (day: Day): Month => dayAt(numberOrThrow(day)).slice(0, 7);
 
+/** Making a formatter takes far longer than using it. */
+const zoneFormats = new Map<string, Intl.DateTimeFormat>();
+const zoneFormat = (timeZone: string): Intl.DateTimeFormat => {
+  let format = zoneFormats.get(timeZone);
+  if (!format) {
+    format = new Intl.DateTimeFormat('en-US', { timeZone, calendar: 'gregory', numberingSystem: 'latn', era: 'short', year: 'numeric', month: '2-digit', day: '2-digit' });
+    zoneFormats.set(timeZone, format);
+  }
+  return format;
+};
+
+/** `YYYY-MM-DDTHH:MM...`, and its zone when it names one. */
+const DATE_TIME = /^(\d{4}-\d{2}-\d{2})[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?$/i;
+
 /**
- * The day an instant falls on in `timeZone` (default: the browser's). A `YYYY-MM-DD` string is a day
- * already and stays the same in every zone; `undefined` for what is no date.
+ * The day an instant falls on in `timeZone` (default: the browser's). A string is an ISO day, or an
+ * ISO date and time; one that names no zone is on the day it says, in every zone. `undefined` for
+ * anything else: nothing, a day that does not exist, a text, a year before 1 or after 9999.
  */
-export function dayOf(value: Date | number | string, timeZone?: string): Day | undefined {
-  if (isDay(value)) return value;
-  const at = new Date(value);
+export function dayOf(value: Date | number | string | null | undefined, timeZone?: string): Day | undefined {
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === 'string') {
+    if (isDay(value)) return value;
+    const [, day, zone] = DATE_TIME.exec(value) ?? [];
+    if (!day || !isDay(day)) return undefined;
+    if (!zone) return day;
+  }
+  const at = new Date(typeof value === 'string' ? value.replace(' ', 'T').replace(',', '.') : value);
   if (Number.isNaN(at.getTime())) return undefined;
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone, calendar: 'gregory', numberingSystem: 'latn', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(at);
-  const part = (type: string) => parts.find((p) => p.type === type)!.value;
-  const day = `${part('year').padStart(4, '0')}-${part('month')}-${part('day')}`;
-  return isDay(day) ? day : undefined;
+  let [year, month, date] = [at.getFullYear(), at.getMonth() + 1, at.getDate()];
+  if (timeZone !== undefined) {
+    const parts = zoneFormat(timeZone).formatToParts(at);
+    const part = (type: string) => parts.find((p) => p.type === type)!.value;
+    [year, month, date] = [part('era').startsWith('B') ? 0 : Number(part('year')), Number(part('month')), Number(part('day'))];
+  }
+  if (year < 1 || year > 9999) return undefined;
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(date).padStart(2, '0')}`;
 }
 
+/** In the Gregorian calendar, whatever the locale's own: the month and the numbers in the grid are. */
 const labelOf = (day: Day, locale: string | undefined, options: Intl.DateTimeFormatOptions): string =>
-  new Intl.DateTimeFormat(locale, { ...options, timeZone: 'UTC' }).format(new Date(numberOrThrow(day) * MS_PER_DAY));
+  new Intl.DateTimeFormat(locale, { ...options, calendar: 'gregory', timeZone: 'UTC' }).format(new Date(numberOrThrow(day) * MS_PER_DAY));
 
 /** The month's name with its year, in `locale` (default: the browser's). */
 export const monthLabel = (month: Month, locale?: string): string => labelOf(`${month}-01`, locale, { month: 'long', year: 'numeric' });
@@ -183,13 +232,13 @@ export function monthGrid<T>(items: readonly T[], options: MonthGridOptions<T>):
   const datesOf = options.datesOf ?? ((item: T) => item as ItemDates);
   if (!(maxLanes >= 0)) throw new RangeError(`maxLanes must be >= 0, got ${maxLanes}`);
   const first = numberOrThrow(`${month}-01`);
-  const next = numberOrThrow(`${addMonths(month, 1)}-01`);
+  const next = shiftMonth(first, 1);
   const gridStart = first - ((weekdayOf(first) - weekStartsOn + DAYS_PER_WEEK) % DAYS_PER_WEEK);
   const weekCount = Math.ceil((next - gridStart) / DAYS_PER_WEEK);
   const gridEnd = gridStart + weekCount * DAYS_PER_WEEK - 1;
 
   const leftOut: MonthGrid<T>['leftOut'] = { undated: [], long: [], invalid: [] };
-  const placed: { item: T; start: number; end: number; approximate: boolean }[] = [];
+  const placed: { of: PlacedItem<T>; start: number; end: number }[] = [];
   for (const item of items) {
     const { start, end, approximate = false } = datesOf(item);
     if (start == null || start === '') {
@@ -198,10 +247,14 @@ export function monthGrid<T>(items: readonly T[], options: MonthGridOptions<T>):
     }
     const from = dayNumber(start);
     const to = end == null || end === '' ? from : dayNumber(end);
-    if (from === undefined || to === undefined || to < from) leftOut.invalid.push(item);
-    else if (from > gridEnd || to < gridStart) continue;
-    else if (to - from + 1 > maxDays) leftOut.long.push(item);
-    else placed.push({ item, start: from, end: to, approximate });
+    if (from === undefined || to === undefined || to < from) {
+      leftOut.invalid.push(item);
+      continue;
+    }
+    if (from > gridEnd || to < gridStart) continue;
+    const of: PlacedItem<T> = { item, start, end: end || start, approximate };
+    if (to - from + 1 > maxDays) leftOut.long.push(of);
+    else placed.push({ of, start: from, end: to });
   }
   placed.sort((a, b) => a.start - b.start || b.end - a.end); // a stable sort: ties keep the order of `items`
 
@@ -215,18 +268,18 @@ export function monthGrid<T>(items: readonly T[], options: MonthGridOptions<T>):
     const bars: CalendarBar<T>[] = [];
     /** The last column taken in each lane. */
     const taken: number[] = [];
-    for (const { item, start, end, approximate } of placed) {
+    for (const { of, start, end } of placed) {
       if (start > weekEnd || end < weekStart) continue;
       const column = Math.max(start, weekStart) - weekStart;
       const lastColumn = Math.min(end, weekEnd) - weekStart;
       const free = taken.findIndex((last) => last < column);
       const lane = free === -1 ? taken.length : free;
       if (lane >= maxLanes) {
-        for (let c = column; c <= lastColumn; c++) days[c]!.hidden.push(item);
+        for (let c = column; c <= lastColumn; c++) days[c]!.hidden.push(of);
         continue;
       }
       taken[lane] = lastColumn;
-      bars.push({ item, lane, column, span: lastColumn - column + 1, continuesBefore: start < weekStart, continuesAfter: end > weekEnd, approximate });
+      bars.push({ ...of, lane, column, span: lastColumn - column + 1, continuesBefore: start < weekStart, continuesAfter: end > weekEnd });
     }
     bars.sort((a, b) => a.lane - b.lane || a.column - b.column);
     return { days, bars };

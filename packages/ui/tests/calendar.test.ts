@@ -46,13 +46,29 @@ describe('days', () => {
     expect(dayOf(instant, 'Asia/Tokyo')).toBe('2026-12-23');
     expect(dayOf(new Date(instant), 'America/Los_Angeles')).toBe('2026-12-22');
     expect(dayOf('2026-12-22', 'America/Los_Angeles')).toBe('2026-12-22');
-    expect(dayOf('soon')).toBeUndefined();
+    expect(dayOf('2026-12-22 23:30:00+09:00', 'UTC')).toBe('2026-12-22');
+    expect(dayOf('2026-12-22T00:30', 'America/Los_Angeles')).toBe('2026-12-22'); // no zone named: the day it says
+    const local = new Date(2026, 11, 22, 23, 59);
+    expect([dayOf(local), dayOf(local.getTime())]).toEqual(['2026-12-22', '2026-12-22']);
+  });
+
+  it('dayOf gives no day for what is no date', () => {
+    for (const no of [null, undefined, '', 'soon', '5', 'item 12', '2026-02-30', '2026-04-31T10:00Z', '2026-12-22T99:99Z', NaN, new Date(NaN), new Date(-63_549_403_200_000), 9e15])
+      expect(dayOf(no as never, 'UTC'), String(no)).toBeUndefined();
+    expect(dayOf(new Date('0044-03-15T00:00Z'), 'UTC')).toBe('0044-03-15');
+  });
+
+  it('refuses a day outside the years it can write', () => {
+    expect(() => addDays('9999-12-31', 1)).toThrow(/0000 to 9999/);
+    expect(() => addMonths('9999-12', 1)).toThrow(/0000 to 9999/);
+    expect(monthGrid<Item>([], { month: '9999-11', today: TODAY }).weeks).toHaveLength(5);
   });
 
   it('labels come from Intl, on the right day', () => {
     expect(monthLabel('2026-12', 'en-US')).toBe('December 2026');
     expect(monthLabel('2026-12', 'fr-FR')).toBe('décembre 2026');
     expect(dayLabel('2026-12-24', 'en-US')).toBe('Thursday, December 24, 2026');
+    expect(monthLabel('2026-12', 'fa-IR-u-nu-latn')).toContain('2026'); // the grid's calendar, not the locale's
     expect(weekdayLabels('en-US')).toEqual(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']);
     expect(weekdayLabels('en-US', { weekStartsOn: 0, style: 'long' })[0]).toBe('Sunday');
   });
@@ -104,7 +120,8 @@ describe('monthGrid', () => {
       maxLanes: 2,
     });
     expect(bars(grid)[1]).toEqual(['a 0 1+2', 'b 1 1+2']);
-    expect(grid.weeks[1]!.days.map((d) => d.hidden.map((i) => i.id))).toEqual([[], ['c'], ['c', 'd'], [], [], [], []]);
+    expect(grid.weeks[1]!.days.map((d) => d.hidden.map((i) => i.item.id))).toEqual([[], ['c'], ['c', 'd'], [], [], [], []]);
+    expect(grid.weeks[1]!.days[1]!.hidden[0]).toMatchObject({ start: '2026-12-08', end: '2026-12-09', approximate: false });
   });
 
   it('no two bars overlap, and each day of each item is drawn or listed exactly once', () => {
@@ -118,7 +135,7 @@ describe('monthGrid', () => {
       const grid = monthGrid(items, { month: '2026-12', today: TODAY, maxLanes: random(5), weekStartsOn: random(7) as Weekday });
       for (const week of grid.weeks) {
         const cells = new Set<string>();
-        const shown = week.days.map((d) => d.hidden.map((i) => i.id));
+        const shown = week.days.map((d) => d.hidden.map((i) => i.item.id));
         for (const bar of week.bars)
           for (let c = bar.column; c < bar.column + bar.span; c++) {
             expect(cells.has(`${bar.lane}:${c}`)).toBe(false);
@@ -143,14 +160,18 @@ describe('monthGrid', () => {
     );
     const ids = (list: Item[]) => list.map((i) => i.id);
     expect(ids(grid.leftOut.undated)).toEqual(['none', 'null']);
-    expect(ids(grid.leftOut.long)).toEqual(['season']); // `far` is not in these weeks at all
+    expect(ids(grid.leftOut.long.map((l) => l.item))).toEqual(['season']); // `far` is not in these weeks at all
     expect(ids(grid.leftOut.invalid)).toEqual(['backwards', 'noDay', 'badEnd']);
-    expect(grid.weeks.flatMap((w) => w.bars)).toMatchObject([{ item: { id: 'guess' }, approximate: true }]);
+    expect(grid.weeks.flatMap((w) => w.bars)).toMatchObject([{ item: { id: 'guess' }, start: '2026-12-15', end: '2026-12-15', approximate: true }]);
   });
 
   it('reads the dates through datesOf, and refuses what is no month', () => {
     const grid = monthGrid([{ due: '2026-12-22T23:30:00Z' }], { month: '2026-12', today: TODAY, datesOf: (t) => ({ start: dayOf(t.due, 'Asia/Tokyo') }) });
     expect(grid.weeks[3]!.bars).toMatchObject([{ column: 2, span: 1 }]);
+    // @ts-expect-error items with no `start` of their own need `datesOf`
+    expect(monthGrid([{ from: '2026-12-01' }], { month: '2026-12' }).leftOut.undated).toHaveLength(1);
+    // @ts-expect-error nor is a `Date` a day
+    expect(monthGrid([{ start: new Date(0) }], { month: '2026-12' }).leftOut.invalid).toHaveLength(1);
     expect(() => monthGrid([], { month: '2026-13' })).toThrow(RangeError);
     expect(() => monthGrid([], { month: '2026-12', maxLanes: NaN })).toThrow(RangeError);
   });

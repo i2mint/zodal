@@ -72,12 +72,12 @@ const grid = monthGrid(events, {
 });
 monthLabel(grid.month, 'en-US');  // 'December 2026'
 weekdayLabels('en-US');           // ['Mon', 'Tue', ...]
-grid.weeks[0].bars;               // { item, lane, column, span, continuesBefore, continuesAfter, approximate }
-grid.weeks[0].days[2].hidden;     // the items behind that day's "+n" (more than maxLanes, 3 by default)
-grid.leftOut;                     // { undated, long, invalid }: say so beside the grid
+grid.weeks[0].bars;               // { item, start, end, approximate, lane, column, span, continuesBefore, continuesAfter }
+grid.weeks[0].days[2].hidden;     // { item, start, end, approximate } of each item behind that day's "+n" (more than maxLanes, 3 by default)
+grid.leftOut;                     // of all items, those `undated` or `invalid`; of these weeks', those too `long`: say so beside the grid
 ```
 
-For a timestamp or a `Date`, `dayOf(value, timeZone)` gives its day. Draw an `approximate` bar so that it differs by more than its colour.
+For a timestamp or a `Date`, `dayOf(value, timeZone)` gives its day, and `undefined` for what is no date (such an item is then `undated`; pass a text as it is to have it reported as `invalid`). Draw an `approximate` bar so that it differs by more than its colour.
 
 ## What's Inside
 

@@ -116,6 +116,8 @@ export type {
   Month,
   MonthGrid,
   MonthGridOptions,
+  MonthGridSettings,
+  PlacedItem,
   Weekday,
 } from './logic/calendar.js';
 
