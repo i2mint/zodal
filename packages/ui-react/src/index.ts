@@ -188,10 +188,19 @@ const INVALID = '[aria-invalid="true"]:not([aria-hidden="true"])';
 /** The wrapper `SchemaForm` puts around a field that has an error. */
 const INVALID_FIELD = '[data-field][data-invalid]';
 
+/** A radio button that is not checked stands for its group: the checked one of it, if any, which is the group's tab stop. */
+function checkedOf(control: HTMLElement): HTMLElement {
+  const { type, name, checked, form } = control as HTMLInputElement;
+  if (type !== 'radio' || checked || !name) return control;
+  const root = control.getRootNode() as Document | ShadowRoot;
+  const group = [...root.querySelectorAll<HTMLInputElement>('input[type="radio"]:checked:not(:disabled)')];
+  return group.find((radio) => radio.name === name && radio.form === form) ?? control;
+}
+
 /**
  * Move focus to the first invalid control under `root`, in page order: a control marked
- * `aria-invalid="true"`, or a control of a field drawn with an error (the marked one first). A
- * control that does not take focus (disabled, hidden) is passed over, and so is a field that
+ * `aria-invalid="true"`, or a control of a field drawn with an error (the marked one first); of a
+ * group of radio buttons, the checked one. A control that does not take focus (disabled, hidden) is passed over, and so is a field that
  * `skip` names. Returns the control focused, or `null`. `SchemaForm` calls it on a failed submit;
  * call it yourself when the form is not submitted as a `<form>` (a Save button in a toolbar).
  */
@@ -206,7 +215,7 @@ export function focusFirstInvalid(
       el === field
         ? [...el.querySelectorAll<HTMLElement>(INVALID), ...CONTROLS.flatMap((group) => [...el.querySelectorAll<HTMLElement>(group)])]
         : [el];
-    for (const control of controls) {
+    for (const control of controls.map(checkedOf)) {
       control.focus();
       const active = (control.getRootNode() as Document | ShadowRoot).activeElement;
       if (active === control || control.contains(active)) return control; // a composite may hand focus to a child
@@ -282,7 +291,8 @@ export interface SchemaFormProps<T extends Record<string, unknown>> {
  *
  * When the `<form>` (this one, or one around it) is submitted and ends with `errors`, focus moves
  * to the first invalid control ({@link focusFirstInvalid}). Errors that arrive later count for that
- * submit until something is typed in the form, so a check made while typing never takes the focus.
+ * submit until the user types, presses a key or the pointer, or the focus leaves the form, so neither
+ * a check made while typing nor a slow answer takes the focus from someone who went on.
  * Pass a new `errors` object when validation has run again; a host that validates asynchronously
  * clears `errors` when the submit starts, or a submit that passes still moves focus to an old error.
  */
@@ -353,21 +363,21 @@ export function SchemaForm<T extends Record<string, unknown>>({
 
 /** What the `SchemaForm`s of one `<form>` know together about its last submit. */
 interface SubmitFocus {
-  /** A submit ended, and nothing was typed since: errors that arrive are its own. */
+  /** A submit ended, and the user did nothing since: errors that arrive are its own. */
   awaiting: boolean;
-  /** Fields edited since `errors` last changed: their error may be an old one. */
-  edited: Set<string>;
+  /** What each `SchemaForm` the form has now knows: its errors, and its fields edited since those last changed (their error may be an old one). */
+  sections: Map<object, { errors: Errors; edited: Set<string> }>;
+  /** What had the focus at the submit (a button outside the form, say), and the button that submitted. */
+  from: Element | null;
+  submitter: Element | null;
   /** The control focused for this submit. */
   control: HTMLElement | null;
   /** The element that then had the focus: the control, or one inside it. */
   placed: Element | null;
-  /** The user pressed something since: a focus that moves is theirs. */
-  acted: boolean;
   /** The focus is being moved here, not by the user. */
   placing: boolean;
-  /** How many `SchemaForm`s the form has now. */
-  mounted: number;
 }
+type Errors = Partial<Record<string, string>> | undefined;
 const submitFocus = new WeakMap<Element, SubmitFocus>();
 
 /** The element that has the focus, looked for in the form's own root (a closed one too), then in the page and its open shadow roots. */
@@ -384,8 +394,10 @@ function isWithin(control: Element, node: Node | null): boolean {
 
 /** What a person does to move the focus. */
 const USER_ACTS = ['pointerdown', 'keydown'] as const;
+/** Keys that do nothing alone: the start of a switch to another window, for one. */
+const MODIFIERS = new Set(['Alt', 'AltGraph', 'CapsLock', 'Control', 'Fn', 'Meta', 'OS', 'Shift']);
 /** Did the control that was given the focus hand it to one inside it, rather than the user move it there? */
-const isHandedOn = ({ control, acted }: SubmitFocus, active: Element | null): boolean => !acted && !!control && isWithin(control, active);
+const isHandedOn = ({ control }: SubmitFocus, active: Element | null): boolean => !!control && isWithin(control, active);
 
 /**
  * Focus the first invalid control after a submit that ends with errors. The listener is on the
@@ -394,10 +406,10 @@ const isHandedOn = ({ control, acted }: SubmitFocus, active: Element | null): bo
  * At the submit, `errors` may still be the previous ones, and stay so while a host validates
  * asynchronously. So the decision waits until the event is over (a host that validates in its
  * handler has rendered by then), an error on a field edited since `errors` last changed is not
- * trusted, and when other `errors` arrive the choice is made again, unless the user moved the
- * focus meanwhile.
+ * trusted, and when other `errors` arrive the choice is made again, unless the user did something
+ * meanwhile (typed, pressed a key or the pointer), or the focus was moved, out of the form for one.
  */
-function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefined, as: string) {
+function useFocusOnFailedSubmit(errors: Errors, as: string) {
   const rootRef = useRef<HTMLElement>(null);
   const latest = useRef(errors);
 
@@ -405,8 +417,9 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
   const formOf = useCallback((): { form: HTMLElement; state: SubmitFocus } | undefined => {
     const form = rootRef.current?.closest('form');
     if (!form) return undefined;
-    const state = submitFocus.get(form) ?? { awaiting: false, edited: new Set<string>(), control: null, placed: null, acted: false, placing: false, mounted: 0 };
+    const state = submitFocus.get(form) ?? { awaiting: false, sections: new Map(), from: null, submitter: null, control: null, placed: null, placing: false };
     submitFocus.set(form, state);
+    if (!state.sections.has(rootRef)) state.sections.set(rootRef, { errors: latest.current, edited: new Set() });
     return { form, state };
   }, []);
 
@@ -419,17 +432,22 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
       state.awaiting = false; // the user moved on where no `focusin` is seen: inside a shadow root, into an iframe
       return;
     }
-    const isStale = (name: string): boolean => state.edited.has(name);
-    if (!Object.entries(latest.current ?? {}).some(([name, error]) => error && !isStale(name))) return;
+    if (active && active !== form.ownerDocument.body && active !== state.from && !isWithin(form, active)) {
+      state.awaiting = false; // the focus left the form since the submit: a dialog it opened has it
+      return;
+    }
+    const sections = [...state.sections.values()];
+    const isStale = (name: string): boolean => sections.some(({ edited }) => edited.has(name));
+    if (!sections.some((section) => Object.entries(section.errors ?? {}).some(([name, error]) => error && !isStale(name)))) return;
     // From the form, so that two sections of one form agree on which control is first.
     state.placing = true;
     const control = focusFirstInvalid(form, { skip: isStale });
-    if (control) [state.control, state.placed, state.acted] = [control, focused(form), false];
+    if (control) [state.control, state.placed] = [control, focused(form)];
     state.placing = false;
   }, [formOf]);
 
   useEffect(() => {
-    if (latest.current !== errors) formOf()?.state.edited.clear(); // not when a section mounts
+    if (latest.current !== errors) formOf()?.state.sections.set(rootRef, { errors, edited: new Set() }); // not when a section mounts
     latest.current = errors;
     tryFocus();
   }, [errors, formOf, tryFocus]);
@@ -438,8 +456,10 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
     const { form, state } = formOf() ?? {};
     if (!form || !state) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const onSubmit = (): void => {
+    const onSubmit = (event: Event): void => {
       state.control = state.placed = null;
+      state.from = focused(form);
+      state.submitter = (event as SubmitEvent).submitter ?? null;
       clearTimeout(timer);
       timer = setTimeout(() => {
         state.awaiting = true;
@@ -454,19 +474,22 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
       if (isHandedOn(state, active)) state.placed = active;
       else state.awaiting = false; // the user moved on
     };
-    const onAct = (): void => void (state.acted = true);
+    // So does pressing a key or the pointer: the user goes on. Not a key held down since the submit,
+    // nor a second click on the button that submitted.
+    const onAct = (event: Event): void => {
+      const { key, repeat } = event as KeyboardEvent;
+      if (repeat || MODIFIERS.has(key) || (state.submitter && isWithin(state.submitter, event.target as Node | null))) return;
+      state.awaiting = false;
+    };
     const doc = form.ownerDocument;
-    state.mounted++;
     doc.addEventListener('focusin', onFocus);
     for (const type of USER_ACTS) doc.addEventListener(type, onAct, true);
     form.addEventListener('submit', onSubmit);
     form.addEventListener('input', onInput);
     return () => {
       clearTimeout(timer);
-      if (--state.mounted === 0) {
-        state.awaiting = false; // what comes next is another form's
-        state.edited.clear();
-      }
+      state.sections.delete(rootRef);
+      if (state.sections.size === 0) state.awaiting = false; // what comes next is another form's
       doc.removeEventListener('focusin', onFocus);
       for (const type of USER_ACTS) doc.removeEventListener(type, onAct, true);
       form.removeEventListener('submit', onSubmit);
@@ -478,7 +501,7 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
     const state = formOf()?.state;
     if (!state) return;
     state.awaiting = false;
-    state.edited.add(name);
+    state.sections.get(rootRef)!.edited.add(name);
   };
   return { rootRef, onEdit };
 }

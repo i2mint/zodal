@@ -251,7 +251,7 @@ describe('SchemaForm', () => {
       type('count', '3');
       next = { count: 'Too small' };
       const done = submit();
-      button.focus();
+      field('size').focus();
       await done;
       expect(document.activeElement).toBe(field('count')); // nothing was placed yet: this submit's error
     });
@@ -452,6 +452,93 @@ describe('SchemaForm', () => {
           host.remove();
         }
       }
+    });
+
+    const press = (target: EventTarget, type: 'pointerdown' | 'keydown', init: KeyboardEventInit = {}) =>
+      target.dispatchEvent(type === 'keydown' ? new KeyboardEvent(type, { bubbles: true, composed: true, ...init }) : new Event(type, { bubbles: true, composed: true }));
+
+    it('a click or a key after the submit ends the wait; a held key, a modifier, another click on the submit button do not (#212)', async () => {
+      const cases: [string, (host: Awaited<ReturnType<typeof mountSlow>>) => void, boolean][] = [
+        ['a click elsewhere', () => press(document.body, 'pointerdown'), true],
+        ['a key', ({ field }) => press(field('name'), 'keydown', { key: 'Escape' }), true],
+        ['Enter held down', ({ field }) => press(field('name'), 'keydown', { key: 'Enter', repeat: true }), false],
+        ['switching windows', ({ field }) => press(field('name'), 'keydown', { key: 'Alt' }), false],
+      ];
+      for (const [what, act_, ends] of cases) {
+        const host = await mountSlow();
+        act_(host);
+        await host.answer({ count: 'Too small' });
+        expect(document.activeElement, what).toBe(host.field(ends ? 'name' : 'count'));
+        host.el.remove();
+      }
+      const { el, field, setErrors } = mountHost({ validate: () => ({}) });
+      const send = el.querySelector('form')!.appendChild(document.createElement('button'));
+      await act(async () => {
+        el.querySelector('form')!.dispatchEvent(new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: send }));
+        await new Promise((done) => setTimeout(done, 5));
+      });
+      press(send, 'pointerdown');
+      setErrors({ count: 'Too small' });
+      expect(document.activeElement).toBe(field('count'));
+    });
+
+    it('a late error takes no focus from what the submit opened outside the form; a button outside it may have submitted (#212)', async () => {
+      const outside = document.body.appendChild(document.createElement('button'));
+      const dialog = document.body.appendChild(document.createElement('input'));
+      for (const opens of [true, false]) {
+        const { submit, field, setErrors } = mountHost({ validate: () => ({}) });
+        outside.focus();
+        await submit();
+        if (opens) dialog.focus();
+        setErrors({ count: 'Too small' });
+        expect(document.activeElement).toBe(opens ? dialog : field('count'));
+      }
+      outside.remove();
+      dialog.remove();
+    });
+
+    it('a group of radio buttons gets the focus on the checked one (#212)', () => {
+      const el = document.body.appendChild(document.createElement('div'));
+      el.innerHTML = `<form><input type="radio" name="size" checked></form>
+        <form id="f"><div data-field="size" data-invalid="">${['s', 'm', 'l'].map((v) => `<input type="radio" name="size" value="${v}">`).join('')}</div></form>`;
+      const form = el.querySelector<HTMLElement>('#f')!;
+      const [s, m] = form.querySelectorAll('input');
+      expect(focusFirstInvalid(form)).toBe(s);
+      m!.checked = true;
+      expect(focusFirstInvalid(form)).toBe(m);
+      m!.disabled = true;
+      expect(focusFirstInvalid(form)).toBe(s);
+      el.remove();
+    });
+
+    it('two records shown one after the other beside a static section: an edit of the first says nothing about the second (#212)', async () => {
+      const same = { name: 'Required' };
+      const page = await mountRecord(document.body);
+      await page.render(['1', 'more'], same);
+      page.type('name');
+      await page.render(['2', 'more'], same);
+      await page.submit();
+      expect(document.activeElement).toBe(page.field('name'));
+      await page.unmount();
+    });
+
+    it('sections with errors of their own: when an old error of one clears after a new one of another came, the choice is made again (#212)', async () => {
+      const el = document.body.appendChild(document.createElement('div'));
+      const root = createRoot(el);
+      const render = (a: Errors, b: Errors) =>
+        act(async () => root.render(createElement('form', null, [[['name'], a], [['count'], b]].map(([fields, errors], key) => createElement(SchemaForm, { key, collection, value: {}, onChange: () => {}, registry: makeRegistry(), fallback: TextInput, fields: fields as string[], errors: errors as Errors })))));
+      const [oldA, newB] = [{ name: 'Required' }, { count: 'Too small' }];
+      await render(oldA, {});
+      await act(async () => {
+        el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((done) => setTimeout(done, 5));
+      });
+      await render(oldA, newB);
+      expect(document.activeElement).toBe(el.querySelector('[name="name"]'));
+      await render({}, newB);
+      expect(document.activeElement).toBe(el.querySelector('[name="count"]'));
+      await act(async () => root.unmount());
+      el.remove();
     });
 
     it('sections of one form know of each other\'s edits', async () => {
