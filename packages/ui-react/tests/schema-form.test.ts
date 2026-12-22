@@ -251,7 +251,7 @@ describe('SchemaForm', () => {
       type('count', '3');
       next = { count: 'Too small' };
       const done = submit();
-      field('size').focus();
+      field('name').focus();
       await done;
       expect(document.activeElement).toBe(field('count')); // nothing was placed yet: this submit's error
     });
@@ -462,6 +462,7 @@ describe('SchemaForm', () => {
         ['a click elsewhere', () => press(document.body, 'pointerdown'), true],
         ['a key', ({ field }) => press(field('name'), 'keydown', { key: 'Escape' }), true],
         ['Enter held down', ({ field }) => press(field('name'), 'keydown', { key: 'Enter', repeat: true }), false],
+        ['Tab on the submit button', ({ button }) => press(button, 'keydown', { key: 'Tab' }), true],
         ['switching windows', ({ field }) => press(field('name'), 'keydown', { key: 'Alt' }), false],
       ];
       for (const [what, act_, ends] of cases) {
@@ -480,6 +481,87 @@ describe('SchemaForm', () => {
       press(send, 'pointerdown');
       setErrors({ count: 'Too small' });
       expect(document.activeElement).toBe(field('count'));
+    });
+
+    it('a second click where the submit button was does not end the wait; a click or a Tab there later does (#212)', async () => {
+      const box = { left: 10, right: 90, top: 10, bottom: 30, width: 80, height: 20 } as DOMRect;
+      const at = (x: number) => new MouseEvent('pointerdown', { bubbles: true, clientX: x, clientY: 20 });
+      for (const [what, act_, ends] of [
+        ['a second click', () => document.body.dispatchEvent(at(50)), false],
+        ['a click beside it', () => document.body.dispatchEvent(at(150)), true],
+        ['a click there much later', () => { const e = at(50); Object.defineProperty(e, 'timeStamp', { value: e.timeStamp + 5000 }); document.body.dispatchEvent(e); }, true],
+        ['Tab on the button', (send: Element) => press(send, 'keydown', { key: 'Tab' }), true],
+        ['Enter on the button', (send: Element) => press(send, 'keydown', { key: 'Enter' }), false],
+      ] as [string, (send: Element) => void, boolean][]) {
+        const { el, field, setErrors } = mountHost({ validate: () => ({}) });
+        const send = el.querySelector('form')!.appendChild(document.createElement('button'));
+        send.getBoundingClientRect = () => box;
+        send.focus(); // submitted by a script: no `submitter`
+        await act(async () => {
+          el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+          await new Promise((done) => setTimeout(done, 5));
+        });
+        act_(send);
+        setErrors({ count: 'Too small' });
+        expect(document.activeElement, what).toBe(ends ? send : field('count'));
+        el.remove();
+      }
+    });
+
+    it('a key pressed before a slow host is done with the submit counts (#212)', async () => {
+      const { el, setErrors, button } = mountHost({ validate: () => ({}) });
+      button.focus();
+      await act(async () => {
+        el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((done) => setTimeout(done));
+      });
+      await act(async () => {
+        const e = new Event('submit', { bubbles: true, cancelable: true });
+        el.querySelector('form')!.dispatchEvent(e);
+        const key = new KeyboardEvent('keydown', { bubbles: true, key: 'Tab' });
+        Object.defineProperty(key, 'timeStamp', { value: e.timeStamp + 1 });
+        document.body.dispatchEvent(key);
+        await new Promise((done) => setTimeout(done, 5));
+      });
+      setErrors({ count: 'Too small' });
+      expect(document.activeElement).toBe(button);
+    });
+
+    it('the focus on an element around the form, or on a cover that gives it back, does not end the wait (#212)', async () => {
+      for (const around of [true, false]) {
+        const { el, submit, field, setErrors } = mountHost({ validate: () => ({}) });
+        const cover = around ? el : document.body.appendChild(document.createElement('div'));
+        cover.tabIndex = -1;
+        const done = submit();
+        cover.focus();
+        await done;
+        if (!around) cover.blur();
+        setErrors({ count: 'Too small' });
+        expect(document.activeElement, `around ${around}`).toBe(field('count'));
+        cover.remove();
+      }
+    });
+
+    it('two sections with fields of the same names keep their edits apart (#212)', async () => {
+      const el = document.body.appendChild(document.createElement('div'));
+      const root = createRoot(el);
+      const render = (b: Errors) =>
+        act(async () => root.render(createElement('form', null, ['billing', 'shipping'].map((key) => createElement(SchemaForm, { key, collection, value: {}, onChange: () => {}, registry: makeRegistry(), fields: ['name'], idPrefix: key, ...(key === 'shipping' ? { errors: b } : {}) })))));
+      const none = {};
+      await render(none);
+      const [billing, shipping] = el.querySelectorAll('input');
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(billing, 'x');
+        billing!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((done) => setTimeout(done, 5));
+      });
+      await render({ name: 'Required' });
+      expect(document.activeElement).toBe(shipping);
+      await act(async () => root.unmount());
+      el.remove();
     });
 
     it('a late error takes no focus from what the submit opened outside the form; a button outside it may have submitted (#212)', async () => {
@@ -506,6 +588,8 @@ describe('SchemaForm', () => {
       expect(focusFirstInvalid(form)).toBe(s);
       m!.checked = true;
       expect(focusFirstInvalid(form)).toBe(m);
+      m!.focus = () => {}; // hidden, say
+      expect(focusFirstInvalid(form)).toBe(s);
       m!.disabled = true;
       expect(focusFirstInvalid(form)).toBe(s);
       el.remove();
