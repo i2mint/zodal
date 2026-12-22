@@ -19,6 +19,8 @@
  * - `trashed` is the Trash itself as a provider: its `getList` lists only marked items, its delete
  *   purges. `trashView` is the matching system view (`deletedAt isNotNull`).
  * - `emptyTrash()` and `purgeExpired()` delete for real; retention is off unless `retentionDays`.
+ *   What a query finds is deleted for good only when the item itself has the mark: a store that skips
+ *   an operator it does not know also gives live items.
  *
  * The mark lives in the wrapped provider's own storage, as an ordinary field, so a server-side
  * adapter keeps it in its database. **Remove** (from a playlist, a tag) is membership, not this.
@@ -32,7 +34,7 @@ import { NotFound } from './not-found.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
 import { fetchByIds, getManyByField } from './by-ids.js';
-import { resolveSelectionIds } from './views.js';
+import { resolveSelectionIds, resolveSelectionItems } from './views.js';
 
 /** The default name of the deletion mark. */
 export const TRASH_FIELD = 'deletedAt';
@@ -72,7 +74,7 @@ export interface TrashProvider<T> extends DataProvider<T> {
   moveToTrash(target: readonly ItemId[] | Selection): Promise<ItemId[]>;
   /** Clear the mark: the items are live again. Returns the ids restored. A selection is resolved in the Trash. */
   restore(target: readonly ItemId[] | Selection): Promise<ItemId[]>;
-  /** Delete permanently (whether trashed or not). Returns the ids purged. A selection is resolved in the Trash. */
+  /** Delete permanently: ids that are named, trashed or not; of what a query finds, only what is in the Trash. Returns the ids purged. */
   purge(target: readonly ItemId[] | Selection): Promise<ItemId[]>;
   /** Delete everything in the Trash permanently; returns how many. */
   emptyTrash(): Promise<number>;
@@ -84,6 +86,12 @@ export interface TrashProvider<T> extends DataProvider<T> {
   readonly trashView: View;
   /** The deletion mark's field. */
   readonly trashField: string;
+}
+
+/** A provider's Trash, when it has one: for a wrapper to pass on, so that what is in it is not taken for missing. */
+export function trashOf<T>(provider: DataProvider<T>): Pick<TrashProvider<T>, 'trashed' | 'trashField'> | undefined {
+  const { trashed, trashField } = provider as Partial<TrashProvider<T>>;
+  return trashed && trashField !== undefined ? { trashed, trashField } : undefined;
 }
 
 const and = (a: FilterExpression | undefined, b: FilterExpression): FilterExpression => (a ? { and: [a, b] } : b);
@@ -120,10 +128,15 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
   const scoped = (filter: FilterExpression) => (params: GetListParams): Promise<GetListResult<T>> =>
     provider.getList({ ...params, filter: and(params.filter, filter) });
 
-  /** The ids of every item matching `filter`, walking the pages. */
-  async function idsWhere(filter: FilterExpression): Promise<ItemId[]> {
-    const { ids } = await resolveSelectionIds(provider, { kind: 'query', query: { filter } }, { idOf });
-    return ids;
+  /**
+   * The ids of the items a query finds in the Trash. One listed without the mark is read by itself: the
+   * store may not know `isNotNull`, and list live items too, or not list the mark.
+   */
+  async function idsInTrash(query: Extract<Selection, { kind: 'query' }>['query']): Promise<ItemId[]> {
+    const { items } = await resolveSelectionItems(trashed, { kind: 'query', query }, { idOf });
+    const isMarked = (item: T | undefined) => item !== undefined && markOf(item) != null;
+    const read = await fetchByIds(provider, items.filter((item) => !isMarked(item)).map(idOf), { concurrency });
+    return items.filter((item) => isMarked(item) || isMarked(read.get(idOf(item)))).map(idOf);
   }
 
   /** Resolve a target in a scope (live items, or the Trash). */
@@ -211,6 +224,13 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
       await getLive(id);
       return provider.update(id, data);
     },
+    // Restore gives an item back as it was: its content too.
+    setContent: provider.setContent
+      ? async (id, name, content, init) => {
+          await getLive(id);
+          return provider.setContent!(id, name, content, init);
+        }
+      : undefined,
     async updateMany(ids, data) {
       const live = await liveAmong(ids); // a trashed id is skipped, as a missing one
       return live.length ? provider.updateMany(live, data) : [];
@@ -264,11 +284,15 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     },
 
     async purge(target) {
-      return purgeIds(await idsOf(target, trashed));
+      const selection = Array.isArray(target) ? undefined : (target as Selection);
+      if (selection?.kind !== 'query') return purgeIds(await idsOf(target, trashed));
+      const ids = new Set([...(await idsInTrash(selection.query)), ...(selection.include ?? [])]);
+      for (const id of selection.exclude ?? []) ids.delete(id);
+      return purgeIds([...ids]);
     },
 
     async emptyTrash() {
-      return (await purgeIds(await idsWhere(dead))).length;
+      return (await purgeIds(await idsInTrash({}))).length;
     },
 
     async purgeExpired() {

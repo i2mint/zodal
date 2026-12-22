@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { selectMatching, resolveView, type FilterExpression } from '@zodal/core';
-import { createAuthAwareProvider, createBifurcatedProvider, createInMemoryProvider, withTrash, TRASH_FIELD } from '../src/index.js';
+import { createAuthAwareProvider, createBifurcatedProvider, createInMemoryProvider, createTieredProvider, mergeByUpdatedAt, withTrash, wrapProvider, TRASH_FIELD } from '../src/index.js';
 import { providerContract } from '../src/testing.js';
 import type { DataProvider, GetListParams } from '../src/data-provider.js';
 
@@ -317,5 +317,123 @@ describe('withTrash beside other wrappers', () => {
       expect(ids((await account.getList({})).data)).toEqual(['s2']);
       expect(ids((await account.trashed.getList({})).data)).toEqual(['s1']);
     }
+  });
+});
+
+describe('withTrash: what is deleted for good (#243)', () => {
+  /** A store that skips the operator the Trash is asked with, as an adapter that does not know it may. */
+  const skipping = () => {
+    const base = createInMemoryProvider<Song>(seed());
+    const songs = withTrash<Song>({
+      ...base,
+      getList: (params) => {
+        const { filter } = params as { filter?: any };
+        const isTrashQuery = JSON.stringify(filter ?? '').includes('isNotNull');
+        return base.getList({ ...params, filter: isTrashQuery ? filter.and?.[0] : filter });
+      },
+    });
+    return { base, songs };
+  };
+
+  it('emptyTrash and a purge of all that matches leave live items, also when the store lists them in the Trash', async () => {
+    const emptied = skipping();
+    await emptied.songs.deleteMany(['s1', 's2']);
+    expect(await emptied.songs.emptyTrash()).toBe(2);
+    expect(ids((await emptied.base.getList({})).data)).toEqual(['s3', 's4']);
+
+    const purged = skipping();
+    await purged.songs.deleteMany(['s1', 's2']);
+    expect(await purged.songs.purge(selectMatching(jazz))).toEqual(['s1']);
+    expect(ids((await purged.base.getList({})).data)).toEqual(['s2', 's3', 's4']);
+  });
+
+  it('a store that lists its rows without the mark can be emptied', async () => {
+    const base = createInMemoryProvider<Song>(seed());
+    const songs = withTrash<Song>({
+      ...base,
+      getList: async (params) => {
+        const { data, total } = await base.getList(params);
+        return { data: data.map(({ deletedAt: _, ...row }) => row as Song), total };
+      },
+    });
+    await songs.deleteMany(['s1', 's2']);
+    expect(await songs.emptyTrash()).toBe(2);
+    expect(ids((await base.getList({})).data)).toEqual(['s3', 's4']);
+  });
+
+  it('a purge takes named ids as they are, beside a query and without the ones it leaves out', async () => {
+    const { base, songs } = make();
+    await songs.deleteMany(['s1', 's3']);
+    expect(ids((await songs.purge({ ...selectMatching(jazz), include: ['s2'], exclude: ['s3'] })).map((id) => ({ id })))).toEqual(['s1', 's2']);
+    expect(ids((await base.getList({})).data)).toEqual(['s3', 's4']);
+  });
+
+  it('content is not written to an item in the Trash: Restore gives it back as it was', async () => {
+    type Doc = { id: string; body?: unknown };
+    const docs = withTrash(createBifurcatedProvider<Doc>({ metadataProvider: createInMemoryProvider<any>([]), contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] }));
+    await docs.create({ id: '1', body: 'old' });
+    await docs.delete('1');
+    await expect(docs.setContent!('1', 'body', 'new')).rejects.toThrow(/Trash/);
+    await docs.restore(['1']);
+    expect(await docs.getContent!('1', 'body')).toBe('old');
+    await docs.setContent!('1', 'body', 'new');
+    expect(await docs.getContent!('1', 'body')).toBe('new');
+    expect(withTrash(createInMemoryProvider<Doc>([])).setContent).toBeUndefined();
+  });
+});
+
+describe('the Trash and the sign-in merge, through wrappers (#243)', () => {
+  const newer = (more: Partial<Song> = {}) => [{ ...seed()[0]!, title: 'Edited', updatedAt: '2030-01-01', ...more } as Song, seed()[1]!];
+  const same = { decode: (x: Song) => x, encode: (x: Song) => x };
+  /** Sign in with these device records; what the merge failed with. */
+  const signIn = async (provider: DataProvider<Song>, local: Song[]) => {
+    const errors: unknown[] = [];
+    await createAuthAwareProvider<Song>({ local: createInMemoryProvider<Song>(local), remote: () => ({ key: 'alice', provider }), onMergeError: (e) => errors.push(e) }).refresh();
+    return errors;
+  };
+  const wrappers: [string, (account: DataProvider<Song>) => DataProvider<Song>][] = [
+    ['wrapProvider', (account) => wrapProvider(account, same)],
+    ['a codec that drops the mark', (account) => wrapProvider<Song, Song>(account, { ...same, decode: ({ deletedAt: _, ...x }) => x as Song })],
+    ['createTieredProvider', (account) => createTieredProvider<Song>({ hot: createInMemoryProvider<Song>([]), cold: account })],
+    ['both', (account) => createTieredProvider<Song>({ hot: createInMemoryProvider<Song>([]), cold: wrapProvider(account, same) })],
+  ];
+
+  it.each(wrappers)('%s: a trashed item stays in the Trash, and the others merge', async (_name, wrap) => {
+    for (const canUpsert of [true, false]) {
+      const base = createInMemoryProvider<Song>(seed().slice(0, 1));
+      const account = withTrash<Song>(canUpsert ? base : { ...base, upsert: undefined });
+      await account.delete('s1');
+      expect(await signIn(wrap(account), newer())).toEqual([]);
+      expect(await base.getOne('s1')).toMatchObject({ title: 'Alpha', deletedAt: expect.any(String) });
+      expect(ids((await account.getList({})).data)).toEqual(['s2']);
+    }
+  });
+
+  it('an account that says it has a Trash and does not show it is given no record that may be in there', async () => {
+    const base = createInMemoryProvider<Song>(seed().slice(0, 1));
+    const { trashed: _, ...hidden } = withTrash<Song>(base);
+    await hidden.delete('s1');
+    expect(await signIn(hidden, newer())).toMatchObject([{ message: expect.stringContaining('a Trash it does not show') }]);
+    expect((await base.getList({})).total).toBe(1);
+    expect((await base.getOne('s1')).deletedAt).toBeTruthy();
+    await hidden.restore(['s1']);
+    expect(await signIn(hidden, newer().slice(0, 1))).toEqual([]); // every record is in its list
+    expect((await base.getOne('s1')).title).toBe('Edited');
+  });
+
+  it('withTrash around the auth-aware provider: a newer copy without the mark does not take the item out of the Trash', async () => {
+    const base = createInMemoryProvider<Song>(seed().slice(0, 1));
+    await withTrash(base).delete('s1');
+    const songs = (local: Song[]) => withTrash(createAuthAwareProvider<Song>({ local: createInMemoryProvider<Song>(local), remote: () => ({ key: 'alice', provider: base }) }));
+    expect(ids((await songs(newer()).getList({})).data)).toEqual(['s2']);
+    expect((await base.getOne('s1')).deletedAt).toBeTruthy();
+    // One restored on the device, later, has the field: the newest says which it is.
+    expect(ids((await songs(newer({ deletedAt: null })).getList({})).data)).toEqual(['s1', 's2']);
+  });
+
+  it('the mark may have another name', async () => {
+    const account = createInMemoryProvider<any>([{ id: 's1', gone: 'yes', updatedAt: 1 }]);
+    const merge = mergeByUpdatedAt<any>({ trashField: 'gone' });
+    expect(await merge([{ id: 's1', updatedAt: 2 }], account)).toEqual({ written: [], kept: ['s1'] });
   });
 });

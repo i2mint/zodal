@@ -27,6 +27,7 @@ import type { DataProvider, GetListParams, GetListResult, DataChangeEvent } from
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
 import { createInMemoryProvider } from './in-memory.js';
+import { trashOf } from './trash.js';
 
 /** What the tier knows about one cached item. Policies may add their own fields. */
 export interface ResidencyRecord {
@@ -471,5 +472,6 @@ export function createTieredProvider<T extends Record<string, any>>(
   if (cold.setContent) tier.setContent = cold.setContent.bind(cold);
   if (cold.getUrl) tier.getUrl = cold.getUrl.bind(cold);
   if (cold.headContent) tier.headContent = cold.headContent.bind(cold);
-  return tier;
+  // The Trash is the cold tier's (`withTrash`): what is in it is not cached. A sign-in merge must see it.
+  return Object.assign(tier, trashOf(cold));
 }

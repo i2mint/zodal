@@ -27,7 +27,7 @@
  * the auth state changes so listeners and `subscribe` follow at once.
  */
 
-import type { TrashProvider } from './trash.js';
+import { TRASH_FIELD, trashOf } from './trash.js';
 import { isNotFound } from './not-found.js';
 import type { ContentRef } from '@zodal/core';
 import type { ContentWriteInit, DataProvider, DataChangeEvent, GetListParams, GetListResult } from './data-provider.js';
@@ -85,6 +85,11 @@ export interface AuthAwareProviderOptions<T> {
   idField?: string;
   /** Field the default merge compares. Default: 'updatedAt'. The local provider must stamp it on every edit. */
   updatedAtField?: string;
+  /**
+   * The mark of an item in a Trash that is not the account's own provider (`withTrash` around this one). Default:
+   * {@link TRASH_FIELD}. An item with the mark in the account keeps it, unless the device's newer copy has the field too.
+   */
+  trashField?: string;
   /** Reads `updatedAtField` as milliseconds. Default: Date, ISO string, or a number of milliseconds. */
   timeOf?: (value: unknown) => number;
   /** An offline cache for an account (opt-in): the account is read through `createTieredProvider` over it. */
@@ -134,32 +139,46 @@ async function listAll<T>(provider: DataProvider<T>): Promise<T[]> {
  * The default merge: a record the account lacks is added; a record both have is
  * overwritten with the device's only when its `updatedAt` is strictly newer (never, with
  * `appendOnly`). One in the account's Trash (`withTrash`) is kept there, also when
- * the device's copy is newer: that edit stays on the device. Reads the account's whole
- * collection, page by page.
+ * the device's copy is newer: that edit stays on the device. So is one whose mark
+ * (`trashField`) the device's copy does not have. An account that says it has a Trash but
+ * does not show it (`softDelete` without `trashed`) is refused a record it does not list: that
+ * may be in there. Reads the account's whole collection, page by page.
  */
 export function mergeByUpdatedAt<T extends Record<string, any>>({
   idField = 'id',
   updatedAtField = 'updatedAt',
   appendOnly = false,
   timeOf = defaultTimeOf,
-}: { idField?: string; updatedAtField?: string; appendOnly?: boolean; timeOf?: (value: unknown) => number } = {}): MergeUp<T> {
+  trashField = TRASH_FIELD,
+}: { idField?: string; updatedAtField?: string; appendOnly?: boolean; timeOf?: (value: unknown) => number; trashField?: string } = {}): MergeUp<T> {
   return async (records, remote) => {
     const result: MergeResult = { written: [], kept: [] };
     if (records.length === 0) return result;
     const remoteById = new Map((await listAll(remote)).map((item) => [String(item[idField]), item]));
     // An item in the account's Trash (`withTrash`) was deleted there: it stays there, and can be restored.
     // A store that skips an operator it does not know lists live items there: they have no mark, and are in the main list.
-    const { trashed, trashField } = remote as Partial<TrashProvider<T>>;
+    const trash = trashOf(remote);
     const inTrash = new Set(
-      (trashed && trashField ? await listAll(trashed) : [])
-        .filter((item) => item[trashField!] != null || !remoteById.has(String(item[idField])))
+      (trash ? await listAll(trash.trashed) : [])
+        .filter((item) => item[trash!.trashField] != null || !remoteById.has(String(item[idField])))
         .map((item) => String(item[idField])),
     );
+    if (!trash && hidesTrash(remote)) {
+      const unlisted = records.filter((item) => !remoteById.has(String(item[idField]))).length;
+      if (unlisted) {
+        throw new Error(
+          `mergeByUpdatedAt: the account has a Trash it does not show (softDelete, without \`trashed\`), and ${unlisted} record(s) of the device are not in its list: ` +
+            'they may be in the Trash. Pass `trashed` and `trashField` on through the wrapper around withTrash, or give a merge of your own.',
+        );
+      }
+    }
     for (const item of records) {
       const id = String(item[idField]);
       const existing = remoteById.get(id);
+      const isMarked = existing?.[trashField] != null && !(trashField in item);
       const write =
         !inTrash.has(id) &&
+        !isMarked &&
         (existing === undefined || (!appendOnly && timeOf(item[updatedAtField]) > timeOf(existing[updatedAtField])));
       if (!write) {
         result.kept.push(id);
@@ -172,6 +191,15 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
     }
     return result;
   };
+}
+
+/** Whether a provider says it moves deleted items to a Trash. */
+function hidesTrash(provider: DataProvider<any>): boolean {
+  try {
+    return provider.getCapabilities?.()?.softDelete === true;
+  } catch {
+    return false; // it does not say
+  }
 }
 
 /**
@@ -194,11 +222,12 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
     updatedAtField = 'updatedAt',
     appendOnly = false,
     timeOf = defaultTimeOf,
+    trashField = TRASH_FIELD,
     cache,
     tier = {},
     onMergeError = (error: unknown) => console.warn('zodal auth-aware provider: merge failed', error),
   } = options;
-  const merge = options.merge ?? mergeByUpdatedAt<T>({ idField, updatedAtField, appendOnly, timeOf });
+  const merge = options.merge ?? mergeByUpdatedAt<T>({ idField, updatedAtField, appendOnly, timeOf, trashField });
   const mergeState = options.mergeState ?? createInMemoryProvider<MergeStateRecord>([]);
 
   const anonymousKeys = new WeakMap<DataProvider<T>, string>();

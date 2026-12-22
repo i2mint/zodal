@@ -106,6 +106,7 @@ const hasTrash = provider.getCapabilities?.().softDelete === true;
 - **Without one** (a plain provider, or a backend that cannot keep a mark), delete is final, so confirm first and say how many.
 - **Delete permanently and Empty Trash** (`purge`, `emptyTrash`) always confirm, trash or not: nothing takes them back.
 - `withTrash` over a provider reports `softDelete: true`; its `trashed` sub-provider reports `false`, because deleting there purges.
+- A wrapper around `withTrash` must pass `trashed` and `trashField` on, as `wrapProvider` and `createTieredProvider` do: the sign-in merge of `createAuthAwareProvider` keeps what is in the Trash there, and refuses an account that reports `softDelete` without them when a record of the device is not in its list.
 
 ## The two defaults
 
