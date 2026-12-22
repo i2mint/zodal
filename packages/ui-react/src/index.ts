@@ -177,7 +177,7 @@ export function SchemaField<V = unknown>({
 
 /** What to focus in a field that marks no control, best first; last, what only a script can focus. */
 const CONTROLS = [
-  ':is(input, select, textarea, [tabindex]):not([aria-hidden="true"], [tabindex="-1"])',
+  ':is(input, select, textarea, [tabindex]:not(button, [contenteditable])):not([aria-hidden="true"], [tabindex="-1"])',
   '[contenteditable]:not([contenteditable="false"], [aria-hidden="true"])',
   'button:not([aria-hidden="true"], [tabindex="-1"])',
   '[tabindex="-1"]:not([aria-hidden="true"])',
@@ -390,6 +390,11 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
   const tryFocus = useCallback((): void => {
     const { form, state } = formOf() ?? {};
     if (!form || !state?.awaiting) return;
+    const active = (form.getRootNode() as Document | ShadowRoot).activeElement;
+    if (state.placed && active && active !== form.ownerDocument.body && !state.placed.contains(active)) {
+      state.awaiting = false; // the user moved on where no `focusin` is seen: inside a shadow root, into an iframe
+      return;
+    }
     const isStale = (name: string): boolean => state.edited.has(name);
     if (!Object.entries(latest.current ?? {}).some(([name, error]) => error && !isStale(name))) return;
     // From the form, so that two sections of one form agree on which control is first.
@@ -428,7 +433,10 @@ function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefi
     form.addEventListener('input', onInput);
     return () => {
       clearTimeout(timer);
-      if (--state.mounted === 0) state.awaiting = false; // what comes next is another form's
+      if (--state.mounted === 0) {
+        state.awaiting = false; // what comes next is another form's
+        state.edited.clear();
+      }
       doc.removeEventListener('focusin', onFocus);
       form.removeEventListener('submit', onSubmit);
       form.removeEventListener('input', onInput);

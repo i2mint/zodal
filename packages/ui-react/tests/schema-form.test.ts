@@ -313,6 +313,84 @@ describe('SchemaForm', () => {
       el.remove();
     });
 
+    /** A host whose record and sections change by props, rendered under `parent`; its form is the host's. */
+    async function mountRecord(parent: Element | ShadowRoot) {
+      const el = document.createElement('div');
+      parent.append(el);
+      const root = createRoot(el);
+      const Host = ({ keys, errors }: { keys: string[]; errors: Errors }) =>
+        createElement('form', null, keys.map((key) => createElement(SchemaForm, { key, collection, value: {}, onChange: () => {}, registry: makeRegistry(), fallback: TextInput, fields: key === 'more' ? ['size'] : ['name', 'count'], errors })));
+      const field = (name: string) => el.querySelector<HTMLInputElement>(`[name="${name}"]`)!;
+      return {
+        field,
+        render: (keys: string[], errors: Errors = {}) => act(async () => root.render(createElement(Host, { keys, errors }))),
+        submit: () =>
+          act(async () => {
+            el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+            await new Promise((done) => setTimeout(done, 5));
+          }),
+        type: (name: string) =>
+          act(() => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field(name), 'x');
+            field(name).dispatchEvent(new Event('input', { bubbles: true }));
+          }),
+        unmount: async () => {
+          await act(async () => root.unmount());
+          el.remove();
+        },
+      };
+    }
+
+    it('edits of one record say nothing about the next; those of a form that gains or loses a section stay known', async () => {
+      const next = await mountRecord(document.body);
+      const same: Errors = { name: 'Required' };
+      await next.render(['1'], same);
+      next.type('name');
+      await next.render(['2'], same);
+      await next.submit();
+      expect(document.activeElement).toBe(next.field('name'));
+      await next.unmount();
+
+      const grows = await mountRecord(document.body);
+      await grows.render(['1'], same);
+      grows.type('name');
+      await grows.render(['1', 'more'], same); // a section mounts: `name` still shows its old error
+      await grows.submit();
+      expect(document.activeElement).toBe(document.body);
+      await grows.render(['1'], same); // and one goes, with the wait still on
+      await grows.render(['1'], { count: 'Too small' });
+      expect(document.activeElement).toBe(grows.field('count'));
+      await grows.unmount();
+    });
+
+    it('a user who moved where the document hears no focusin keeps the focus: a shadow root, an iframe', async () => {
+      const host = document.createElement('div');
+      document.body.append(host);
+      const shadow = host.attachShadow({ mode: 'open' });
+      const inside = await mountRecord(shadow);
+      await inside.render(['1', 'more'], {});
+      await inside.submit();
+      await inside.render(['1', 'more'], { name: 'Required' });
+      expect(shadow.activeElement).toBe(inside.field('name'));
+      inside.field('size').focus();
+      await inside.render(['1', 'more'], { count: 'Too small' });
+      expect(shadow.activeElement).toBe(inside.field('size'));
+      await inside.unmount();
+      host.remove();
+
+      const deaf = (e: Event) => e.stopImmediatePropagation();
+      const page = await mountRecord(document.body);
+      await page.render(['1', 'more'], {});
+      await page.submit();
+      await page.render(['1', 'more'], { name: 'Required' });
+      window.addEventListener('focusin', deaf, true); // as for an iframe, which only becomes the active element
+      page.field('size').focus();
+      await page.render(['1', 'more'], { count: 'Too small' });
+      window.removeEventListener('focusin', deaf, true);
+      expect(document.activeElement).toBe(page.field('size'));
+      await page.unmount();
+    });
+
     it('sections of one form know of each other\'s edits', async () => {
       let next: Errors = { name: 'Required' };
       const seen: (string | null)[] = [];
@@ -346,6 +424,14 @@ describe('SchemaForm', () => {
         expect(document.activeElement).toBe(button);
       }
       expect(field('name')).not.toBeNull();
+    });
+
+    it('a button that is a tab stop comes after an editor', () => {
+      const el = document.createElement('div');
+      el.innerHTML = '<div data-field="a" data-invalid="true"><button tabindex="0"></button><div contenteditable="true" tabindex="0"></div></div>';
+      document.body.append(el);
+      expect(focusFirstInvalid(el)).toBe(el.querySelector('[contenteditable]'));
+      el.remove();
     });
 
     it('goes in page order, prefers the marked control of a field, and passes over what cannot take focus', () => {
