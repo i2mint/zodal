@@ -771,3 +771,44 @@ describe('BifurcatedProvider — a failure of the content store is never passed 
     }
   });
 });
+
+describe('a delete the metadata store refuses', () => {
+  it('says that the content is gone, with the status of the refusal; a missing item stays NotFound', async () => {
+    const metadataProvider = createInMemoryProvider<any>([{ id: '1', title: 'A' }]);
+    const contentProvider = createInMemoryProvider<any>([{ id: '1', body: 'text' }]);
+    const docs = createBifurcatedProvider<any>({ metadataProvider, contentProvider, contentFields: ['body'] });
+    await expect(docs.delete('nope')).rejects.toMatchObject({ name: 'NotFound' });
+    metadataProvider.delete = async () => { throw Object.assign(new Error('forbidden'), { status: 403 }); };
+    await expect(docs.delete('1')).rejects.toMatchObject({ message: 'Item 1 was not deleted, but any content it had was: forbidden', status: 403 });
+  });
+
+  it('is not begun when the metadata store keeps its items: a Trash that came with a sign-in, a read-only store', async () => {
+    const make = () => ({
+      metadataProvider: createInMemoryProvider<any>([{ id: '1', title: 'A' }]),
+      contentProvider: createInMemoryProvider<any>([{ id: '1', body: 'text' }]),
+      contentFields: ['body'],
+    });
+    for (const [change, says] of [[{ softDelete: true }, /Put the Trash outside/], [{ canDelete: false }, /content is kept/]] as const) {
+      const parts = make();
+      const { getCapabilities } = parts.metadataProvider;
+      const docs = createBifurcatedProvider<any>(parts);
+      parts.metadataProvider.getCapabilities = () => ({ ...getCapabilities!(), ...change });
+      await expect(docs.delete('1')).rejects.toThrow(says);
+      await expect(docs.deleteMany(['1'])).rejects.toThrow(says);
+      expect(await docs.getContent!('1', 'body')).toBe('text');
+    }
+  });
+
+  it('a metadata store that cannot say yet what it does can be wrapped, and deletes once it can say', async () => {
+    const metadataProvider = createInMemoryProvider<any>([{ id: '1', title: 'A' }]);
+    const contentProvider = createInMemoryProvider<any>([{ id: '1', body: 'text' }]);
+    const { getCapabilities } = metadataProvider;
+    metadataProvider.getCapabilities = () => { throw new Error('not connected'); };
+    const docs = createBifurcatedProvider<any>({ metadataProvider, contentProvider, contentFields: ['body'] });
+    await expect(docs.delete('1')).rejects.toThrow('not connected');
+    expect(await docs.getContent!('1', 'body')).toBe('text');
+    metadataProvider.getCapabilities = getCapabilities;
+    await docs.delete('1');
+    expect((await metadataProvider.getList({})).total).toBe(0);
+  });
+});

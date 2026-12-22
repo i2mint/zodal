@@ -130,6 +130,29 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     toContentRef = defaultContentRef,
   } = options;
 
+  /**
+   * Refuse to delete content for good beside a metadata store that keeps its items: one with a Trash,
+   * or one that deletes nothing. Asked when the provider is made, to say so early, and at each
+   * delete, since the answer may change (a sign-in).
+   */
+  function checkDeletes(when: 'made' | 'delete'): void {
+    let caps: ProviderCapabilities | undefined;
+    try {
+      caps = metadataProvider.getCapabilities?.();
+    } catch (error) {
+      if (when === 'made') return; // it cannot say yet (not connected): the first delete asks again
+      throw error; // unknown is not a yes: the content would be gone if the item then stays
+    }
+    if (caps?.softDelete) {
+      throw new Error(
+        'createBifurcatedProvider: the metadata provider moves deleted items to a Trash, but their content would be deleted for good. ' +
+          'Put the Trash outside: withTrash(createBifurcatedProvider({ ... })).',
+      );
+    }
+    if (when === 'delete' && caps?.canDelete === false) throw new Error('The metadata provider deletes no items, so their content is kept too.');
+  }
+  checkDeletes('made');
+
   const contentSet = new Set(contentFields);
 
   // Async because `toContentRef` may be (it must be, to pre-sign a URL).
@@ -229,11 +252,11 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     return new Error(`Item ${id} was not created: ${reason}. What was already written could not be deleted again: ${left.join(' and ')}.`, { cause });
   }
 
-  /** The error of an update whose metadata is written and whose content is not. It keeps the `status` and `code` of its cause. */
-  function halfUpdated(id: string, fields: string[], cause: unknown): Error {
+  /** The error of a write that was done in part: `message` says what, then why. It keeps the `status` and `code` of its cause. */
+  function halfDone(message: string, cause: unknown): Error {
     const { status, code } = (cause ?? {}) as { status?: unknown; code?: unknown };
     const reason = cause instanceof Error ? cause.message : String(cause);
-    return Object.assign(new Error(`Item ${id}: the content (${fields.join(', ')}) was not updated, the other fields were: ${reason}`, { cause }), {
+    return Object.assign(new Error(`${message}: ${reason}`, { cause }), {
       ...(status === undefined ? {} : { status }),
       ...(code === undefined ? {} : { code }),
     });
@@ -308,7 +331,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
         try {
           await writeContent(id, content);
         } catch (err) {
-          throw changesMetadata ? halfUpdated(id, Object.keys(content), err) : err;
+          throw changesMetadata ? halfDone(`Item ${id}: the content (${Object.keys(content).join(', ')}) was not updated, the other fields were`, err) : err;
         }
       }
       return item as T;
@@ -323,10 +346,15 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     },
 
     async delete(id: string): Promise<void> {
+      checkDeletes('delete');
       // Content first: when that fails the item stays, so the delete can be repeated. Content left
       // behind would go to a later item with this id.
       await deleteContent(id);
-      await metadataProvider.delete(id);
+      try {
+        await metadataProvider.delete(id);
+      } catch (err) {
+        throw isNotFound(err) ? err : halfDone(`Item ${id} was not deleted, but any content it had was`, err);
+      }
     },
 
     async deleteMany(ids: string[]): Promise<void> {

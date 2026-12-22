@@ -9,7 +9,8 @@
  *
  * The wrapper is a `DataProvider` (built by spreading the wrapped provider, so its optional
  * methods carry over; like every zodal provider, the wrapped one is a plain object, not a class
- * instance), so it composes with every other wrapper and renderer):
+ * instance), so it composes with other wrappers and renderers. Over `createBifurcatedProvider` it goes on the
+ * outside: inside, a delete would leave the item in the Trash without its content, so it is refused):
  *
  * - `delete` / `deleteMany` set the mark; `getList` leaves marked items out and `getOne` rejects
  *   them, as after a hard delete (the DataProvider contract holds); `trashed.getOne` finds them.
@@ -245,9 +246,13 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     },
 
     async moveToTrash(target) {
-      // A selection resolves among live items already; explicit ids are checked.
+      // What a query finds is live already; ids that were named (a list, a selection of ids, the
+      // additions to a query) are checked.
       const ids = await idsOf(target, wrapped);
-      const liveIds = Array.isArray(target) ? await liveAmong(ids) : ids;
+      const selection = Array.isArray(target) ? undefined : (target as Selection);
+      const named = new Set(selection?.kind === 'query' ? (selection.include ?? []) : ids);
+      const live = new Set(await liveAmong(ids.filter((id) => named.has(id))));
+      const liveIds = ids.filter((id) => !named.has(id) || live.has(id));
       if (liveIds.length) await provider.updateMany(liveIds, mark(stamp()));
       return liveIds;
     },

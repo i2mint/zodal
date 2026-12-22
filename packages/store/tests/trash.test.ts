@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { selectMatching, resolveView, type FilterExpression } from '@zodal/core';
-import { createInMemoryProvider, withTrash, TRASH_FIELD } from '../src/index.js';
+import { createAuthAwareProvider, createBifurcatedProvider, createInMemoryProvider, withTrash, TRASH_FIELD } from '../src/index.js';
 import { providerContract } from '../src/testing.js';
 import type { DataProvider, GetListParams } from '../src/data-provider.js';
 
@@ -241,5 +241,81 @@ describe('withTrash: reading many ids (#183)', () => {
     expect(await withTrash(elsewhere.store).moveToTrash(['s1', 's2'])).toEqual(['s1', 's2']);
     const offline = { ...store, getOne: async () => { throw new Error('offline'); } } as DataProvider<Song>;
     await expect(withTrash(offline).deleteMany(['s1', 's2'])).rejects.toThrow('offline');
+  });
+});
+
+describe('withTrash beside other wrappers', () => {
+  it('ids named by a selection are checked as a list of ids is: a trashed one keeps its mark', async () => {
+    const targets = [
+      ['s1', 's2', 'nope'],
+      { kind: 'ids' as const, ids: ['s1', 's2', 'nope'] },
+      { kind: 'query' as const, query: { filter: { field: 'title', operator: 'eq' as const, value: 'Beta' } }, include: ['s1', 'nope'] },
+    ];
+    for (const target of targets) {
+      const { base, songs } = make();
+      await songs.delete('s1');
+      const { deletedAt } = await base.getOne('s1');
+      expect(await songs.moveToTrash(target)).toEqual(['s2']);
+      expect((await base.getOne('s1')).deletedAt).toBe(deletedAt);
+    }
+  });
+
+  it('goes outside a bifurcated provider, which refuses it inside and says so', async () => {
+    type Doc = { id: string; title: string; body?: unknown; deletedAt?: string | null };
+    const parts = () => ({ contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] });
+    expect(() => createBifurcatedProvider<Doc>({ metadataProvider: withTrash(createInMemoryProvider<any>([])), ...parts() })).toThrow(/withTrash\(createBifurcatedProvider/);
+    const docs = withTrash(createBifurcatedProvider<Doc>({ metadataProvider: createInMemoryProvider<any>([]), ...parts() }));
+    await docs.create({ id: '1', title: 'A', body: 'text' });
+    await docs.delete('1');
+    await docs.restore(['1']);
+    expect(await docs.getContent!('1', 'body')).toBe('text');
+  });
+
+  it('a newer edit from the device reaches a live item, also when the store cannot filter on the mark', async () => {
+    const base = createInMemoryProvider<Song>(seed().slice(0, 1));
+    const ignoresFilters = { ...base, getList: (params: Parameters<typeof base.getList>[0]) => base.getList({ ...params, filter: undefined }) };
+    const songs = createAuthAwareProvider<Song>({
+      local: createInMemoryProvider<Song>([{ ...seed()[0]!, title: 'Edited', updatedAt: '2030-01-01' } as Song]),
+      remote: () => ({ key: 'alice', provider: withTrash<Song>(ignoresFilters) }),
+    });
+    await songs.refresh();
+    expect((await base.getOne('s1')).title).toBe('Edited');
+  });
+
+  it('a trashed item stays in the Trash when the account lists its rows without the mark', async () => {
+    const base = createInMemoryProvider<Song>(seed().slice(0, 1));
+    const account = withTrash<Song>({
+      ...base,
+      getList: async (params) => {
+        const { data, total } = await base.getList(params);
+        return { data: data.map(({ deletedAt: _, ...row }) => row as Song), total };
+      },
+    });
+    await account.delete('s1');
+    const songs = createAuthAwareProvider<Song>({
+      local: createInMemoryProvider<Song>([{ ...seed()[0]!, title: 'Edited', updatedAt: '2030-01-01' } as Song]),
+      remote: () => ({ key: 'alice', provider: account }),
+    });
+    await songs.refresh();
+    expect((await base.getOne('s1')).deletedAt).toBeTruthy();
+    expect((await base.getOne('s1')).title).not.toBe('Edited');
+  });
+
+  it("a device's records merge into an account without touching what is in its Trash", async () => {
+    for (const canUpsert of [true, false]) {
+      const base = createInMemoryProvider<Song>(seed().slice(0, 1));
+      const account = withTrash(canUpsert ? base : { ...base, upsert: undefined });
+      await account.delete('s1');
+      const errors: unknown[] = [];
+      const songs = createAuthAwareProvider<Song>({
+        local: createInMemoryProvider<Song>(seed().slice(0, 2)),
+        remote: () => ({ key: 'alice', provider: account }),
+        onMergeError: (e) => errors.push(e),
+      });
+      await songs.refresh();
+      expect(errors).toEqual([]);
+      expect(ids((await account.getList({})).data)).toEqual(['s2']);
+      expect(ids((await account.trashed.getList({})).data)).toEqual(['s1']);
+    }
   });
 });

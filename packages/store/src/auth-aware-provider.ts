@@ -27,6 +27,7 @@
  * the auth state changes so listeners and `subscribe` follow at once.
  */
 
+import type { TrashProvider } from './trash.js';
 import { isNotFound } from './not-found.js';
 import type { ContentRef } from '@zodal/core';
 import type { ContentWriteInit, DataProvider, DataChangeEvent, GetListParams, GetListResult } from './data-provider.js';
@@ -132,7 +133,9 @@ async function listAll<T>(provider: DataProvider<T>): Promise<T[]> {
 /**
  * The default merge: a record the account lacks is added; a record both have is
  * overwritten with the device's only when its `updatedAt` is strictly newer (never, with
- * `appendOnly`). Reads the account's whole collection, page by page.
+ * `appendOnly`). One in the account's Trash (`withTrash`) is kept there, also when
+ * the device's copy is newer: that edit stays on the device. Reads the account's whole
+ * collection, page by page.
  */
 export function mergeByUpdatedAt<T extends Record<string, any>>({
   idField = 'id',
@@ -144,12 +147,20 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
     const result: MergeResult = { written: [], kept: [] };
     if (records.length === 0) return result;
     const remoteById = new Map((await listAll(remote)).map((item) => [String(item[idField]), item]));
+    // An item in the account's Trash (`withTrash`) was deleted there: it stays there, and can be restored.
+    // A store that skips an operator it does not know lists live items there: they have no mark, and are in the main list.
+    const { trashed, trashField } = remote as Partial<TrashProvider<T>>;
+    const inTrash = new Set(
+      (trashed && trashField ? await listAll(trashed) : [])
+        .filter((item) => item[trashField!] != null || !remoteById.has(String(item[idField])))
+        .map((item) => String(item[idField])),
+    );
     for (const item of records) {
       const id = String(item[idField]);
       const existing = remoteById.get(id);
       const write =
-        existing === undefined ||
-        (!appendOnly && timeOf(item[updatedAtField]) > timeOf(existing[updatedAtField]));
+        !inTrash.has(id) &&
+        (existing === undefined || (!appendOnly && timeOf(item[updatedAtField]) > timeOf(existing[updatedAtField])));
       if (!write) {
         result.kept.push(id);
         continue;
