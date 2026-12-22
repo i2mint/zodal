@@ -221,6 +221,160 @@ describe('lifecycle: no autosave', () => {
     expect(await storage.getOne('team')).toMatchObject({ version: 2 });
   });
 
+  describe('remove, with other writes around it', () => {
+    const rock = { rule: { filter: { field: 'genre', operator: 'eq' as const, value: 'rock' } } };
+    const shared = (id: string, genre?: string, more: Partial<StoredView> = {}): StoredView => ({
+      id, name: id, scope: 'shared', version: 1,
+      overlay: { values: genre ? { 'membership.rule.filter': { field: 'genre', operator: 'eq', value: genre } } : {}, unset: [] }, ...more,
+    });
+    const later = (ms = 15) => new Promise((done) => setTimeout(done, ms));
+    const opened = async (records: StoredView[], onInvalid: (raw: unknown, error: unknown) => void = () => {}) => {
+      const storage = memory(records);
+      const views = createViewStore(songs, storage, { onInvalid });
+      await views.hydrate();
+      return { storage, views };
+    };
+    const genreShown = (views: { get(): { draft: { membership?: { rule?: { filter?: unknown } } } } }) => (views.get().draft.membership?.rule?.filter as { value?: string } | undefined)?.value;
+
+    it('a version read back by a rename that failed was never shown to whoever asked: not deleted', async () => {
+      const { storage, views } = await opened([shared('team', 'jazz')]);
+      await storage.update('team', { version: 2, name: 'Theirs' });
+      const renamed = views.rename('team', 'Mine').catch((e) => e);
+      const removed = views.remove('team').catch((e) => e);
+      expect([await renamed, await removed].map((e) => e.name)).toEqual(['StaleViewError', 'StaleViewError']);
+      expect(await storage.getOne('team')).toMatchObject({ name: 'Theirs' });
+    });
+
+    it('an id deleted elsewhere and used again at the same version is another view', async () => {
+      const { storage, views } = await opened([shared('team', 'jazz')]);
+      await storage.delete('team');
+      await storage.create(shared('team', 'rock', { name: 'Someone else' }));
+      await expect(views.remove('team')).rejects.toMatchObject({ name: 'StaleViewError' });
+      expect(await storage.getOne('team')).toMatchObject({ name: 'Someone else' });
+    });
+
+    it('a save of a view over it, still running, is kept', async () => {
+      const { storage, views } = await opened([shared('team', 'jazz'), shared('mine', undefined, { scope: 'personal', base: 'team' })]);
+      const update = storage.updateIfVersion!;
+      storage.updateIfVersion = async (...args) => {
+        await later();
+        return update(...args);
+      };
+      views.select('mine');
+      views.edit({ membership: rock });
+      const saved = views.save();
+      expect(await views.remove('team')).toEqual({ rebased: ['mine'] });
+      await saved;
+      expect(await storage.getOne('mine')).toMatchObject({ base: null, overlay: { values: { 'membership.rule.filter': { value: 'rock' } } } });
+    });
+
+    it('`saveAs` over it, asked for while it is being removed, never leaves a view over nothing', async () => {
+      const { storage, views } = await opened([shared('team', 'jazz')]);
+      const remove = storage.deleteIfVersion!;
+      storage.deleteIfVersion = async (...args) => {
+        await later();
+        return remove(...args);
+      };
+      views.select('team');
+      views.edit({ presentation: { mode: 'grid' } });
+      const removed = views.remove('team');
+      await later(5);
+      await expect(views.saveAs('Tweak')).rejects.toThrow(/'team' it rests on was removed/);
+      expect(await removed).toEqual({ rebased: [] });
+      expect((await storage.getList({})).data).toEqual([]);
+    });
+
+    it('a list that leaves it out does not make it deleted', async () => {
+      const { storage, views } = await opened([shared('team', 'jazz')]);
+      const list = storage.getList;
+      storage.getList = async (params) => ({ ...(await list(params)), data: [] });
+      expect(await views.remove('team')).toEqual({ rebased: [] });
+      expect((await list({})).data).toEqual([]);
+    });
+
+    it('what is done on "All" while one already deleted elsewhere is removed stays', async () => {
+      const { storage, views } = await opened([shared('team', 'jazz')]);
+      const list = storage.getList;
+      storage.getList = async (params) => {
+        await later();
+        return list(params);
+      };
+      views.select('team');
+      await storage.delete('team');
+      const removed = views.remove('team');
+      await later(5);
+      views.edit({ membership: rock });
+      expect(await removed).toEqual({ rebased: [] });
+      expect(views.get()).toMatchObject({ activeId: ALL_VIEW_ID, modified: true });
+      expect(genreShown(views)).toBe('rock');
+    });
+
+    it('refused after some views were re-based: the error names them', async () => {
+      const { storage, views } = await opened([shared('team', 'jazz'), shared('c1', undefined, { base: 'team' })]);
+      const update = storage.updateIfVersion!;
+      storage.updateIfVersion = async (...args) => {
+        const answer = await update(...args);
+        await storage.update('team', { version: 2 });
+        return answer;
+      };
+      await expect(views.remove('team')).rejects.toMatchObject({ name: 'StaleViewError', actual: 2, rebased: ['c1'] });
+      expect(await storage.getOne('c1')).toMatchObject({ base: null, overlay: { values: { 'membership.rule.filter': { value: 'jazz' } } } });
+    });
+
+    it('a view over it deleted meanwhile is left out, one changed meanwhile is moved as it is now', async () => {
+      const { storage, views } = await opened([shared('team', 'jazz'), shared('gone', undefined, { base: 'team' }), shared('changed', undefined, { base: 'team' })]);
+      const list = storage.getList;
+      storage.getList = async (params) => {
+        const answer = structuredClone(await list(params));
+        await storage.delete('gone').catch(() => {});
+        await storage.update('changed', { version: 2, name: 'Renamed' });
+        return answer;
+      };
+      expect(await views.remove('team')).toEqual({ rebased: ['changed'] });
+      expect(await storage.getOne('changed')).toMatchObject({ name: 'Renamed', base: null, version: 3 });
+    });
+
+    it('refused when a view over it cannot be read at all', async () => {
+      const { storage, views } = await opened([shared('team', 'jazz'), shared('odd', undefined, { base: 'team', scope: 'everyone' as never })]);
+      await expect(views.remove('team')).rejects.toThrow(/'odd' rest on 'team' and cannot be read/);
+      expect(await storage.getOne('team')).toMatchObject({ version: 1 });
+    });
+
+    it('a view over one that cannot be read at all is not shown as if unfiltered', async () => {
+      const reports: string[] = [];
+      const { views } = await opened(
+        [shared('team', 'jazz', { scope: 'everyone' as never }), shared('sorted', undefined, { base: 'team' }), shared('own', 'rock', { base: 'team' })],
+        (_raw, error) => reports.push(String(error)),
+      );
+      expect(views.get().unreadable.sorted).toMatchObject({ showable: false });
+      expect(views.get().unreadable.sorted!.parts).toContain('ordering');
+      expect(() => views.select('sorted')).toThrow();
+      expect(reports.some((r) => r.includes("its base 'team' cannot be read"))).toBe(true);
+      expect(views.get().unreadable.own!.parts).not.toContain('membership.rule.filter');
+    });
+
+    it('the view shown, or the one under it, rewritten into what cannot be read: what was shown stays', async () => {
+      for (const active of ['team', 'over']) {
+        const { storage, views } = await opened([shared('team', 'jazz'), shared('over', undefined, { base: 'team' })]);
+        views.select(active);
+        await storage.update('team', { version: 2, scope: 'everyone' as never });
+        const shown: unknown[] = [];
+        views.subscribe(() => shown.push(genreShown(views)));
+        await views.refresh();
+        expect(new Set(shown)).toEqual(new Set(['jazz']));
+        expect(views.get()).toMatchObject({ activeId: ALL_VIEW_ID, modified: true });
+      }
+    });
+
+    it('a provider that answers null for a missing record', async () => {
+      const storage = memory([shared('team', 'jazz')]);
+      const views = createViewStore(songs, { ...plain(storage), getOne: async (id) => storage.getOne(id).catch(() => null as never) });
+      await views.hydrate();
+      await storage.delete('team');
+      expect(await views.remove('team')).toEqual({ rebased: [] });
+    });
+  });
+
   it('refresh takes a later version than the one written here while it was reading', async () => {
     const storage = memory([team()]);
     const views = createViewStore(songs, storage);
