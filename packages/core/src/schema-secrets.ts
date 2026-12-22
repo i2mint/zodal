@@ -142,10 +142,11 @@ export function inspectSecrets(schema: unknown): SecretInspection {
   const containers: { path: SecretPath; values: unknown[] }[] = [];
   /** The records whose values are marked public, and what else may hold any name, by where it is. */
   const publicRecords: SecretPath[] = [];
-  const unvouched: { path: SecretPath; except: typeof declared }[] = [];
-  /** Inside the catchall of an object: the names it declares, which the catchall is not about. */
+  const unvouched: { path: SecretPath; except: typeof declared; deep: boolean }[] = [];
+  /** The names an object declares, which its catchall, or what it lets through undeclared, is not about. */
   let declared: readonly { at: number; names: ReadonlySet<string> }[] = [];
-  const doubt = (path: SecretPath) => unvouched.push({ path: [...path], except: declared });
+  /** `deep`: nothing says what is below the names there either. Otherwise that is walked, and doubted, on its own. */
+  const doubt = (path: SecretPath, deep = false) => unvouched.push({ path: [...path], except: declared, deep });
 
   const walk = (s: unknown, path: (string | number)[], depth: number, byName: boolean): void => {
     if (depth > MAX_DEPTH) {
@@ -176,7 +177,7 @@ export function inspectSecrets(schema: unknown): SecretInspection {
       return;
     }
     if (ZOD_WRAPPER_TYPES.has(def.type)) return walk(def.innerType, path, depth + 1, false);
-    if (!NAMELESS.has(def.type) && !['object', 'record', 'map'].includes(def.type)) doubt(path);
+    if (!NAMELESS.has(def.type) && !['object', 'record', 'map'].includes(def.type)) doubt(path, true);
     switch (def.type) {
       case 'pipe':
         walk(def.in, path, depth + 1, false);
@@ -192,6 +193,13 @@ export function inspectSecrets(schema: unknown): SecretInspection {
           if (declaredPublic) publicPaths.set(key([...path, k]), [...path, k]);
           else if (isSecretName(k)) doubt(path);
           walk(field, [...path, k], depth + 1, isSecretName(k) && !declaredPublic);
+        }
+        if (!def.catchall) {
+          // Accepted, though not in the output: `redact` may be given the raw input, or a default.
+          const outer = declared;
+          declared = [...outer, { at: path.length, names: new Set(Object.keys(shape ?? {})) }];
+          doubt(path, true);
+          declared = outer;
         }
         if (def.catchall && def.catchall._zod?.def?.type !== 'never') {
           const outer = declared;
@@ -212,8 +220,8 @@ export function inspectSecrets(schema: unknown): SecretInspection {
           return;
         }
         // Its keys are names no schema declares: values marked public make them all ordinary ones.
-        if (isMarkedPublic(def.valueType)) publicRecords.push([...path]);
-        else doubt(path);
+        if (isMarkedPublic(def.valueType) && def.mode !== 'loose') publicRecords.push([...path]);
+        else doubt(path, def.mode === 'loose');
         return walk(def.valueType, [...path, '*'], depth + 1, false);
       case 'tuple':
         (def.items ?? []).forEach((item: unknown, i: number) => walk(item, [...path, i], depth + 1, false));
@@ -236,9 +244,9 @@ export function inspectSecrets(schema: unknown): SecretInspection {
   // the same place (another option of a union, the other side of an intersection), there or above it.
   for (const path of publicRecords) {
     const isDoubted = unvouched.some(
-      ({ path: other, except }) =>
-        other.length <= path.length &&
-        other.every((seg, i) => seg === path[i] || seg === '*' || path[i] === '*') &&
+      ({ path: other, except, deep }) =>
+        (deep ? other.length <= path.length : other.length === path.length) &&
+        other.every((seg, i) => String(seg) === String(path[i]) || seg === '*' || path[i] === '*') &&
         !except.some(({ at, names }) => at < path.length && names.has(String(path[at]))),
     );
     if (!isDoubted) publicPaths.set(key([...path, '*']), [...path, '*']);

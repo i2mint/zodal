@@ -241,7 +241,23 @@ describe('a record whose values are marked public (#210)', () => {
     expect(shown(nested, { key: { label: 'a', pw: 'b' } })).toEqual({ key: { label: 'a', pw: REDACTED } });
   });
 
+  it.each<[string, z.ZodType]>([
+    ['a field with a secret name', z.object({ apiKey: z.string(), at: open })],
+    ['a record', z.record(z.string(), open)],
+    ['a record of objects', z.record(z.string(), z.object({ at: open }))],
+    ['a list of objects with a token', z.object({ at: z.array(z.object({ token: z.string(), at: open })) })],
+    ['a catchall', z.object({ a: z.string().optional() }).catchall(open)],
+    ['a strict option of a union', z.union([z.object({ at: open }), z.strictObject({ k: z.string() })])],
+  ])('works beside or inside %s', (_what, schema) => {
+    const value = (schema as any)._zod.def.shape?.at?._zod.def.type === 'array' ? { at: [{ token: 't', at: { key: 120 } }] } : { at: _what === 'a record of objects' ? { at: { key: 120 } } : { key: 120 } };
+    expect(JSON.stringify(shown(schema, value))).toContain('{"key":120}');
+  });
+
   it.each<[string, z.ZodType, unknown]>([
+    ['keys a loose record lets through', z.looseRecord(z.string().regex(/^w_/), z.number().meta({ sensitivity: 'public' })), { w_a: 1, password: 'x' }],
+    ['keys an object lets through', z.union([open, z.object({ name: z.string() })]), { name: 'n', password: 'x' }],
+    ['a field another option lets through', z.union([z.object({ e: open }), z.object({ k: z.string() })]), { k: 'k', e: { password: 'x' } }],
+    ['a tuple beside an object with a number for a name', z.union([z.tuple([open]), z.object({ '0': texts })]), { '0': { password: 'x' } }],
     ['another record', z.object({ extra: z.union([open, texts]) }), { extra: { openaiApiKey: 'x' } }],
     ['a loose object', z.object({ extra: z.union([open, z.looseObject({})]) }), { extra: { openaiApiKey: 'x' } }],
     ['the other side of an intersection', z.object({ extra: z.intersection(open, z.looseObject({ name: z.string() })) }), { extra: { openaiApiKey: 'x' } }],
@@ -259,7 +275,7 @@ describe('a record whose values are marked public (#210)', () => {
   });
 });
 
-it('a very long name is read in no time', () => {
+it('a name with a very long run of separators is read in no time', () => {
   const started = performance.now();
   isSecretName(`use${':'.repeat(100_000)}b`);
   expect(performance.now() - started).toBeLessThan(1000);
