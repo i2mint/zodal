@@ -546,12 +546,17 @@ describe('secrets in header pairs, a Map or a Headers', () => {
   });
 
   it('an option marked as secret is hidden whole, whatever holds it', async () => {
-    const { password } = new URL('https://me:s3cret-pw@host/x');
+    class KeyedHeaders extends Headers {
+      token2 = 'opaque-value';
+    }
+    const url = 'postgres://me:p%40ss-w0rd@host/x';
     const held: [unknown, string][] = [
       [new Headers({ 'X-Foo': 'opaque-value' }), 'opaque-value'],
       [new URLSearchParams({ q: 'opaque-value' }), 'opaque-value'],
-      [new URL('https://me:s3cret-pw@host/x'), 'https://me:s3cret-pw@host/x'],
-      [new URL('https://me:s3cret-pw@host/x'), password],
+      [new KeyedHeaders(), 'opaque-value'],
+      [new URL(url), url],
+      [new URL(url), 'p%40ss-w0rd'],
+      [new URL(url), 'p@ss-w0rd'],
     ];
     for (const [value, text] of held) {
       const marked = withOptions('marked', z.object({ how: z.any().meta({ sensitivity: 'secret' }) }), {

@@ -401,7 +401,7 @@ function namedEntries(value: object): [unknown, unknown][] {
     const items = value.map((v, i): [unknown, unknown] => [i, v]);
     return value.length === 2 && typeof value[0] === 'string' ? [[value[0], value[1]], ...items] : items;
   }
-  if (typeof Headers === 'function' && value instanceof Headers) return [...value.entries()];
+  if (typeof Headers === 'function' && value instanceof Headers) return [...value.entries(), ...Object.entries(value)];
   return Object.entries(value);
 }
 
