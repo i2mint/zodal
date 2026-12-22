@@ -27,7 +27,7 @@ import type { DataProvider, GetListParams, GetListResult, DataChangeEvent } from
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
 import { createInMemoryProvider } from './in-memory.js';
-import { trashOf } from './trash.js';
+import { trashOf, type WithTrashOf } from './trash.js';
 
 /** What the tier knows about one cached item. Policies may add their own fields. */
 export interface ResidencyRecord {
@@ -109,7 +109,7 @@ export interface TieredProviderOptions<T> {
 }
 
 /** What the tier exposes beyond the DataProvider contract. */
-export interface TieredProvider<T> extends DataProvider<T> {
+export interface TieredProvider<T> extends DataProvider<T>, WithTrashOf<T> {
   /** The items currently cached locally, most recently used first. */
   cached(): Promise<T[]>;
   /** Drop one item (or, with no id, everything) from the hot tier; the cold tier is untouched. */
@@ -472,6 +472,24 @@ export function createTieredProvider<T extends Record<string, any>>(
   if (cold.setContent) tier.setContent = cold.setContent.bind(cold);
   if (cold.getUrl) tier.getUrl = cold.getUrl.bind(cold);
   if (cold.headContent) tier.headContent = cold.headContent.bind(cold);
-  // The Trash is the cold tier's (`withTrash`): what is in it is not cached. A sign-in merge must see it.
-  return Object.assign(tier, trashOf(cold));
+  // The Trash is the cold tier's (`withTrash`), and a sign-in merge must see it. What is in it is not cached,
+  // but an item trashed elsewhere may still be here: a write to it there drops the copy.
+  const trash = trashOf(cold);
+  if (!trash) return tier;
+  const dropping = <A extends unknown[], R>(write: (...args: A) => Promise<R>, idsIn: (...args: A) => string[]) => async (...args: A): Promise<R> => {
+    const result = await write(...args);
+    await cacheJob(() => forget(idsIn(...args)));
+    return result;
+  };
+  const { trashed, trashField } = trash;
+  return Object.assign(tier, {
+    trashField,
+    trashed: {
+      ...trashed,
+      update: dropping(trashed.update, (id) => [id]),
+      updateMany: dropping(trashed.updateMany, (ids) => ids),
+      delete: dropping(trashed.delete, (id) => [id]),
+      deleteMany: dropping(trashed.deleteMany, (ids) => ids),
+    },
+  });
 }

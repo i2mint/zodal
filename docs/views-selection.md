@@ -106,7 +106,8 @@ const hasTrash = provider.getCapabilities?.().softDelete === true;
 - **Without one** (a plain provider, or a backend that cannot keep a mark), delete is final, so confirm first and say how many.
 - **Delete permanently and Empty Trash** (`purge`, `emptyTrash`) always confirm, trash or not: nothing takes them back.
 - `withTrash` over a provider reports `softDelete: true`; its `trashed` sub-provider reports `false`, because deleting there purges.
-- A wrapper around `withTrash` must pass `trashed` and `trashField` on, as `wrapProvider` and `createTieredProvider` do: the sign-in merge of `createAuthAwareProvider` keeps what is in the Trash there, and refuses an account that reports `softDelete` without them when a record of the device is not in its list.
+- A wrapper around `withTrash` passes `trashed` and `trashField` on (`trashOf(provider)` reads them), as `wrapProvider` and `createTieredProvider` do. The sign-in merge of `createAuthAwareProvider` then leaves what is in the account's Trash there. Of an account that reports `softDelete` without them, the merge only creates what is not in its list, and reports what the account refuses.
+- `withTrash` around `createAuthAwareProvider`: an item trashed in the account comes back only when the device's copy has the mark's field (it was restored there) and was changed after the mark was set. The two options `field` and `trashField` must be the same name.
 
 ## The two defaults
 

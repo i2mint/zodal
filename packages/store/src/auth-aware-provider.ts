@@ -15,7 +15,7 @@
  *   changed since they were last merged into that account (`mergeState` remembers, in
  *   memory by default; pass a persistent provider so a reload does not merge again).
  *   The default merge is a union by id where the strictly newer `updatedAt` wins; with
- *   `appendOnly`, a union that never overwrites.
+ *   `appendOnly`, a union that never overwrites. An item in the account's Trash stays there.
  * - **Until a merge has succeeded nothing is cached**, and a failed merge is retried on
  *   the next operation; it never deletes or rewrites a local record.
  *
@@ -29,6 +29,7 @@
 
 import { TRASH_FIELD, trashOf } from './trash.js';
 import { isNotFound } from './not-found.js';
+import { walkPages } from './by-ids.js';
 import type { ContentRef } from '@zodal/core';
 import type { ContentWriteInit, DataProvider, DataChangeEvent, GetListParams, GetListResult } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
@@ -87,9 +88,10 @@ export interface AuthAwareProviderOptions<T> {
   updatedAtField?: string;
   /**
    * The mark of an item in a Trash that is not the account's own provider (`withTrash` around this one). Default:
-   * {@link TRASH_FIELD}. An item with the mark in the account keeps it, unless the device's newer copy has the field too.
+   * {@link TRASH_FIELD}; give both the same name. An item with the mark in the account keeps it, unless the
+   * device's copy has the field too and was changed after the mark was set. `false`: the field is one like any other.
    */
-  trashField?: string;
+  trashField?: string | false;
   /** Reads `updatedAtField` as milliseconds. Default: Date, ISO string, or a number of milliseconds. */
   timeOf?: (value: unknown) => number;
   /** An offline cache for an account (opt-in): the account is read through `createTieredProvider` over it. */
@@ -125,24 +127,20 @@ export function defaultTimeOf(value: unknown): number {
 
 const PAGE_SIZE = 500;
 
-/** Every item of a provider, page by page (an API may cap an unpaginated list). */
-async function listAll<T>(provider: DataProvider<T>): Promise<T[]> {
-  const items: T[] = [];
-  for (let page = 1; ; page++) {
-    const { data, total } = await provider.getList({ pagination: { page, pageSize: PAGE_SIZE } });
-    items.push(...data);
-    if (data.length === 0 || items.length >= total) return items;
-  }
-}
+/** Every item of a provider, page by page (an API may cap a list, also below the page size asked for). */
+const listAll = <T extends Record<string, any>>(provider: DataProvider<T>, idField: string): Promise<T[]> =>
+  walkPages((page, pageSize) => provider.getList({ pagination: { page, pageSize } }), (item) => String(item[idField]), { pageSize: PAGE_SIZE });
 
 /**
  * The default merge: a record the account lacks is added; a record both have is
  * overwritten with the device's only when its `updatedAt` is strictly newer (never, with
  * `appendOnly`). One in the account's Trash (`withTrash`) is kept there, also when
  * the device's copy is newer: that edit stays on the device. So is one whose mark
- * (`trashField`) the device's copy does not have. An account that says it has a Trash but
- * does not show it (`softDelete` without `trashed`) is refused a record it does not list: that
- * may be in there. Reads the account's whole collection, page by page.
+ * (`trashField`) the device's copy does not have, or which was set after the device's edit.
+ * An account that says it has a Trash but does not show it (`softDelete` without `trashed`)
+ * is asked to `create` what it does not list, never to overwrite: that may be in there. What
+ * it refuses is reported when the others are merged. Reads the account's whole collection,
+ * page by page.
  */
 export function mergeByUpdatedAt<T extends Record<string, any>>({
   idField = 'id',
@@ -150,44 +148,55 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
   appendOnly = false,
   timeOf = defaultTimeOf,
   trashField = TRASH_FIELD,
-}: { idField?: string; updatedAtField?: string; appendOnly?: boolean; timeOf?: (value: unknown) => number; trashField?: string } = {}): MergeUp<T> {
+}: { idField?: string; updatedAtField?: string; appendOnly?: boolean; timeOf?: (value: unknown) => number; trashField?: string | false } = {}): MergeUp<T> {
   return async (records, remote) => {
     const result: MergeResult = { written: [], kept: [] };
     if (records.length === 0) return result;
-    const remoteById = new Map((await listAll(remote)).map((item) => [String(item[idField]), item]));
+    const remoteById = new Map((await listAll(remote, idField)).map((item) => [String(item[idField]), item]));
     // An item in the account's Trash (`withTrash`) was deleted there: it stays there, and can be restored.
     // A store that skips an operator it does not know lists live items there: they have no mark, and are in the main list.
     const trash = trashOf(remote);
     const inTrash = new Set(
-      (trash ? await listAll(trash.trashed) : [])
+      (trash ? await listAll(trash.trashed, idField) : [])
         .filter((item) => item[trash!.trashField] != null || !remoteById.has(String(item[idField])))
         .map((item) => String(item[idField])),
     );
-    if (!trash && hidesTrash(remote)) {
-      const unlisted = records.filter((item) => !remoteById.has(String(item[idField]))).length;
-      if (unlisted) {
-        throw new Error(
-          `mergeByUpdatedAt: the account has a Trash it does not show (softDelete, without \`trashed\`), and ${unlisted} record(s) of the device are not in its list: ` +
-            'they may be in the Trash. Pass `trashed` and `trashField` on through the wrapper around withTrash, or give a merge of your own.',
-        );
-      }
-    }
+    const isHidden = !trash && hidesTrash(remote);
+    const refused: string[] = [];
+    let cause: unknown;
     for (const item of records) {
       const id = String(item[idField]);
       const existing = remoteById.get(id);
-      const isMarked = existing?.[trashField] != null && !(trashField in item);
+      const mark = trashField === false ? undefined : existing?.[trashField];
+      const markedAt = defaultTimeOf(mark); // one that cannot be read is kept
+      const isRestored = mark != null && (trashField as string) in item && Number.isFinite(markedAt) && timeOf(item[updatedAtField]) > markedAt;
       const write =
         !inTrash.has(id) &&
-        !isMarked &&
+        (mark == null || isRestored) &&
         (existing === undefined || (!appendOnly && timeOf(item[updatedAtField]) > timeOf(existing[updatedAtField])));
       if (!write) {
         result.kept.push(id);
         continue;
       }
-      if (remote.upsert) await remote.upsert(item);
+      if (existing === undefined && isHidden) {
+        try {
+          await remote.create(item);
+        } catch (error) {
+          refused.push(id);
+          cause ??= error;
+          continue;
+        }
+      } else if (remote.upsert) await remote.upsert(item);
       else if (existing === undefined) await remote.create(item);
       else await remote.update(id, item);
       result.written.push(id);
+    }
+    if (refused.length) {
+      throw new Error(
+        `mergeByUpdatedAt: the account refused ${refused.length} new record(s) of the device (${refused.slice(0, 5).join(', ')}). It has a Trash it does not show (softDelete, without \`trashed\`), ` +
+          'and they may be in there. Pass `trashed` and `trashField` on through the wrapper around withTrash (`trashOf` reads them), or give a merge of your own.',
+        { cause },
+      );
     }
     return result;
   };
@@ -249,7 +258,7 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
 
   /** Merge the device records new or changed since the last merge into this account. */
   async function mergeUp(target: RemoteAccount<T>): Promise<void> {
-    const [mine, state] = await Promise.all([listAll(local), listAll(mergeState)]);
+    const [mine, state] = await Promise.all([listAll(local, idField), listAll(mergeState, 'id')]);
     const merged = new Map(state.filter((s) => s.account === target.key).map((s) => [s.record, s.stamp]));
     const dirty = mine.filter((item) => merged.get(idOf(item)) !== stampOf(item));
     if (dirty.length === 0) return;
