@@ -462,7 +462,7 @@ const END_DATE = /(^|_)(ends?|ended|finish|finishes|finished|until|to|through)(_
 /** Says when an item was done, which is its end only when no field says so better. */
 const DONE_DATE = /(^|_)completed(_|$)/;
 /** Words that tell nothing apart: `startsOn` and `endDate` belong together. */
-const FILLER = /(^|_)(at|on|date|day|time)(?=_|$)/g;
+const FILLER = /(^|_)(at|on|date|day|time|datetime|timestamp)(?=_|$)/g;
 
 /** A key in lower-case words: `startsOn`, `start-on`, `start1`, `startdate` give `starts_on`, `start_on`, `start_1`, `start_date`. */
 const wordsOf = (key: string): string =>
@@ -755,15 +755,16 @@ const knownIn = (collection: CollectionDefinition<any>): Known => (key, role) =>
 };
 
 /** A field declared to hold a day or an instant: a date, a string in an ISO format, or a union of these. */
-const isDateField = (schema: z.ZodType): boolean => {
-  const isDay = (s: z.ZodType) => getZodBaseType(s) === 'date' || ['date', 'datetime'].includes(getStringFormat(s) ?? '');
+const isDateField = (schema: z.ZodType, depth = 0): boolean => {
   const { type, options } = (unwrapZodSchema(schema) as any)._zod?.def ?? {};
-  if (type !== 'union') return isDay(schema);
+  if (type !== 'union') return type === 'date' || ['date', 'datetime'].includes(getStringFormat(schema) ?? '');
   const members = options.filter((o: z.ZodType) => !['null', 'undefined'].includes(getZodBaseType(o)));
-  return members.length > 0 && members.every(isDay); // one level: a union may hold itself
+  return depth < MAX_UNION_DEPTH && members.length > 0 && members.every((m: z.ZodType) => isDateField(m, depth + 1));
 };
+/** `a.or(b).or(c)` nests, and a union may hold itself. */
+const MAX_UNION_DEPTH = 4;
 /** Zod types that never hold a day. Others may: a string, a timestamp, a union, a custom type. */
-const NO_DAY_TYPES = new Set(['boolean', 'bigint', 'symbol', 'enum', 'null', 'undefined', 'void', 'never', 'nan', 'array', 'tuple', 'set', 'object', 'record', 'map', 'function', 'promise', 'file']);
+const NO_DAY_TYPES = new Set(['boolean', 'bigint', 'symbol', 'null', 'undefined', 'void', 'never', 'nan', 'array', 'tuple', 'set', 'object', 'record', 'map', 'function', 'promise', 'file']);
 /** Zod types that may hold `true`. */
 const FLAG_TYPES = new Set(['boolean', 'literal', 'union', 'custom', 'any', 'unknown']);
 

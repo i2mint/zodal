@@ -412,13 +412,17 @@ describe('calendar (#192)', () => {
   it('says what is wrong with a declaration', () => {
     expect(() => toViewConfig(make(undefined), 'calendar')).toThrow(/declare affordances.calendar or pass/);
     expect(() => toViewConfig(make({ start: 'form' }), 'calendar')).toThrow(/calendar.start field 'form' is not a field/);
-    for (const start of ['isGuess', 'kind']) expect(() => toViewConfig(make({ start }), 'calendar')).toThrow(/holds no date/);
+    expect(() => toViewConfig(make({ start: 'isGuess' }), 'calendar')).toThrow(/holds no date/);
+    for (const day of [z.null(), z.undefined(), z.void(), z.never(), z.nan(), z.array(z.date())]) {
+      const events = defineCollection(z.object({ id: z.string(), day }), { affordances: { calendar: { start: 'day' } } } as never);
+      expect(() => toViewConfig(events, 'calendar')).toThrow(/holds no date/);
+    }
     expect(() => toViewConfig(make({ start: 'toString' }), 'calendar')).toThrow(/is not a field/);
     expect(() => toViewConfig(make({ start: 'from', approximate: 'place' }), 'calendar')).toThrow(/holds no yes or no/);
   });
 
   it('takes any field that may hold a day', () => {
-    const start = [z.union([z.iso.date(), z.iso.datetime()]), z.union([z.string(), z.date()]), z.any(), z.custom<Date>(), z.number(), z.string()];
+    const start = [z.union([z.iso.date(), z.iso.datetime()]), z.union([z.string(), z.date()]), z.any(), z.custom<Date>(), z.number(), z.string(), z.enum(['2026-12-24', '2026-12-25'])];
     for (const day of start) {
       const events = defineCollection(z.object({ id: z.string(), day, sure: z.any() }), { affordances: { calendar: { start: 'day', approximate: 'sure' } } } as never);
       expect(toViewConfig(events, 'calendar').dates).toEqual({ start: 'day', end: null, approximate: 'sure' });

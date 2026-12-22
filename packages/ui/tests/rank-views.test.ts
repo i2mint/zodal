@@ -128,6 +128,8 @@ describe('rankViews', () => {
         [{ end1: day, start1: day }, { start: 'start1', end: 'end1' }],
         [{ enddate: day, startdate: day }, { start: 'startdate', end: 'enddate' }],
         [{ 'end-date': day, 'start-date': day }, { start: 'start-date', end: 'end-date' }],
+        [{ startsOn: z.iso.date().or(z.iso.datetime()).or(z.date()) }, { start: 'startsOn' }],
+        [{ registrationStart: day, registrationEnd: day, start_datetime: day }, { start: 'start_datetime' }],
         [{ start: z.union([z.iso.date(), z.iso.datetime(), z.null()]) }, { start: 'start' }],
       ];
       for (const [shape, dates] of cases) {
