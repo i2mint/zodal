@@ -184,6 +184,13 @@ async function rejectsNotFound(call: () => unknown, what: string): Promise<void>
 const ids = (rows: readonly { id: string }[]) => rows.map((r) => r.id);
 const sortedIds = (rows: readonly { id: string }[]) => [...ids(rows)].sort();
 
+/** A `skip` key that names no case skips nothing: say so (a case may have been renamed). */
+function warnUnknownSkips(skip: Record<string, string> | undefined, cases: readonly { name: string }[]): void {
+  const names = new Set(cases.map((c) => c.name));
+  const unknown = Object.keys(skip ?? {}).filter((name) => !names.has(name));
+  if (unknown.length) console.warn(`[zodal] contract: skip names no case: ${unknown.map((n) => JSON.stringify(n)).join(', ')}`);
+}
+
 /**
  * The DataProvider contract as a list of independent cases.
  *
@@ -643,6 +650,7 @@ export async function providerContract(options: ProviderContractOptions): Promis
   } finally {
     await options.dispose?.(probe);
   }
+  warnUnknownSkips(options.skip, cases);
   return cases.map(({ name, body, gate }) => {
     const skip = options.skip?.[name] ?? gate?.(caps);
     const out: ContractCase = {
@@ -768,6 +776,7 @@ export async function contentContract(options: ContentContractOptions): Promise<
   for (const m of ['setContent', 'getContent', 'getUrl', 'headContent'] as const) if (typeof (probe as any)[m] === 'function') has.add(m);
   await options.dispose?.(probe);
 
+  warnUnknownSkips(options.skip, cases);
   return cases.map(({ name, body, needs }) => {
     const missing = needs.filter((m) => !has.has(m));
     const skip =

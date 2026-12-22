@@ -23,12 +23,15 @@
  *
  * Reading the stored record is asynchronous; a choice made before it arrives wins over the
  * stored value of the same field, and nothing is written until the stored record has been
- * read (so a write never puts defaults over choices not yet read).
+ * read (so a write never puts defaults over choices not yet read). A read that fails (offline, a
+ * 403) is no first visit: `hydrate` rejects, nothing is written, and it can be called again. "No
+ * record yet" is only the provider's `NotFound` (an error with that name).
  */
 
 import { z } from 'zod';
 import type { CollectionDefinition, GroupByConfig } from '@zodal/core';
 import { availableViews, initialView } from '../generators/view-config.js';
+import { isNotFound } from './not-found.js';
 
 /** The fields of a view: what the working state holds, and what a saved view keeps. */
 const viewFields = {
@@ -84,6 +87,7 @@ type FieldName = keyof ViewStateFields;
 
 /** The slice of a `DataProvider` the view state is stored through. */
 export interface ViewStateProvider {
+  /** Rejects with an error named `NotFound` when there is no record; any other rejection is a failed read. */
   getOne(id: string): Promise<unknown>;
   create(item: ViewState): Promise<unknown>;
   update(id: string, patch: Partial<ViewState>): Promise<unknown>;
@@ -110,8 +114,11 @@ export interface ViewStateStore {
   get(): ViewState;
   /** Whether the stored record has been read. */
   hydrated(): boolean;
-  /** Read the stored record (idempotent: the same promise each time). A missing or unreadable
-   *  record gives the collection's defaults. */
+  /**
+   * Read the stored record (once: the same promise each time). No record, or one that does not
+   * parse, gives the collection's defaults. Rejects when the read fails: the choices made meanwhile
+   * stay in memory, unwritten, and the next `hydrate` reads again.
+   */
   hydrate(options?: HydrateOptions): Promise<ViewState>;
   /** Change some fields, and write the record through (once hydrated). */
   set(patch: Partial<ViewFields>): void;
@@ -125,8 +132,7 @@ export interface ViewStateStore {
    * autosave, overlays, URL) and `migrateSavedViews`.
    * Save the current view fields under `name` and make it the active saved view. Needs the
    *  stored record read first (`hydrate()`), so a save never replaces saved views not yet read.
-   *  A read that fails reads as a first visit, as for the rest of the view state; a stored saved
-   *  view that does not parse is dropped on its own, not with the others.
+   *  A stored saved view that does not parse is dropped on its own, not with the others.
    *  `id` defaults to one made from the name, unique in the list. */
   saveView(name: string, options?: { id?: string }): SavedView;
   /**
@@ -214,7 +220,10 @@ export function createViewStateStore(
       ? provider.upsert(record)
       : provider.getOne(key).then(
           () => provider.update(key, record),
-          () => provider.create(record),
+          (error) => {
+            if (!isNotFound(error)) throw error; // a failed read: there may be a record
+            return provider.create(record);
+          },
         );
     done.catch(onError);
   };
@@ -259,8 +268,22 @@ export function createViewStateStore(
     hydrate({ groups = [] } = {}) {
       hydrating ??= provider
         .getOne(key)
-        .then((raw) => offered(parseStored(migrate(raw), key)))
-        .catch(() => defaultViewState(collection, { key, groups }))
+        .then(
+          (raw) => {
+            try {
+              return offered(parseStored(migrate(raw), key));
+            } catch {
+              return defaultViewState(collection, { key, groups });
+            }
+          },
+          (error) => {
+            if (!isNotFound(error)) {
+              hydrating = null; // the next call reads again
+              throw error;
+            }
+            return defaultViewState(collection, { key, groups });
+          },
+        )
         .then((stored) => {
           const kept = Object.fromEntries([...touched].map((f) => [f, state[f]]));
           state = { ...stored, ...kept, id: key };

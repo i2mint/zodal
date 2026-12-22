@@ -72,7 +72,9 @@ describe('content write options through composites', () => {
     });
     await expect(p.headContent!('1', 'body')).rejects.toThrow('503');
     await expect(p.setContent!('1', 'body', 'y', { ifAbsent: true })).rejects.toThrow('503');
-    expect(await p.headContent!('2', 'body')).toBeNull();
+    await expect(p.headContent!('2', 'body')).rejects.toThrow('503'); // nor does it say that '2' is not there
+    const working = createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider([{ id: '1' }]), contentProvider: content, contentFields: ['body'] });
+    expect(await working.headContent!('2', 'body')).toBeNull();
   });
   it('content-only deletes and dispose drop content', async () => {
     const p = createInMemoryBlobProvider([]);

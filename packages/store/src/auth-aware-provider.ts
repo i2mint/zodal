@@ -27,7 +27,7 @@
  * the auth state changes so listeners and `subscribe` follow at once.
  */
 
-import { isMissingItem } from './not-found.js';
+import { isNotFound } from './not-found.js';
 import type { ContentRef } from '@zodal/core';
 import type { ContentWriteInit, DataProvider, DataChangeEvent, GetListParams, GetListResult } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
@@ -352,7 +352,7 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
       } catch (error) {
         // Create only when the read said "missing": a failed read (offline, forbidden) must not
         // create over an item that exists.
-        if (!isMissingItem(error)) throw error;
+        if (!isNotFound(error)) throw error;
         return p.create(data);
       }
       return p.update(id, data);

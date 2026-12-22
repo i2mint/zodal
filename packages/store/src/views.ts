@@ -11,7 +11,7 @@
 import { defaultIdOf } from '@zodal/core';
 import type { FilterExpression, IdOf, ItemId } from '@zodal/core';
 import type { DataProvider } from './data-provider.js';
-import { isMissingItem } from './not-found.js';
+import { isNotFound } from './not-found.js';
 import { getManyByField, walkPages } from './by-ids.js';
 
 /**
@@ -226,9 +226,8 @@ async function fetchByIds<T>(
         const item = idField === undefined ? await provider.getOne(id) : await byField(id);
         if (item != null) found.set(id, item);
       } catch (e) {
-        // getOne's NotFound, a 404, or an adapter's untyped not-found error. A list query has no
-        // "absent item" error (an absent item is an empty result), so its errors always reject.
-        if (idField === undefined && isMissingItem(e)) continue;
+        // A list query has no "absent item" error (an absent item is an empty result), so its errors always reject.
+        if (idField === undefined && isNotFound(e)) continue;
         failed = true; // the others stop asking
         throw e;
       }

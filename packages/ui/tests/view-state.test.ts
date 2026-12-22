@@ -16,7 +16,7 @@ function memory(initial: Record<string, unknown> = {}) {
   const p = {
     rows,
     getOne: vi.fn(async (id: string) => {
-      if (!rows.has(id)) throw new Error('not found');
+      if (!rows.has(id)) throw Object.assign(new Error('missing'), { name: 'NotFound' });
       return rows.get(id);
     }),
     create: vi.fn(async (item: ViewState) => void rows.set(item.id, item)),
@@ -99,6 +99,40 @@ describe('createViewStateStore', () => {
     off();
     view.set({ viewMode: 'list' });
     expect(seen).toEqual(['list', 'grid']);
+  });
+
+  it('a failed read is no first visit: hydrate rejects, writes nothing, and can be called again', async () => {
+    const stored = { id: 'things', viewMode: 'grid', savedViews: [{ id: 'v', name: 'V', collapsedGroups: [], sorting: [], globalFilter: '', columnFilters: [] }] };
+    const p = memory({ things: stored });
+    p.getOne.mockRejectedValueOnce(new TypeError('fetch failed'));
+    const view = createViewStateStore(grouped(), p, { key: 'things' });
+    const first = view.hydrate();
+    expect(view.hydrate()).toBe(first);
+    await expect(first).rejects.toThrow('fetch failed');
+    expect(view.hydrated()).toBe(false);
+    view.set({ globalFilter: 'bell' });
+    await flush();
+    expect(p.rows.get('things')).toBe(stored); // the saved views are still there
+    expect(await view.hydrate()).toMatchObject({ viewMode: 'grid', globalFilter: 'bell', savedViews: [{ id: 'v' }] });
+    await flush();
+    expect(p.rows.get('things')).toMatchObject({ globalFilter: 'bell', savedViews: [{ id: 'v' }] });
+  });
+
+  it('no record: read once, and a write whose read fails is reported, not created over what may be there', async () => {
+    const onError = vi.fn();
+    const p = memory();
+    const view = createViewStateStore(grouped(), p, { key: 'things', onError });
+    await view.hydrate();
+    await view.hydrate();
+    expect(p.getOne).toHaveBeenCalledTimes(1);
+    p.getOne.mockRejectedValueOnce(new TypeError('fetch failed'));
+    view.set({ viewMode: 'grid' });
+    await flush();
+    expect(p.create).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    view.set({ globalFilter: 'x' });
+    await flush();
+    expect(p.rows.get('things')).toMatchObject({ viewMode: 'grid', globalFilter: 'x' });
   });
 
   it('a failed write is reported, the choice kept in memory', async () => {

@@ -17,7 +17,7 @@ const memory = () => {
   return {
     rows,
     getOne: async (id: string) => {
-      if (!rows.has(id)) throw new Error('missing');
+      if (!rows.has(id)) throw Object.assign(new Error('missing'), { name: 'NotFound' });
       return rows.get(id);
     },
     create: async (item: ViewState) => void rows.set(item.id, item),

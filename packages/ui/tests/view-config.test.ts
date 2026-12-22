@@ -275,7 +275,7 @@ describe('view state and groups opening collapsed', () => {
     const c = instruments({ groupBy: { defaultField: 'class', collapsible: true, defaultState: 'collapsed' } });
     const rows = new Map<string, unknown>();
     const provider = {
-      getOne: async (id: string) => { if (!rows.has(id)) throw new Error('missing'); return rows.get(id); },
+      getOne: async (id: string) => { if (!rows.has(id)) throw Object.assign(new Error('missing'), { name: 'NotFound' }); return rows.get(id); },
       create: async (item: ViewState) => void rows.set(item.id, item),
       update: async (id: string, patch: Partial<ViewState>) => void rows.set(id, { ...(rows.get(id) as object), ...patch }),
     };

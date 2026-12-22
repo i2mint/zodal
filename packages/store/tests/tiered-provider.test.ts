@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createInMemoryProvider } from '../src/in-memory.js';
+import { NotFound } from '../src/not-found.js';
 import { createTieredProvider, isUnreachable } from '../src/tiered-provider.js';
 import type { ResidencyRecord } from '../src/tiered-provider.js';
 import { providerContract } from '../src/testing.js';
@@ -105,16 +106,18 @@ describe('createTieredProvider', () => {
     expect(onFallback.mock.calls.map(([info]) => info.op)).toEqual(['getList', 'getOne']);
   });
 
-  it('does not hide a 4xx behind the cache; a 404 drops the copy', async () => {
+  it('does not hide a 4xx behind the cache; a missing item drops the copy', async () => {
     const cold = createInMemoryProvider<Song>(songs(2));
     const hot = createInMemoryProvider<Song>([]);
     await createTieredProvider({ cold, hot, isFresh: () => false }).getOne('s1');
     const unauthorized = createTieredProvider({ cold: failing(cold, httpError(401)), hot });
     await expect(unauthorized.getList({})).rejects.toThrow('401');
-    const gone = createTieredProvider({ cold: failing(cold, httpError(404)), hot, isFresh: () => false });
-    await expect(gone.getOne('s1')).rejects.toThrow('404');
+    const gone = createTieredProvider({ cold: failing(cold, new NotFound('s1')), hot, isFresh: () => false });
+    await expect(gone.getOne('s1')).rejects.toThrow('not found: s1');
     await expect(hot.getOne('s1')).rejects.toThrow();
     expect(isUnreachable(httpError(503))).toBe(true);
+    expect(isUnreachable(httpError(404))).toBe(false);
+    expect(isUnreachable(Object.assign(new Error('no such folder'), { code: 'ENOENT' }))).toBe(true); // an unmounted share: serve the cache
   });
 
   it('a failing cache never fails an operation the cold tier completed', async () => {
