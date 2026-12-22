@@ -256,6 +256,63 @@ describe('SchemaForm', () => {
       expect(document.activeElement).toBe(field('count')); // nothing was placed yet: this submit's error
     });
 
+    /** A submit answered when `answer` is called; `name` keeps an old error, so the focus is put there first. */
+    const mountSlow = async (more: Partial<Host> = {}) => {
+      let answer: (e: Errors) => void = () => {};
+      let next: Errors | undefined = { name: 'Required' };
+      const host = mountHost({ validate: () => next ?? new Promise<Errors>((done) => (answer = done)), ...more });
+      await host.submit();
+      host.button.focus();
+      next = undefined;
+      await host.submit();
+      expect(document.activeElement).toBe(host.field('name'));
+      return { ...host, answer: (e: Errors) => act(async () => answer(e)) };
+    };
+
+    it('a user who moved the focus during the wait keeps it, also when they came back; one who edited too', async () => {
+      const left = await mountSlow();
+      left.button.focus();
+      await left.answer({ count: 'Too small' });
+      expect(document.activeElement).toBe(left.button);
+
+      const back = await mountSlow();
+      back.button.focus();
+      back.field('name').focus();
+      await back.answer({ count: 'Too small' });
+      expect(document.activeElement).toBe(back.field('name'));
+
+      const typed = await mountSlow();
+      typed.type('name', 'x');
+      await typed.answer({ count: 'Too small' });
+      expect(document.activeElement).toBe(typed.field('name'));
+    });
+
+    it('a control that loses the focus by being disabled during the wait is not the user moving on', async () => {
+      const { field, answer } = await mountSlow();
+      (field('name') as HTMLInputElement).disabled = true;
+      field('name').blur();
+      await answer({ count: 'Too small' });
+      expect(document.activeElement).toBe(field('count'));
+    });
+
+    it('the wait ends with the fields it was for: another record in the same form takes no focus', async () => {
+      const Host = ({ id }: { id: string }) =>
+        createElement('form', null, createElement('button', { type: 'button' }), createElement(SchemaForm, { key: id, collection, value: {}, onChange: () => {}, registry: makeRegistry(), fields: ['name'], errors: id === '2' ? { name: 'Required' } : {} }));
+      const el = document.createElement('div');
+      document.body.append(el);
+      const root = createRoot(el);
+      await act(async () => root.render(createElement(Host, { id: '1' })));
+      await act(async () => {
+        el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((done) => setTimeout(done, 5));
+      });
+      el.querySelector('button')!.focus();
+      await act(async () => root.render(createElement(Host, { id: '2' })));
+      expect(document.activeElement).toBe(el.querySelector('button'));
+      await act(async () => root.unmount());
+      el.remove();
+    });
+
     it('sections of one form know of each other\'s edits', async () => {
       let next: Errors = { name: 'Required' };
       const seen: (string | null)[] = [];
@@ -304,6 +361,16 @@ describe('SchemaForm', () => {
       expect(focusFirstInvalid(root, { skip: (f) => f === 'a' })?.id).toBe('b');
       root.innerHTML = '<div data-field="c" data-invalid><select aria-hidden="true" tabindex="-1"></select><button id="c">Pick</button></div>';
       expect(focusFirstInvalid(root)?.id).toBe('c');
+      for (const [inside, id] of [
+        ['<button id="bold">B</button><div contenteditable="true" tabindex="0" id="editor"></div>', 'editor'],
+        ['<button id="pick">Pick</button><input id="text">', 'text'],
+        ['<input tabindex="-1" id="inner"><button id="outer">Pick</button>', 'outer'],
+        ['<div tabindex="-1" id="only"></div>', 'only'],
+        ['<input aria-invalid="true" aria-hidden="true" id="native"><button id="shown">Pick</button>', 'shown'],
+      ]) {
+        root.innerHTML = `<div data-field="c" data-invalid>${inside}</div>`;
+        expect(focusFirstInvalid(root)?.id).toBe(id);
+      }
       root.replaceChildren();
       expect(focusFirstInvalid(root)).toBeNull();
     });
