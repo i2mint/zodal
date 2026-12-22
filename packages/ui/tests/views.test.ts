@@ -1620,6 +1620,21 @@ describe('remove, when what it reads is late, gone or cannot be read (#187)', ()
     expect(views.get().views.map((v) => v.id)).toContain('x');
   });
 
+  it('a view below the removed one that cannot be read: refused, and what rests on the removed one keeps its filter', async () => {
+    const { storage, views } = await open([stored('b', undefined, { [FILTER]: jazz }), stored('a', 'b', { [FILTER]: jazz }), stored('c', 'a')]);
+    await storage.delete('b');
+    const read = storage.getVersioned!;
+    storage.getVersioned = async (id) => {
+      if (id === 'b') throw Object.assign(new Error('Service unavailable'), { status: 503 });
+      return read(id);
+    };
+    await expect(views.remove('a')).rejects.toThrow('Service unavailable');
+    expect(await filterOf(storage, 'c')).toEqual(jazz);
+    storage.getVersioned = read;
+    expect(await views.remove('a')).toEqual({ rebased: ['c'] });
+    expect(await filterOf(storage, 'c')).toEqual(jazz);
+  });
+
   it('an unreadable view a list leaves out still counts: over the removed one, or below it', async () => {
     const team = (id: string, base?: string, values: object = {}) => ({ ...stored(id, base, values), scope: 'someNewScope' }) as unknown as StoredView;
     const over = await open([stored('a', undefined, { [FILTER]: jazz }), team('c', 'a')]);

@@ -813,18 +813,30 @@ export function createViewStore(
    * out, or gives in an older version, is read by itself: a view that rests on the removed one, or
    * the view below it, is not taken for gone because a list lags. One that cannot be read by itself
    * stays as it is here (`kept`): it may have nothing to do with the removal, and moving it reads it
-   * again.
+   * again. One below the removed view fails the read: what is moved onto it is stored as the
+   * difference from it, and would lose the rest.
    */
   const readList = async (data: readonly unknown[]): Promise<{ reads: ReadRecord[]; kept: string[] }> => {
     const reads = data.map(readOf);
     const kept: string[] = [];
     if (!removing) return { reads, kept };
+    const isBelow = (id: string) => {
+      const passed = new Set<string>();
+      for (let cur = removing?.rec.base; cur != null && !passed.has(cur); cur = stored.get(cur)?.base) {
+        if (cur === id) return true;
+        passed.add(cur);
+      }
+      return false;
+    };
     for (const id of new Set([...stored.keys(), ...unreadableIds.keys()])) {
       if (id === removing?.rec.id) continue;
       const at = reads.findIndex((read) => idOf(read) === id);
       const version = at < 0 ? undefined : (reads[at]!.migrated as { version?: unknown } | null)?.version;
       if (at >= 0 && !(typeof version === 'number' && version < (stored.get(id)?.version ?? 0))) continue;
-      const now = await storedVersion(id).catch(() => undefined);
+      const now = await storedVersion(id).catch((error: unknown) => {
+        if (isBelow(id)) throw error;
+        return undefined;
+      });
       if (at >= 0) reads.splice(at, 1);
       if (!now) kept.push(id);
       else if (now.raw) reads.push(now.raw);
@@ -842,7 +854,6 @@ export function createViewStore(
     hydrating = provider.getList({}).then(({ data }) => (removing ? readList(data) : { reads: data.map(readOf), kept: [] })).then(
       ({ reads, kept }) => {
         if (nth < used) return state;
-        used = nth;
         const shown = state.draft;
         const prior = stored;
         const priorSetAside = setAside;
@@ -898,6 +909,7 @@ export function createViewStore(
         }
         hydrated = true;
         reindex();
+        used = nth;
         settleActive(shown);
         if (pendingUrl !== undefined) {
           const url = pendingUrl;
