@@ -10,6 +10,8 @@ class NotFoundLike extends Error {
   override name = 'NotFoundLike';
 }
 
+const fineBound = (() => 1).bind(null);
+
 describe('scrubThrown (#184)', () => {
   it('rewrites an error in place, keeping its identity, and leaves a value with no secret untouched', () => {
     const e = new Error(`bad key ${NEEDLE}`);
@@ -1040,6 +1042,89 @@ describe('scrubThrown: what a rebuilt value can still do (#195)', () => {
     const { v } = scrub({ v: args }) as any;
     expect(v[1]).toBe(cb);
     expect(JSON.stringify(v)).toBe('[{"apiKey":"[secret]"},null,3]');
+  });
+
+  it('a function whose source holds a secret is withheld, wherever it is (#218)', () => {
+    const leak = eval(`(() => '${NEEDLE}')`) as () => string;
+    const fine = () => 1;
+    expect(scrub([leak, fine])).toEqual([TOO_DEEP, fine]);
+    expect(scrub({ log: leak, fine })).toEqual({ log: TOO_DEEP, fine });
+    expect([...(scrub(new Set([leak, fine])) as Set<unknown>)]).toEqual([TOO_DEEP, fine]);
+    expect([...(scrub(new Map([['a', leak]])) as Map<string, unknown>)]).toEqual([['a', TOO_DEEP]]);
+    leak.toString = () => 'nothing here';
+    expect(scrub([leak])).toEqual([TOO_DEEP]);
+    for (const hook of ['toJSON', 'toString', inspect.custom]) {
+      const out = scrub([Object.assign(() => 1, { [hook]: leak }), NEEDLE]);
+      for (const shown of [JSON.stringify(out), String(out), inspect(out, { showHidden: true })]) expect(shown).not.toContain(NEEDLE);
+    }
+    class Client {
+      log = leak;
+      get given() { return eval(`(() => '${NEEDLE}')`); }
+    }
+    const { v } = scrub({ v: new Client() }) as any;
+    for (const f of [v.log, v.given]) expect(String(f)).not.toContain(NEEDLE);
+    expect(String((scrub(Object.assign(new Error('x'), { leak })) as any).leak)).toBe(TOO_DEEP);
+    const clean = [fine, Date.now, fine.bind(null)];
+    expect(scrub(clean)).toBe(clean);
+  });
+
+  it('a function that only ends like a built-in one is read; a built-in one has no text of its own (#218)', () => {
+    const disguised = eval(`(() => { return '${NEEDLE}' // { [native code]\n})`) as () => string;
+    expect(scrub([disguised])).toEqual([TOO_DEEP]);
+    const native = [Date.now, Map, fineBound];
+    expect(scrubThrown(native, { clean: (t) => t.replaceAll('native', '*'), cleanKey: (t) => t.replaceAll('native', '*') })).toBe(native);
+  });
+
+  it('a thrown function whose source holds a secret is withheld itself, with fields or without (#218)', () => {
+    const leak = () => eval(`(() => '${NEEDLE}')`) as () => string;
+    expect([scrub(leak()), scrub(Object.assign(leak(), { a: 1 }))]).toEqual([TOO_DEEP, TOO_DEEP]);
+    expect(scrub(fineBound)).toBe(fineBound);
+  });
+
+  it('a function referenced from many places has its source read once', () => {
+    let texts = 0;
+    const shared = () => 1;
+    scrubThrown([NEEDLE, ...Array.from({ length: 1000 }, () => ({ shared }))], { clean, cleanKey: (t) => (t.includes('=>') && texts++, t) });
+    expect(texts).toBe(1);
+  });
+
+  it('an accessor that gives a method of the class still does on the copy', () => {
+    class Client {
+      url = NEEDLE;
+      list() { return `list ${this.url}`; }
+      get all() { return this.list; }
+    }
+    const { v } = scrub({ v: new Client() }) as any;
+    expect(v.all()).toBe('list [secret]');
+  });
+
+  it('a method an accessor bound once and kept on the class does not lead back to the original (#218)', () => {
+    let memo: (() => string) | undefined;
+    class Client {
+      url = NEEDLE;
+      get show() { return (memo ??= () => this.url); }
+      get fresh() { return () => this.url; }
+      read() { return this.url; }
+      get onClass() { return ((Client.prototype as any)._read ??= this.read.bind(this)); }
+    }
+    const { v } = scrub({ v: new Client() }) as any;
+    expect([v.show, v.onClass, v.fresh()]).toEqual([undefined, undefined, '[secret]']);
+  });
+
+  it('an accessor that gives a function can be read on a copy made non-extensible, sealed or frozen (#218)', () => {
+    let runs = 0;
+    class Client {
+      url = NEEDLE;
+      get show() { return () => this.url; }
+      get own(): unknown { return runs++, Object.hasOwn(this, 'own') ? this.own : () => this.url; }
+    }
+    for (const close of [Object.preventExtensions, Object.seal, Object.freeze]) {
+      const { v } = scrub({ v: new Client() }) as any;
+      close(v);
+      runs = 0;
+      for (const _ of [1, 2]) expect([v.show(), v.own]).toEqual(['[secret]', undefined]);
+      expect(runs).toBe(2);
+    }
   });
 
   it('an object with no prototype can still be printed when it had a method for that', () => {
