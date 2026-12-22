@@ -568,6 +568,18 @@ describe('secrets in header pairs, a Map or a Headers', () => {
     }
   });
 
+  it("a secret in a Headers subclass's own field is hidden by its name", async () => {
+    class ClientHeaders extends Headers {
+      apiKey = 'opaque-value';
+    }
+    const d = withOptions('own', z.object({ headers: z.any() }), {
+      capabilities: undefined,
+      create: () => ({ ...createInMemoryProvider([]), getList: async () => { throw new Error('401 for opaque-value'); } }) as never,
+    });
+    const provider = await createFromDescriptor(d, { headers: new ClientHeaders() });
+    expect((await rejectionOf(provider.getList({}))).message).toBe('401 for [secret]');
+  });
+
   it('a pair that names no secret hides nothing', async () => {
     const plain = withOptions('plain', z.object({ sort: z.array(z.string()) }), { capabilities: undefined, create: () => { throw new Error('no such column: name'); } });
     expect((await rejectionOf(createFromDescriptor(plain, { sort: ['name', 'asc'] }))).message).toContain('no such column: name');
