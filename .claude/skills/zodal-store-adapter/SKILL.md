@@ -440,6 +440,7 @@ The in-memory provider in `@zodal/store` (`packages/store/src/in-memory.ts`) is 
 - [ ] `getCapabilities()` reports honest capabilities
 - [ ] `FilterExpression` translated or evaluated client-side via `filterToFunction()`
 - [ ] `getOne()`, `getVersioned()`, `update()` and `delete()` reject with `NotFound` (from `@zodal/store`) when the item is absent: map the backend's native "absent" to it (404, `NoSuchKey`, `PGRST116` or zero rows, `ENOENT`); any other failure keeps its own error, so callers can tell "absent" from "the read failed"
+- [ ] A content-only store (the content side of `createBifurcatedProvider`) leaves a field out of `getOne()` only when the backend says it is absent, and its `getList()` never answers a total of 0 to a question it cannot answer: both read as "no content", which an `ifAbsent` write then replaces
 - [ ] `getList()` returns `{ data, total }` (total is pre-pagination count)
 - [ ] Pagination uses 1-based page numbers
 - [ ] Tests cover CRUD, filtering, sorting, pagination

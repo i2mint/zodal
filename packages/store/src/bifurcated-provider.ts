@@ -4,6 +4,10 @@
  * Routes metadata fields (small/structured/queryable) to one provider
  * and content fields (large/opaque/non-queryable) to another.
  * Consumers see a single unified DataProvider<T>.
+ *
+ * The two stores share no transaction. A failure of the content store is never passed over: `create`
+ * takes the metadata back, `update` says that the metadata is already written, and `delete` keeps the
+ * metadata, so the call can be repeated.
  */
 
 import { isNotFound } from './not-found.js';
@@ -86,6 +90,12 @@ function hasContentData(obj: Record<string, any>): boolean {
   return Object.keys(obj).length > 0;
 }
 
+/** Wait for all of `tasks`, then reject with the first failure, if any: nothing is still being written by then. */
+async function allDone<R>(tasks: Promise<R>[]): Promise<R[]> {
+  await Promise.allSettled(tasks);
+  return Promise.all(tasks);
+}
+
 // ============================================================================
 // Factory
 // ============================================================================
@@ -154,6 +164,20 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     return new Set((await getManyByField(metadataProvider, idField, ids)).keys());
   }
 
+  /**
+   * Write content fields of an item. A content store that keeps records may have none for an item
+   * created without content: it is given one, unless the item itself does not exist (`NotFound`).
+   */
+  async function writeContent(id: string, content: Record<string, any>, itemExists = false): Promise<void> {
+    try {
+      await contentProvider.update(id, content);
+    } catch (err) {
+      if (!isNotFound(err)) throw err;
+      if (!itemExists) await metadataProvider.getOne(id);
+      await contentProvider.create({ ...content, [idField]: id });
+    }
+  }
+
   const provider: DataProvider<T> = {
     // ---- Reads ----
 
@@ -178,8 +202,9 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
         try {
           const contentItem = await contentProvider.getOne(id);
           return { ...metaItem, ...contentItem } as T;
-        } catch {
-          // Content may not exist yet; return metadata with refs
+        } catch (err) {
+          if (!isNotFound(err)) throw err;
+          // No content yet; return metadata with refs
           return (await replaceContentWithRefs(metaItem as Record<string, any>)) as T;
         }
       }
@@ -214,24 +239,18 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     async update(id: string, data: Partial<T>): Promise<T> {
       const { metadata, content } = splitFields(data as Record<string, any>, contentFields);
 
-      let result: Record<string, any> = {};
+      // Metadata first (or a read of it): it says whether there is such an item to give content to.
+      const changesMetadata = hasContentData(metadata);
+      const result = changesMetadata ? await metadataProvider.update(id, metadata) : await metadataProvider.getOne(id);
 
-      // Only touch providers with changed fields
-      if (hasContentData(metadata)) {
-        result = await metadataProvider.update(id, metadata) as Record<string, any>;
-      }
       if (hasContentData(content)) {
         try {
-          await contentProvider.update(id, content);
-        } catch {
-          // Content update failed — metadata already updated.
-          // This is acceptable: old content + new metadata is recoverable.
+          await writeContent(id, content, true);
+        } catch (err) {
+          if (!changesMetadata) throw err;
+          const reason = err instanceof Error ? err.message : String(err);
+          throw new Error(`Item ${id}: the content (${Object.keys(content).join(', ')}) was not updated, the other fields were: ${reason}`, { cause: err });
         }
-      }
-
-      // If only content was updated, fetch metadata for a full result
-      if (!hasContentData(metadata)) {
-        result = await metadataProvider.getOne(id) as Record<string, any>;
       }
 
       return result as T;
@@ -242,19 +261,24 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
       // metadata side, which holds every item.
       const present = await existingIds(ids);
       const todo = [...new Set(ids.map(String))].filter((id) => present.has(id));
-      return Promise.all(todo.map((id) => provider.update(id, data)));
+      return allDone(todo.map((id) => provider.update(id, data)));
     },
 
     async delete(id: string): Promise<void> {
-      // Content first — orphaned content is less harmful than dangling metadata
-      try { await contentProvider.delete(id); } catch { /* swallow */ }
+      // Content first: when that fails the item stays, so the delete can be repeated. Content left
+      // behind would go to a later item with this id.
+      try {
+        await contentProvider.delete(id);
+      } catch (err) {
+        if (!isNotFound(err)) throw err; // an item may have no content
+      }
       await metadataProvider.delete(id);
     },
 
     async deleteMany(ids: string[]): Promise<void> {
       const present = await existingIds(ids);
       const todo = [...new Set(ids.map(String))].filter((id) => present.has(id));
-      await Promise.all(todo.map((id) => provider.delete(id)));
+      await allDone(todo.map((id) => provider.delete(id)));
     },
 
     // ---- Optional methods ----
@@ -308,7 +332,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
         const existing = await provider.headContent!(id, field);
         if (existing) return existing;
       }
-      await contentProvider.update(id, { [field]: content } as any);
+      await writeContent(id, { [field]: content });
       return withInit(await toContentRef(id, field), init);
     },
 
