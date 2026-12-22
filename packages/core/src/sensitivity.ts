@@ -178,7 +178,7 @@ function childPaths(paths: readonly SecretPath[], k: string | number): SecretPat
  * `publicPaths` are names declared public, as in {@link redact}.
  *
  * For plain data, such as a schema's default. Not looked at: what a class keeps to itself (a
- * `Headers`, a `URL`), the keys of a `Map` as values, and bytes. What is nested too deep or cannot be
+ * `Headers`, a `URL`) unless it is itself under such a name, the keys of a `Map` as values, and bytes. What is nested too deep or cannot be
  * read counts as a secret: nobody can vouch for it.
  */
 export function holdsSecretName(value: unknown, publicPaths: readonly SecretPath[] = []): boolean {
@@ -222,6 +222,25 @@ export function secretValues(value: unknown, paths: readonly SecretPath[]): stri
   return [...found].filter((s) => s.length > 0);
 }
 
+/** The values in an object, with those that a `Map`, a `Headers`, a `URLSearchParams` or a `URL` keeps to itself. */
+function contentsOf(node: object): unknown[] {
+  const own = [...childrenOf(node)];
+  if (node instanceof Map) return [...own, ...node.keys(), ...node.values()];
+  if (typeof Headers === 'function' && node instanceof Headers) return [...own, ...node.values()];
+  if (typeof URLSearchParams === 'function' && node instanceof URLSearchParams) return [...own, ...node.values()];
+  if (typeof URL === 'function' && node instanceof URL) return [...own, node.href, node.password, decoded(node.password)];
+  return own;
+}
+
+/** A URL keeps its password percent-encoded; a client may report it decoded. */
+function decoded(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text; // a stray `%`
+  }
+}
+
 function collectPrimitives(node: unknown, into: Set<string>, depth: number, seen: WeakSet<object>): void {
   if (depth > MAX_DEPTH) return;
   if (typeof node === 'string' || typeof node === 'number' || typeof node === 'bigint') {
@@ -231,8 +250,7 @@ function collectPrimitives(node: unknown, into: Set<string>, depth: number, seen
   if (node && typeof node === 'object') {
     if (seen.has(node)) return;
     seen.add(node);
-    const kids = node instanceof Map ? [...node.keys(), ...node.values()] : childrenOf(node);
-    for (const v of kids) collectPrimitives(v, into, depth + 1, seen);
+    for (const v of contentsOf(node)) collectPrimitives(v, into, depth + 1, seen);
   }
 }
 

@@ -521,3 +521,67 @@ describe('errors of a created provider (#27)', () => {
     await expect(p.getList({})).resolves.toBeDefined();
   });
 });
+
+describe('secrets in header pairs, a Map or a Headers', () => {
+  const S = 'Bearer sk-live-SECRET123';
+  const shapes: [string, z.ZodType, unknown][] = [
+    ['a record', z.record(z.string(), z.string()), { Accept: 'json', Authorization: S }],
+    ['pairs', z.array(z.tuple([z.string(), z.string()])), [['Accept', 'json'], ['Authorization', S]]],
+    ['one pair', z.tuple([z.string(), z.string()]), ['Authorization', S]],
+    ['a Map', z.map(z.string(), z.string()), new Map([['Accept', 'json'], ['Authorization', S]])],
+    ['a Headers', z.instanceof(Headers), new Headers({ Accept: 'json', Authorization: S })],
+    ['an object with no prototype', z.any(), Object.assign(Object.create(null), { Authorization: S })],
+    ['a Map of records', z.map(z.string(), z.record(z.string(), z.string())), new Map([['eu', { Authorization: S }]])],
+  ];
+  it.each(shapes)('%s: no error shows one, at creation or later', async (_, headers, value) => {
+    const make = (create: () => any) => withOptions('hdrs', z.object({ headers }), { capabilities: undefined, create });
+    const early = await rejectionOf(createFromDescriptor(make(() => { throw new Error(`401 for ${S}`); }), { headers: value }));
+    expect(early.message).not.toContain('SECRET123');
+    const provider = await createFromDescriptor(
+      make(() => ({ ...createInMemoryProvider([]), getList: async () => { throw new Error(`401 for ${S} at json`); } })),
+      { headers: value },
+    );
+    const late = await rejectionOf(provider.getList({}));
+    expect(late.message).toBe('401 for [secret] at json');
+  });
+
+  it('an option marked as secret is hidden whole, whatever holds it', async () => {
+    class KeyedHeaders extends Headers {
+      token2 = 'opaque-value';
+    }
+    const url = 'postgres://me:p%40ss-w0rd@host/x';
+    const held: [unknown, string][] = [
+      [new Headers({ 'X-Foo': 'opaque-value' }), 'opaque-value'],
+      [new URLSearchParams({ q: 'opaque-value' }), 'opaque-value'],
+      [new KeyedHeaders(), 'opaque-value'],
+      [new URL(url), url],
+      [new URL(url), 'p%40ss-w0rd'],
+      [new URL(url), 'p@ss-w0rd'],
+    ];
+    for (const [value, text] of held) {
+      const marked = withOptions('marked', z.object({ how: z.any().meta({ sensitivity: 'secret' }) }), {
+        capabilities: undefined,
+        create: () => ({ ...createInMemoryProvider([]), getList: async () => { throw new Error(`401 for ${text}`); } }) as never,
+      });
+      const provider = await createFromDescriptor(marked, { how: value });
+      expect((await rejectionOf(provider.getList({}))).message).toBe('401 for [secret]');
+    }
+  });
+
+  it("a secret in a Headers subclass's own field is hidden by its name", async () => {
+    class ClientHeaders extends Headers {
+      apiKey = 'opaque-value';
+    }
+    const d = withOptions('own', z.object({ headers: z.any() }), {
+      capabilities: undefined,
+      create: () => ({ ...createInMemoryProvider([]), getList: async () => { throw new Error('401 for opaque-value'); } }) as never,
+    });
+    const provider = await createFromDescriptor(d, { headers: new ClientHeaders() });
+    expect((await rejectionOf(provider.getList({}))).message).toBe('401 for [secret]');
+  });
+
+  it('a pair that names no secret hides nothing', async () => {
+    const plain = withOptions('plain', z.object({ sort: z.array(z.string()) }), { capabilities: undefined, create: () => { throw new Error('no such column: name'); } });
+    expect((await rejectionOf(createFromDescriptor(plain, { sort: ['name', 'asc'] }))).message).toContain('no such column: name');
+  });
+});
