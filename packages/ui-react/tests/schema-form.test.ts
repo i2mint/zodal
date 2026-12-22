@@ -588,6 +588,7 @@ describe('SchemaForm', () => {
       expect(focusFirstInvalid(form)).toBe(s);
       m!.checked = true;
       expect(focusFirstInvalid(form)).toBe(m);
+      m!.blur();
       m!.focus = () => {}; // hidden, say
       expect(focusFirstInvalid(form)).toBe(s);
       m!.disabled = true;
