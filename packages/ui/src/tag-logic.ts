@@ -242,16 +242,21 @@ export function toContainsAllFilter(field: string, values: readonly unknown[]): 
 
 /**
  * Read the selection of an all-of chip filter on `field` back: from what
- * {@link toContainsAllFilter} emitted, or from anything {@link fromContainsFilter} reads (a field
- * that was an any-of filter keeps its chips). Another field's condition is not this filter's, and
- * in an `and`, which may hold other filters too, only this field's `arrayContains` count.
+ * {@link toContainsAllFilter} emitted, a bare array or a single value, or an any-of condition on
+ * the field (one that was an any-of filter keeps its chips). Anything else (another field's
+ * condition, another operator, an `or`, a `not`) is not a selection of this filter: no chips. In
+ * an `and`, which may hold other filters too, only this field's conditions that ask for one value
+ * count.
  */
 export function fromContainsAllFilter(field: string, value: unknown): unknown[] {
-  const conditions = (value as { and?: unknown } | null | undefined)?.and;
-  if (Array.isArray(conditions)) {
-    return conditions.flatMap((c) => (isCondition(c) && c.field === field && c.operator === 'arrayContains' ? [c.value] : []));
-  }
-  return isCondition(value) && value.field !== field ? [] : fromContainsFilter(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || value instanceof Set) return toValueList(value);
+  const chips = (c: unknown): unknown[] => {
+    if (!isCondition(c) || c.field !== field) return [];
+    return c.operator === 'arrayContains' ? [c.value] : c.operator === 'arrayContainsAny' ? toValueList(c.value) : [];
+  };
+  const { and } = value as { and?: unknown };
+  if (!Array.isArray(and)) return chips(value);
+  return and.map(chips).filter((values) => values.length === 1).flat();
 }
 
 const isCondition = (value: unknown): value is FilterCondition =>

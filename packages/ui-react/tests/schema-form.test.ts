@@ -171,73 +171,107 @@ describe('SchemaForm', () => {
 
   describe('a failed submit (#199)', () => {
     type Errors = Partial<Record<string, string>>;
+    type Host = { validate: () => Errors | Promise<Errors>; around?: boolean; sections?: string[][]; initial?: Errors };
     /** A host that validates on submit: `validate` gives the errors, now or later. */
-    function mountHost({ validate, around = false, initial = {} }: { validate: () => Errors | Promise<Errors>; around?: boolean; initial?: Errors }) {
+    function mountHost({ validate, around = false, sections = [['size', 'name', 'count']], initial = {} }: Host) {
       let setErrors!: (e: Errors) => void;
       const Host = () => {
         const [errors, set] = useState<Errors>(initial);
-        const [value, setValue] = useState<Record<string, unknown>>({ name: '', size: 'm' });
+        const [value, setValue] = useState<Record<string, unknown>>({ name: '', size: 'm', count: 1 });
         setErrors = set;
-        const form = createElement(SchemaForm, {
-          collection, value, onChange: setValue, registry: makeRegistry(), fields: ['size', 'name'], errors, as: around ? 'div' : 'form',
-        });
+        const forms = sections.map((fields, key) =>
+          createElement(SchemaForm, { key, collection, value, onChange: setValue, registry: makeRegistry(), fields, errors, fallback: TextInput, as: around ? 'div' : 'form' }),
+        );
         const onSubmit = (e: { preventDefault(): void }) => {
           e.preventDefault();
           const found = validate();
           if (found instanceof Promise) void found.then((x) => act(() => set(x)));
           else set(found);
         };
-        return createElement(around ? 'form' : 'div', { onSubmit }, createElement('button', { type: 'button' }), form);
+        return createElement(around ? 'form' : 'div', { onSubmit }, createElement('button', { type: 'button' }), createElement('input', { name: 'own' }), forms);
       };
       const el = mount(createElement(Host));
-      const submit = () => act(async () => void el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
       const field = (name: string) => el.querySelector<HTMLElement>(`[name="${name}"]`)!;
-      return { el, submit, field, setErrors: (e: Errors) => act(() => setErrors(e)) };
+      return {
+        el,
+        field,
+        button: el.querySelector('button')!,
+        setErrors: (e: Errors) => act(() => setErrors(e)),
+        submit: () =>
+          act(async () => {
+            el.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+            await new Promise((done) => setTimeout(done, 5));
+          }),
+        type: (name: string, text: string) =>
+          act(() => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field(name), text);
+            field(name).dispatchEvent(new Event('input', { bubbles: true }));
+          }),
+      };
     }
 
-    it('focuses the first invalid control, for its own form and for one around it', async () => {
+    it('focuses the first invalid control, for its own form and for one around it, each time', async () => {
       for (const around of [false, true]) {
-        const { submit, field } = mountHost({ around, validate: () => ({ name: 'Required' }) });
+        const { submit, field, button } = mountHost({ around, validate: () => ({ name: 'Required' }) });
         await submit();
         expect(document.activeElement).toBe(field('name'));
-        (document.activeElement as HTMLElement).blur();
+        button.focus();
         await submit(); // the same errors again
         expect(document.activeElement).toBe(field('name'));
       }
     });
 
-    it('takes a control that says it is invalid over the first field with an error', () => {
-      const root = document.createElement('div');
-      root.innerHTML = '<div data-invalid><input id="a"></div><input id="b" aria-invalid="true" disabled><input id="c" aria-invalid="true">';
-      document.body.append(root);
-      expect(focusFirstInvalid(root)?.id).toBe('c');
-      root.querySelector('#c')!.remove();
-      expect(focusFirstInvalid(root)?.id).toBe('a');
-      root.replaceChildren();
-      expect(focusFirstInvalid(root)).toBeNull();
+    it.each([['at once', <T,>(x: T) => x], ['later', <T,>(x: T) => Promise.resolve(x)]] as const)('goes by the errors of this submit, not the last one (validated %s)', async (_n, answer) => {
+      let next: Errors = { name: 'Required' };
+      const { submit, field, type, button } = mountHost({ validate: () => answer(next) as Errors });
+      await submit();
+      expect(document.activeElement).toBe(field('name'));
+      type('name', 'x');
+      button.focus();
+      next = { count: 'Too small' };
+      await submit();
+      expect(document.activeElement).toBe(field('count'));
+      type('count', '2');
+      button.focus();
+      next = {};
+      await submit();
+      expect(document.activeElement).toBe(button);
     });
 
-    it('waits for errors that arrive later', async () => {
-      const { submit, field } = mountHost({ validate: async () => ({ name: 'Taken' }) });
+    it('two sections in one form agree on the first control', async () => {
+      const { submit, field } = mountHost({ around: true, sections: [['name'], ['count', 'size']], validate: () => ({ name: 'Required', count: 'Too small' }) });
       await submit();
       expect(document.activeElement).toBe(field('name'));
     });
 
-    it('leaves the focus alone when errors come with no submit, or after a field has changed', async () => {
-      const { el, submit, field, setErrors } = mountHost({ validate: () => ({}) });
-      const button = el.querySelector('button')!;
+    it('leaves the focus alone when errors come with no submit, or once something has been typed', async () => {
+      const { submit, field, setErrors, type, button } = mountHost({ around: true, validate: () => ({}) });
       button.focus();
       setErrors({ name: 'Required' });
       expect(document.activeElement).toBe(button);
-      setErrors({});
-      await submit(); // passes
-      const input = field('name') as HTMLInputElement;
-      act(() => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'x');
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-      setErrors({ name: 'Too short' });
-      expect(document.activeElement).toBe(button);
+      for (const typed of ['name', 'own']) {
+        setErrors({});
+        await submit(); // passes
+        type(typed, 'x');
+        setErrors({ name: 'Too short' });
+        expect(document.activeElement).toBe(button);
+      }
+      expect(field('name')).not.toBeNull();
+    });
+
+    it('goes in page order, prefers the marked control of a field, and passes over what cannot take focus', () => {
+      const root = document.createElement('div');
+      root.innerHTML =
+        '<div data-field="x" data-invalid><input id="hidden" disabled></div>' +
+        '<div data-field="a" data-invalid><input id="a1"><input id="a2" aria-invalid="true"></div>' +
+        '<input id="host" aria-invalid="true"><div data-field="b" data-invalid><input id="b"></div>';
+      document.body.append(root);
+      expect(focusFirstInvalid(root)?.id).toBe('a2');
+      expect(focusFirstInvalid(root, { skip: (f) => f === 'a' })?.id).toBe('host');
+      root.querySelector('#host')!.remove();
+      expect(focusFirstInvalid(root, { skip: (f) => f === 'a' })?.id).toBe('b');
+      root.replaceChildren();
+      expect(focusFirstInvalid(root)).toBeNull();
     });
 
     it('two forms of one schema share no message id, and fields get the prefix', () => {

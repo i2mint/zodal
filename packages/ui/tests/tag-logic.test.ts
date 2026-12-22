@@ -109,6 +109,10 @@ describe('the all-of filter value (#205)', () => {
   it("keeps only its own field's conditions, and leaves out what it could not write back as all-of", () => {
     expect(fromContainsAllFilter('tags', { and: [has('other', 'z')] })).toEqual([]);
     expect(fromContainsAllFilter('tags', has('other', 'z'))).toEqual([]);
+    const values = { field: 'tags', value: 'x' };
+    for (const operator of ['ne', 'notIn', 'eq']) expect(fromContainsAllFilter('tags', { ...values, operator })).toEqual([]);
+    for (const other of [{ or: [has('tags', 'x')] }, { not: has('tags', 'x') }]) expect(fromContainsAllFilter('tags', other)).toEqual([]);
+    expect(fromContainsAllFilter('tags', { and: [{ field: 'tags', operator: 'arrayContainsAny', value: ['x'] }] })).toEqual(['x']);
     const any = { field: 'tags', operator: 'arrayContainsAny', value: ['p', 'q'] };
     expect(fromContainsAllFilter('tags', { and: [has('tags', 'x'), any, { not: has('tags', 'n') }, has('other', 'z'), null] })).toEqual(['x']);
   });

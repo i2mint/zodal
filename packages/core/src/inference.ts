@@ -809,8 +809,8 @@ function refineByFieldName(key: string, defaults: FieldAffordance, isChoice: boo
     refined.visible = false;
   }
 
-  if (EMAIL_PATTERNS.test(key)) {
-    if (!isChoice) refined.editWidget = refined.editWidget ?? 'email';
+  if (!isChoice && EMAIL_PATTERNS.test(key)) {
+    refined.editWidget = refined.editWidget ?? 'email';
     refined.filterable = 'search';
     refined.searchable = true;
   }

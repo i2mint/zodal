@@ -36,6 +36,8 @@ describe('toFormConfig: literal choices (#56)', () => {
       expect(named(name, z.array(z.enum(['short', 'long']))).type, name).toBe('tags');
       expect(named(name, z.string().meta({ choices: [{ value: 'a' }, { value: 'b' }] })).type, name).toBe('select');
     }
+    const email = defineCollection(z.object({ email: z.enum(['a', 'b']) })).fieldAffordances.email!;
+    expect(email.filterable).toBe('select');
     expect(named('contact', z.email().meta({ choices: [{ value: 'a@example.org' }] })).type).toBe('select');
     expect(named('description', z.enum(['short', 'long']).meta({ editWidget: 'radio' })).type).toBe('radio');
     expect(named('description', z.string()).type).toBe('textarea');

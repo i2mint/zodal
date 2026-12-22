@@ -114,6 +114,8 @@ export interface FieldRenderProps<C = unknown, V = unknown> {
   disabled?: boolean;
   readOnly?: boolean;
   required?: boolean;
+  /** Put before the control's element id, so two forms on a page share no id. */
+  idPrefix?: string;
   /** Aborted when the component is unmounted or replaced: cancel pending work (suggestions...). */
   signal?: AbortSignal;
 }

@@ -12,7 +12,7 @@
 
 ## A closed choice is picked, whatever its name (behaviour change)
 
-**Change**: a field name (`description`, `notes`, `email`, `media`...) or a string format no longer gives a closed choice (an enum, literals, curated `choices`, or an array of them) a free-text widget or the `content` storage role (i2mint/zodal#204): `description: z.enum([...])` is a `select`. An `editWidget` or `storageRole` the author sets still wins.
+**Change**: a field name (`description`, `notes`, `email`, `media`...) or a string format no longer gives a closed choice (an enum, literals, curated `choices`, or an array of them) a free-text widget or the `content` storage role (i2mint/zodal#204): `description: z.enum([...])` is a `select`. An `editWidget` or `storageRole` the author sets still wins. In a bifurcated collection such a field moves from the content store to the metadata store: set `storageRole: 'content'` on it to keep reading values already stored there.
 
 ## The Undo window of `undoable` mutations is 10 s (behaviour change)
 

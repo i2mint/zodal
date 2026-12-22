@@ -21,7 +21,7 @@ It is written with `createElement`, so the package needs no JSX transform, and i
 | renderer registry | the `registry` prop, else `RendererRegistryProvider`'s | any `create<Lib>Registry()` (`@zodal/ui-shadcn` today) |
 | field wrapper | a `div.zodal-field[data-field]` | a host layout via `useFormConfigs` + `SchemaField` |
 | unmatched field | the registry's catch-all, or `fallback` when the best match is at `PRIORITY.FALLBACK` or below | a JSON editor fallback (lacing-ui has one) |
-| error display | a `role="alert"` line under the field (`drawErrors`) | renderers that draw `error` themselves (none of shadcn's do yet) |
+| error display | a line under the field (`drawErrors`); a failed submit focuses the first invalid control | renderers that draw `error` themselves (none of shadcn's do yet) |
 
 ## Consequences
 

@@ -14,12 +14,12 @@
 import {
   createContext,
   createElement,
+  useCallback,
   useContext,
   useEffect,
   useId,
   useMemo,
   useRef,
-  useState,
   type ComponentType,
   type ReactElement,
   type ReactNode,
@@ -158,7 +158,7 @@ export function SchemaField<V = unknown>({
   const { affordance: resolved, Renderer } = resolveFormField(reg, config, affordance, context);
   const Component = fallback && onlyCatchAll(reg, resolved, fullContext) ? fallback : Renderer;
   if (!Component) return null;
-  const props: FieldRenderProps<FormFieldConfig, V> & { idPrefix?: string } = {
+  const props: FieldRenderProps<FormFieldConfig, V> = {
     field: { value, onChange, name: config.name, ...(onBlur ? { onBlur } : {}) },
     config,
     context: fullContext,
@@ -175,28 +175,36 @@ export function SchemaField<V = unknown>({
 // SchemaForm
 // ============================================================================
 
-const CONTROLS = ['input', 'select', 'textarea', '[tabindex]'];
-const INVALID = CONTROLS.map((c) => `${c}[aria-invalid="true"]`).join(', ');
-
-/** Focus the first of `controls` that takes it (a disabled or hidden one does not), and return it. */
-function focusFirst(controls: Iterable<HTMLElement>): HTMLElement | null {
-  for (const control of controls) {
-    control.focus();
-    const active = control.ownerDocument.activeElement;
-    if (active === control || control.contains(active)) return control; // a composite may hand focus to a child
-  }
-  return null;
-}
+const CONTROLS = 'input, select, textarea, [tabindex]';
+const INVALID = '[aria-invalid="true"]';
+/** The wrapper `SchemaForm` puts around a field that has an error. */
+const INVALID_FIELD = '[data-field][data-invalid]';
 
 /**
- * Move focus to the first invalid control under `root` (`aria-invalid="true"`), or, where a
- * renderer set marks none, to the first control of the first field drawn with an error. Returns
- * the control focused, or `null`. `SchemaForm` calls it on a failed submit; call it yourself when
- * the form is not submitted as a `<form>` (a Save button in a toolbar).
+ * Move focus to the first invalid control under `root`, in page order: a control marked
+ * `aria-invalid="true"`, or a control of a field drawn with an error (the marked one first). A
+ * control that does not take focus (disabled, hidden) is passed over, and so is a field that
+ * `skip` names. Returns the control focused, or `null`. `SchemaForm` calls it on a failed submit;
+ * call it yourself when the form is not submitted as a `<form>` (a Save button in a toolbar).
  */
-export function focusFirstInvalid(root: ParentNode): HTMLElement | null {
-  const inErrorFields = CONTROLS.map((c) => `[data-invalid] ${c}`).join(', ');
-  return focusFirst(root.querySelectorAll<HTMLElement>(INVALID)) ?? focusFirst(root.querySelectorAll<HTMLElement>(inErrorFields));
+export function focusFirstInvalid(
+  root: ParentNode,
+  { skip = () => false }: { skip?: (field: string) => boolean } = {},
+): HTMLElement | null {
+  for (const el of root.querySelectorAll<HTMLElement>(`${INVALID}, ${INVALID_FIELD}`)) {
+    const field = el.closest<HTMLElement>(INVALID_FIELD);
+    if (field && skip(field.dataset.field!)) continue;
+    const controls =
+      el === field
+        ? [...el.querySelectorAll<HTMLElement>(INVALID), ...el.querySelectorAll<HTMLElement>(CONTROLS)]
+        : [el];
+    for (const control of controls) {
+      control.focus();
+      const active = control.ownerDocument.activeElement;
+      if (active === control || control.contains(active)) return control; // a composite may hand focus to a child
+    }
+  }
+  return null;
 }
 
 /**
@@ -246,8 +254,9 @@ export interface SchemaFormProps<T extends Record<string, unknown>> {
   errors?: Partial<Record<string, string>>;
   /**
    * Draw each error under its field. Turn off for a renderer set that draws its own. Default true.
-   * Messages are not live regions: a failed submit moves focus to the first invalid control, so one
-   * message is read, not all of them at once.
+   * Messages are not live regions (a form with several errors would read them all at once): in a
+   * `<form>`, a failed submit moves focus to the first invalid control instead. A form with no
+   * submit event calls `focusFirstInvalid` itself, or announces a summary of its own.
    */
   drawErrors?: boolean;
   fallback?: ComponentType<FieldRenderProps<FormFieldConfig>>;
@@ -263,9 +272,10 @@ export interface SchemaFormProps<T extends Record<string, unknown>> {
  * schema appears with no change to the host. Each field sits in a wrapper carrying
  * `data-field="<name>"`, for styling and tests; labels are the renderers' own.
  *
- * When the form (this one, or one around it) is submitted and `errors` is then not empty, focus
- * moves to the first invalid control ({@link focusFirstInvalid}). Errors that arrive later count
- * for that submit until a field changes, so a check made while typing never takes the focus.
+ * When the `<form>` (this one, or one around it) is submitted and ends with `errors`, focus moves
+ * to the first invalid control ({@link focusFirstInvalid}). Errors that arrive later count for that
+ * submit until something is typed in the form, so a check made while typing never takes the focus.
+ * Pass a new `errors` object when validation has run again.
  */
 export function SchemaForm<T extends Record<string, unknown>>({
   collection,
@@ -289,8 +299,7 @@ export function SchemaForm<T extends Record<string, unknown>>({
   const latest = useRef(value);
   latest.current = value;
   const errorIdBase = useId();
-  const hasErrors = configs.some((c) => errors?.[c.name]);
-  const { rootRef, settle } = useFocusOnFailedSubmit(hasErrors);
+  const { rootRef, onEdit } = useFocusOnFailedSubmit(errors, as);
   const children = configs.map((base) => {
     const affordance = collection.fieldAffordances[base.name];
     if (!affordance) return null;
@@ -304,7 +313,7 @@ export function SchemaForm<T extends Record<string, unknown>>({
         className: 'zodal-field',
         'data-field': base.name,
         ...(error ? { 'data-invalid': '' } : {}),
-        // A group, so that reaching the control reads the field's name and its message.
+        // A group described by the message, for a renderer that does not link its control to it.
         ...(error && drawErrors ? { role: 'group', 'aria-label': config.label, 'aria-describedby': errorId } : {}),
       },
       createElement(SchemaField, {
@@ -314,7 +323,7 @@ export function SchemaForm<T extends Record<string, unknown>>({
         onChange: (next: unknown) => {
           const whole = { ...latest.current, [base.name]: next } as T;
           latest.current = whole;
-          settle();
+          onEdit(base.name);
           onChange(whole, { name: base.name, value: next });
         },
         registry: reg,
@@ -335,27 +344,59 @@ export function SchemaForm<T extends Record<string, unknown>>({
 
 /**
  * Focus the first invalid control once per submit that ends with errors. The listener is on the
- * form element itself, so it works for `as="form"` and for a host's own `<form>` around the fields.
+ * `<form>`, this one or the host's around the fields.
+ *
+ * At the submit, `errors` may still be the previous ones, and stay so while a host validates
+ * asynchronously. So the decision waits until the event is over (a host that validates in its
+ * handler has rendered by then), and an error on a field edited since `errors` last changed is
+ * not trusted: the next `errors` decide.
  */
-function useFocusOnFailedSubmit(hasErrors: boolean) {
+function useFocusOnFailedSubmit(errors: Partial<Record<string, string>> | undefined, as: string) {
   const rootRef = useRef<HTMLElement>(null);
+  const latest = useRef(errors);
+  const edited = useRef(new Set<string>());
   const awaiting = useRef(false);
-  // Counted in state, so that a submit which changes nothing else (the same errors) is acted on too.
-  const [submits, setSubmits] = useState(0);
+
+  const tryFocus = useCallback((): void => {
+    const isStale = (name: string): boolean => edited.current.has(name);
+    const root = rootRef.current;
+    if (!awaiting.current || !root) return;
+    if (!Object.entries(latest.current ?? {}).some(([name, error]) => error && !isStale(name))) return;
+    // From the form, so that two sections of one form agree on which control is first.
+    if (focusFirstInvalid(root.closest('form') ?? root, { skip: isStale })) awaiting.current = false;
+  }, []);
+
+  useEffect(() => {
+    latest.current = errors;
+    edited.current.clear();
+    tryFocus();
+  }, [errors, tryFocus]);
+
   useEffect(() => {
     const form = rootRef.current?.closest('form');
     if (!form) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const onSubmit = (): void => {
-      awaiting.current = true;
-      setSubmits((n) => n + 1);
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        awaiting.current = true;
+        tryFocus();
+      });
     };
+    // Typing anywhere in the form ends the wait: errors that come of it never take the focus.
+    const onInput = (): void => void (awaiting.current = false);
     form.addEventListener('submit', onSubmit);
-    return () => form.removeEventListener('submit', onSubmit);
-  }, []);
-  useEffect(() => {
-    if (!awaiting.current || !hasErrors || !rootRef.current) return;
+    form.addEventListener('input', onInput);
+    return () => {
+      clearTimeout(timer);
+      form.removeEventListener('submit', onSubmit);
+      form.removeEventListener('input', onInput);
+    };
+  }, [as, tryFocus]);
+
+  const onEdit = (name: string): void => {
     awaiting.current = false;
-    focusFirstInvalid(rootRef.current);
-  }, [submits, hasErrors]);
-  return { rootRef, settle: () => void (awaiting.current = false) };
+    edited.current.add(name);
+  };
+  return { rootRef, onEdit };
 }
