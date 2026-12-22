@@ -391,24 +391,40 @@ function hasSecretsIn(descriptor: ProviderDescriptor, options: unknown): boolean
   }
   return paths.some((p) => valuesAtPath(options, p).some((v) => v !== undefined && v !== null && v !== ''))
     || secretValues(options, paths).length > 0
-    || hasSecretNamedKey(options, 0, new WeakSet());
+    || hasSecretNamedKey(options);
+}
+
+/** The named values of an object, a `Map`, a `Headers` or a list: a `[name, value]` pair is one (HTTP header tuples). */
+function namedEntries(value: object): [unknown, unknown][] {
+  if (value instanceof Map) return [...value.entries()];
+  if (Array.isArray(value)) {
+    const items = value.map((v, i): [unknown, unknown] => [i, v]);
+    return value.length === 2 && typeof value[0] === 'string' ? [[value[0], value[1]], ...items] : items;
+  }
+  if (typeof Headers === 'function' && value instanceof Headers) return [...value.entries()];
+  return Object.entries(value);
 }
 
 /**
- * A secret-named key with a value anywhere in the plain parts of `value` (record keys, loose-object extras).
- * Not core's `holdsSecretName`, which also walks class instances: options may hold a live client.
+ * The values under a secret-named key anywhere in `value` (record keys, loose-object extras, header pairs).
+ * With `plainOnly`, class instances other than a `Map` or a `Headers` are not entered: options may hold a live client.
  */
-function hasSecretNamedKey(value: unknown, depth: number, seen: WeakSet<object>): boolean {
-  if (value === null || typeof value !== 'object' || depth > 32 || seen.has(value)) return false;
+function* secretNamedValues(value: unknown, plainOnly: boolean, depth = 0, seen = new WeakSet<object>()): Generator<unknown> {
+  if (value === null || typeof value !== 'object' || depth > 32 || seen.has(value)) return;
   seen.add(value);
-  if (Array.isArray(value)) {
-    if (value.length === 2 && typeof value[0] === 'string' && isSecretName(value[0]) && value[1] != null) return true;
-    return value.some((v) => hasSecretNamedKey(v, depth + 1, seen));
+  const isPlain = Array.isArray(value) || value instanceof Map || Object.getPrototypeOf(value) === Object.prototype
+    || (typeof Headers === 'function' && value instanceof Headers);
+  if (plainOnly && !isPlain) return;
+  for (const [k, v] of namedEntries(value)) {
+    if (typeof k === 'string' && isSecretName(k)) yield v;
+    yield* secretNamedValues(v, plainOnly, depth + 1, seen);
   }
-  if (Object.getPrototypeOf(value) !== Object.prototype) return false;
-  return Object.entries(value).some(
-    ([k, v]) => (isSecretName(k) && v !== undefined && v !== null && v !== '' && v !== false) || hasSecretNamedKey(v, depth + 1, seen),
-  );
+}
+
+/** Is there a value under a secret-named key? Not core's `holdsSecretName`, which also walks class instances. */
+function hasSecretNamedKey(options: unknown): boolean {
+  for (const v of secretNamedValues(options, true)) if (v !== undefined && v !== null && v !== '' && v !== false) return true;
+  return false;
 }
 
 function valuesAtPath(value: unknown, path: SecretPath): unknown[] {
@@ -453,17 +469,7 @@ const MIN_SCRUBBED_LENGTH = 4;
 /** The secret option values to look for in a provider's errors: at secret paths, and under secret-looking keys. */
 function secretNeedles(descriptor: ProviderDescriptor, options: unknown): string[] {
   const found = new Set(secretValues(options, secretOptionPaths(descriptor, options)));
-  const walk = (value: unknown, depth: number, seen: WeakSet<object>): void => {
-    if (value === null || typeof value !== 'object' || depth > 32 || seen.has(value)) return;
-    seen.add(value);
-    const entries: [unknown, unknown][] =
-      value instanceof Map ? [...value.entries()] : Array.isArray(value) ? value.map((v, i) => [i, v]) : Object.entries(value);
-    for (const [k, v] of entries) {
-      if (typeof k === 'string' && isSecretName(k)) for (const x of secretValues({ v }, [['v']])) found.add(x);
-      walk(v, depth + 1, seen);
-    }
-  };
-  walk(options, 0, new WeakSet());
+  for (const v of secretNamedValues(options, false)) for (const x of secretValues({ v }, [['v']])) found.add(x);
   return [...found].filter((v) => v.length >= MIN_SCRUBBED_LENGTH);
 }
 

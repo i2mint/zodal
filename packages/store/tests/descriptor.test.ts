@@ -521,3 +521,31 @@ describe('errors of a created provider (#27)', () => {
     await expect(p.getList({})).resolves.toBeDefined();
   });
 });
+
+describe('secrets in header pairs, a Map or a Headers', () => {
+  const S = 'Bearer sk-live-SECRET123';
+  const shapes: [string, z.ZodType, unknown][] = [
+    ['a record', z.record(z.string(), z.string()), { Accept: 'json', Authorization: S }],
+    ['pairs', z.array(z.tuple([z.string(), z.string()])), [['Accept', 'json'], ['Authorization', S]]],
+    ['one pair', z.tuple([z.string(), z.string()]), ['Authorization', S]],
+    ['a Map', z.map(z.string(), z.string()), new Map([['Accept', 'json'], ['Authorization', S]])],
+    ['a Headers', z.instanceof(Headers), new Headers({ Accept: 'json', Authorization: S })],
+    ['a Map of records', z.map(z.string(), z.record(z.string(), z.string())), new Map([['eu', { Authorization: S }]])],
+  ];
+  it.each(shapes)('%s: no error shows one, at creation or later', async (_, headers, value) => {
+    const make = (create: () => any) => withOptions('hdrs', z.object({ headers }), { capabilities: undefined, create });
+    const early = await rejectionOf(createFromDescriptor(make(() => { throw new Error(`401 for ${S}`); }), { headers: value }));
+    expect(early.message).not.toContain('SECRET123');
+    const provider = await createFromDescriptor(
+      make(() => ({ ...createInMemoryProvider([]), getList: async () => { throw new Error(`401 for ${S} at json`); } })),
+      { headers: value },
+    );
+    const late = await rejectionOf(provider.getList({}));
+    expect(late.message).toBe('401 for [secret] at json');
+  });
+
+  it('a pair that names no secret hides nothing', async () => {
+    const plain = withOptions('plain', z.object({ sort: z.array(z.string()) }), { capabilities: undefined, create: () => { throw new Error('no such column: name'); } });
+    expect((await rejectionOf(createFromDescriptor(plain, { sort: ['name', 'asc'] }))).message).toContain('no such column: name');
+  });
+});
