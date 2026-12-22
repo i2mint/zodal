@@ -509,8 +509,9 @@ function scrubProviderErrors<P extends object>(provider: P, needles: readonly st
       return WITHHELD; // e.g. a value encodeURIComponent cannot encode
     }
   };
-  // Withholding every text (no needles), what callers test an error by is kept (NotFound, ENOENT).
-  const keep = needles ? undefined : isErrorType;
+  // What callers test an error by is kept: with the values known, a name in our own list, which a
+  // secret may be a part of (`Found`); withholding every text (no needles), also what its class declares, and codes.
+  const keep = needles ? (text: string, field: 'name' | 'code') => field === 'name' && TESTED_NAMES.has(text) : isErrorType;
   const scrub = (thrown: unknown): unknown => {
     try {
       return scrubThrown(thrown, { clean, keep, cleanKey: needles ? clean : undefined });

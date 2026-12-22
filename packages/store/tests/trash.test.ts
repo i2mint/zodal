@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { selectMatching, resolveView } from '@zodal/core';
+import { selectMatching, resolveView, type FilterExpression } from '@zodal/core';
 import { createInMemoryProvider, withTrash, TRASH_FIELD } from '../src/index.js';
 import { providerContract } from '../src/testing.js';
-import type { DataProvider } from '../src/data-provider.js';
+import type { DataProvider, GetListParams } from '../src/data-provider.js';
 
 type Song = { id: string; title: string; genre: string; deletedAt?: string | number | null };
 const seed = (): Song[] => [
@@ -138,5 +138,108 @@ describe('withTrash', () => {
     await songs.deleteIfVersion!('s1', 1);
     expect(calls).toEqual([['s1', { deletedAt: 7 }, 1]]);
     expect(withTrash({ ...base, updateIfVersion: undefined } as DataProvider<Song>).deleteIfVersion).toBeUndefined();
+  });
+});
+
+describe('withTrash: reading many ids (#183)', () => {
+  /** A store that counts its reads; `filters`: it says it answers filters itself. */
+  function counting(capabilities: Record<string, unknown> = {}, over: Partial<DataProvider<Song>> = {}) {
+    const base = createInMemoryProvider<Song>(Array.from({ length: 30 }, (_, i) => ({ id: `s${i}`, title: `T${i}`, genre: 'jazz' })));
+    const reads = { one: 0, list: 0, atOnce: 0, most: 0 };
+    const store: DataProvider<Song> = {
+      ...base,
+      getOne: async (id) => {
+        reads.one++;
+        reads.most = Math.max(reads.most, ++reads.atOnce);
+        await new Promise((done) => setTimeout(done, 1));
+        reads.atOnce--;
+        return base.getOne(id);
+      },
+      getList: async (params) => (reads.list++, base.getList(params)),
+      getCapabilities: () => ({ ...base.getCapabilities!(), ...capabilities }) as never,
+      ...over,
+    };
+    return { base, store, reads };
+  }
+  const all = Array.from({ length: 30 }, (_, i) => `s${i}`);
+
+  it('one query where the store filters; only an id it does not give is read by itself', async () => {
+    for (const caps of [{ serverFilter: true }, { serverFilter: ['id', 'deletedAt'] }, { serverFilter: true, filterOperators: { '*': ['eq', 'in', 'isNull'] } }]) {
+      const { base, store, reads } = counting(caps);
+      expect(await withTrash(store).moveToTrash(all.slice(5))).toEqual(all.slice(5));
+      expect(reads).toMatchObject({ one: 0, list: 1 });
+      await base.update('s7', { deletedAt: 'before' });
+      expect(await withTrash(store).moveToTrash(all.slice(0, 8))).toEqual(all.slice(0, 5));
+      expect(reads).toMatchObject({ one: 3, list: 2 });
+      expect((await base.getOne('s7')).deletedAt).toBe('before');
+    }
+  });
+
+  it('a store that answers with trashed items too gives none a new mark, and none is edited', async () => {
+    const drops: ((params: GetListParams) => GetListParams)[] = [
+      (params) => ({ ...params, filter: (params.filter as { and?: FilterExpression[] })?.and?.find((f) => (f as { operator?: string }).operator === 'in') ?? params.filter }), // no `isNull`
+      ({ filter: _, ...params }) => params, // no filter at all
+    ];
+    for (const drop of drops) {
+      const { base, store } = counting({ serverFilter: true });
+      await base.update('s1', { deletedAt: 'before' });
+      const songs = withTrash({ ...store, getList: (params) => store.getList(drop(params)) }, { stamp: () => 'now' });
+      await songs.updateMany(['s1', 's2'], { genre: 'new' });
+      expect((await base.getOne('s1')).genre).not.toBe('new');
+      expect((await base.getOne('s2')).genre).toBe('new');
+      expect(await songs.moveToTrash(['s1', 's2'])).toEqual(['s2']);
+      await songs.deleteMany(['s1', 's3']);
+      expect((await base.getOne('s1')).deletedAt).toBe('before');
+      expect((await base.getOne('s3')).deletedAt).toBe('now');
+    }
+  });
+
+  it('a store that cannot say what it filters on is read by id', async () => {
+    const { store, reads } = counting({ serverFilter: true });
+    const songs = withTrash({ ...store, getCapabilities: () => { throw new Error('offline'); } });
+    expect(await songs.moveToTrash(['s1', 's2'])).toEqual(['s1', 's2']);
+    expect(reads).toMatchObject({ one: 2, list: 0 });
+  });
+
+  it('a list that still shows an old mark, or shows none, neither skips an item nor marks it twice', async () => {
+    const { base, store } = counting({ serverFilter: true });
+    const songs = withTrash(store, { stamp: () => 'now' });
+    await base.update('s1', { deletedAt: 'before' });
+    const old = structuredClone((await base.getList({})).data);
+    const listing = (rows: Song[]) => withTrash({ ...store, getList: (params) => createInMemoryProvider<Song>(structuredClone(rows)).getList(params) }, { stamp: () => 'now' });
+    await songs.restore(['s1']);
+    await listing(old).deleteMany(['s1', 's2']); // the list lags behind the restore
+    expect((await base.getOne('s1')).deletedAt).toBe('now');
+    // The store filters on the mark, and leaves it out of the rows it lists.
+    const summary = withTrash({ ...store, getList: async (params) => { const got = await base.getList(params); return { ...got, data: got.data.map(({ deletedAt: _, ...row }) => row as Song) }; } }, { stamp: () => 'later' });
+    expect(await summary.moveToTrash(['s1', 's3'])).toEqual(['s3']);
+    expect((await base.getOne('s1')).deletedAt).toBe('now');
+  });
+
+  it('else one by one, a few at once: no filter in the store, none on the id, or an id read by `idOf`', async () => {
+    for (const [caps, options] of [
+      [{}, {}],
+      [{ serverFilter: ['genre'] }, {}],
+      [{ serverFilter: ['id'] }, {}], // the mark would be filtered in JS
+      [{ serverFilter: true, filterOperators: { id: ['eq'] } }, {}],
+      [{ serverFilter: true }, { idOf: (s: Song) => s.id }],
+      [{}, { concurrency: 3 }],
+    ] as const) {
+      const { store, reads } = counting(caps);
+      expect(await withTrash(store, options).moveToTrash(all)).toEqual(all);
+      expect(reads).toMatchObject({ one: 30, list: 0, most: 'concurrency' in options ? 3 : 8 });
+    }
+    expect(() => withTrash(counting().store, { concurrency: 0 })).toThrow(RangeError);
+  });
+
+  it('an id the query does not find is asked for by itself: a list that lags, or an answer from a cache', async () => {
+    const { base, store, reads } = counting({ serverFilter: true }, { getList: async () => ({ data: [], total: 0 }) });
+    expect(await withTrash(store).moveToTrash(['s1', 'nope'])).toEqual(['s1']);
+    expect((await base.getOne('s1')).deletedAt).toBeTruthy();
+    expect(reads.one).toBe(2);
+    const elsewhere = counting({ serverFilter: true }, { getList: async () => { throw new Error('no column "id"'); } });
+    expect(await withTrash(elsewhere.store).moveToTrash(['s1', 's2'])).toEqual(['s1', 's2']);
+    const offline = { ...store, getOne: async () => { throw new Error('offline'); } } as DataProvider<Song>;
+    await expect(withTrash(offline).deleteMany(['s1', 's2'])).rejects.toThrow('offline');
   });
 });

@@ -1,8 +1,11 @@
 /**
  * Reading items by id in a few requests: an `in` filter on the field that holds the ids, in
- * chunks. Shared by the bifurcated provider and `resolveSelectionItems`; internal to the package.
+ * chunks, or one by one, a few at once. Shared by the bifurcated provider, `resolveSelectionItems` and
+ * `withTrash`; internal to the package.
  */
 
+import type { ItemId } from '@zodal/core';
+import { isNotFound } from './not-found.js';
 import type { DataProvider } from './data-provider.js';
 
 /** Ids asked for in one `in` query: short enough for a GET URL (PostgREST, HTTP backends). */
@@ -104,5 +107,53 @@ export async function getManyByField<T>(
       { pageSize: BY_IDS_PAGE, done: () => !wanted.size },
     );
   }
+  return found;
+}
+
+/** The items of `ids` that exist, by id: `in` queries on `idField` when given, else `getOne` with a cap. */
+export async function fetchByIds<T>(
+  provider: DataProvider<T>,
+  ids: readonly ItemId[],
+  { idField, concurrency = 8 }: { idField?: string; concurrency?: number } = {},
+): Promise<Map<ItemId, T>> {
+  if (!ids.length) return new Map();
+  const declared = idField === undefined ? undefined : provider.getCapabilities?.()?.filterOperators;
+  const ops = declared && (declared[idField!] ?? declared['*']); // '*': the list for every field without its own
+  if (idField !== undefined && (!ops || ops.includes('in'))) return getManyByField(provider, idField, ids);
+  if (idField !== undefined && !ops!.includes('eq')) {
+    throw new TypeError(`resolveSelectionItems: the provider takes neither 'in' nor 'eq' on '${idField}'; it cannot be asked for items by it`);
+  }
+  // With idField, the keys may not be the provider's ids: ask by the field (eq), never getOne. A
+  // row counts only when its field is the key (a provider may ignore a filter); a key that reads
+  // as a number is also asked as one, as the 'in' path does.
+  const byField = async (id: ItemId): Promise<T | undefined> => {
+    const field = idField!;
+    const values: unknown[] = [id];
+    if (typeof id === 'string' && /^-?\d+$/.test(id) && Number.isSafeInteger(Number(id))) values.push(Number(id));
+    for (const value of values) {
+      const { data } = await provider.getList({ filter: { field, operator: 'eq', value }, pagination: { page: 1, pageSize: 1 } });
+      const row = data.find((r) => String((r as Record<string, unknown>)[field]) === String(id));
+      if (row !== undefined) return row;
+    }
+    return undefined;
+  };
+  const found = new Map<ItemId, T>();
+  let next = 0;
+  let failed = false;
+  const worker = async () => {
+    while (!failed && next < ids.length) {
+      const id = ids[next++]!;
+      try {
+        const item = idField === undefined ? await provider.getOne(id) : await byField(id);
+        if (item != null) found.set(id, item);
+      } catch (e) {
+        // A list query has no "absent item" error (an absent item is an empty result), so its errors always reject.
+        if (idField === undefined && isNotFound(e)) continue;
+        failed = true; // the others stop asking
+        throw e;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, worker));
   return found;
 }
