@@ -87,6 +87,10 @@ export type StoredView = z.infer<typeof StoredViewSchema>;
 /** The slice of a `DataProvider` the views are stored through. */
 export interface ViewStoreProvider {
   getList(params: Record<string, unknown>): Promise<{ data: unknown[] }>;
+  /**
+   * Must reject with `NotFound` (`isNotFound` of `@zodal/store` goes by the name), or give nothing,
+   * for a view that is not there: any other failure reads as "cannot tell", and the view stays.
+   */
   getOne(id: string): Promise<unknown>;
   create(item: StoredView): Promise<unknown>;
   update(id: string, patch: Partial<StoredView>): Promise<unknown>;
@@ -285,8 +289,8 @@ export interface ViewStoreState {
    * "This view's filter could not be read". A view with only an ordering or presentation part set
    * aside can be shown (in its base's order, its base's presentation). What a view inherits from a
    * record that cannot be read, or from one that is missing, counts as set aside too: of a missing
-   * one, or one whose overlay cannot be read, its whole membership and its ordering, unless the view
-   * sets or clears them itself. Keyed by view id, with no
+   * one, or one whose overlay cannot be read, every part the view does not set or clear itself.
+   * Keyed by view id, with no
    * prototype (an id may be `__proto__`): test a key with `Object.hasOwn` or `in`.
    */
   unreadable: Record<string, UnreadableView>;
@@ -346,8 +350,9 @@ export interface ViewStore {
   /**
    * Save the draft as a new view, and show it; unless the person went to another view meanwhile
    * (they stay there), or the view it rests on was rewritten meanwhile with a filter this version
-   * cannot read: then what was shown stays, as changes over "All". The view it would rest on is read
-   * first: when it was deleted elsewhere, the new one is saved whole.
+   * cannot read: then what was shown stays, as changes over "All". The new view looks as
+   * what is shown, also when the view it rests on changed elsewhere since it was read; when that one
+   * is gone, or cannot be read, the new one is saved whole.
    */
   saveAs(name: string, options?: SaveAsOptions): Promise<View>;
   rename(id: string, name: string): Promise<View>;
@@ -433,22 +438,20 @@ export function createViewStore(
   type Unreadable = { base: unknown; aside?: { set: string[]; cleared: string[] } };
   /** Stored records this store could not read, by id (still taken). */
   let unreadableIds = new Map<string, Unreadable>();
-  /** What a base that is missing or cannot be read at all may hold, of the parts that decide which items show and in what order. */
-  const OF_UNKNOWN_BASE = VIEW_PARTS.filter((part) => part === 'ordering' || isMembershipPart(part));
   const asideIn = (id: string) => setAside.get(id) ?? unreadableIds.get(id)?.aside;
   const setAsideIn = (id: string): readonly string[] => asideIn(id)?.set ?? [];
   /**
    * The layers of a view, lowest first (a system view is one layer over the default). `unknownBase`:
-   * something below it is missing or cannot be read, so what it holds is not known. `without` ends
+   * something below it is missing or cannot be read, so it may hold any part. `without` ends
    * the layers at that view, as if nothing were stored there or below.
    */
-  const layersOf = (id: string, without?: string): { layers: ViewLayer[]; broken?: string; unknownBase?: boolean } => {
+  const layersOf = (id: string, without?: string): { layers: ViewLayer[]; broken?: string; unknownBase?: boolean; loops?: boolean } => {
     const layers: ViewLayer[] = [];
     const seen = new Set<string>();
     let broken: string | undefined;
     let cur: string | null | undefined = id;
     while (cur != null && cur !== without) {
-      if (seen.has(cur)) return { layers, broken: broken ?? `its bases loop through '${cur}'` };
+      if (seen.has(cur)) return { layers, broken: broken ?? `its bases loop through '${cur}'`, loops: true };
       seen.add(cur);
       const sys = systemById.get(cur);
       if (sys) {
@@ -460,9 +463,9 @@ export function createViewStore(
       if (blind) {
         broken ??= `its base '${cur}' cannot be read`;
         const { base, aside } = blind;
-        if (!aside || (base != null && typeof base !== 'string')) return { layers, broken, unknownBase: true };
-        // Its overlay can be read: only the parts it holds are not known here, and what is below it counts.
+        // When its overlay can be read, only the parts it holds are not known here, and what is below it counts.
         layers.unshift({ source: cur, overlay: emptyViewOverlay() });
+        if (!aside || (base != null && typeof base !== 'string')) return { layers, broken, unknownBase: true };
         cur = base as string | null | undefined;
         continue;
       }
@@ -486,7 +489,7 @@ export function createViewStore(
       for (const part of setAsideIn(layer.source)) if (!covered.has(part)) parts.add(part);
       for (const part of [...Object.keys(layer.overlay.values), ...layer.overlay.unset, ...(asideIn(layer.source)?.cleared ?? [])]) covered.add(part);
     }
-    if (unknownBase) for (const part of OF_UNKNOWN_BASE) if (!covered.has(part)) parts.add(part);
+    if (unknownBase) for (const part of VIEW_PARTS) if (!covered.has(part)) parts.add(part);
     return [...parts];
   };
   const reindex = () => {
@@ -526,7 +529,7 @@ export function createViewStore(
     if (source == null) return out;
     const uncovered = new Set(unreadableIn(source));
     const { layers, unknownBase } = layersOf(source);
-    for (const part of [...layers.flatMap((layer) => setAsideIn(layer.source)), ...(unknownBase ? OF_UNKNOWN_BASE : [])]) {
+    for (const part of [...layers.flatMap((layer) => setAsideIn(layer.source)), ...(unknownBase ? VIEW_PARTS : [])]) {
       if (!uncovered.has(part) || touches(extra, part)) out.add(part);
     }
     return out;
@@ -604,7 +607,7 @@ export function createViewStore(
   const uniqueId = async (name: string): Promise<string> => {
     const base = name.trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '') || 'view';
     let id = base;
-    for (let n = 2; await isTaken(id); n++) id = `${base}-${n}`;
+    for (let n = 2; await isTaken(id).catch(() => true); n++) id = `${base}-${n}`;
     return id;
   };
   /**
@@ -857,7 +860,7 @@ export function createViewStore(
     const base = stored.has(id) ? stored.get(id)!.base : unreadableIds.get(id)?.base;
     return typeof base === 'string' ? base : undefined;
   };
-  const idOf = (read: ReadRecord): unknown => (read.raw as { id?: unknown } | null)?.id;
+  const idOf = (read: ReadRecord): unknown => (read.migrated as { id?: unknown } | null)?.id ?? (read.raw as { id?: unknown } | null)?.id;
   /**
    * The records of a list. One that this store holds and the list leaves out, or gives in an older
    * version, is read by itself: a view is not taken for gone, nor put back as it was, because a list
@@ -885,9 +888,26 @@ export function createViewStore(
         if (isBelow(id)) throw error;
         return undefined;
       });
-      if (at >= 0) reads.splice(at, 1);
+      const fresh = now?.raw ? [now.raw] : [];
+      if (at >= 0) reads.splice(at, 1, ...fresh); // where it was: the order is the list's
+      else reads.push(...fresh);
       if (!now) kept.push(id);
-      else if (now.raw) reads.push(now.raw);
+    }
+    // One written here and gone since (removed), which the list still has.
+    for (const read of [...reads]) {
+      const id = idOf(read);
+      if (typeof id !== 'string' || !touched.has(id) || stored.has(id) || unreadableIds.has(id)) continue;
+      const now = await storedVersion(id).catch(() => undefined);
+      if (now) reads.splice(reads.indexOf(read), 1, ...(now.raw ? [now.raw] : []));
+    }
+    // A base that the list leaves out: without it, no view over it could be shown.
+    const asked = new Set<unknown>([...reads.map(idOf), ...kept, removing?.rec.id]);
+    for (const read of reads) { // also those added on the way
+      const { base } = (read.migrated ?? {}) as { base?: unknown };
+      if (typeof base !== 'string' || asked.has(base) || systemById.has(base)) continue;
+      asked.add(base);
+      const now = await storedVersion(base).catch(() => undefined);
+      if (now?.raw) reads.push(now.raw);
     }
     return { reads, kept };
   };
@@ -952,10 +972,10 @@ export function createViewStore(
           else setAside.delete(id);
         }
         for (const rec of stored.values()) {
-          const { broken } = layersOf(rec.id);
+          const { broken, loops } = layersOf(rec.id);
           if (!broken) continue;
           const unknown = unreadableIn(rec.id);
-          report(rec, new Error(`view '${rec.id}': ${broken}; ${unknown.length ? `its ${unknown.join(', ')} may not be what it shows` : 'what it shows is not affected'}`));
+          report(rec, new Error(`view '${rec.id}': ${broken}; ${unknown.length ? `its ${unknown.join(', ')} may not be what it shows` : loops ? 'it shows what the views of the loop set, over the default view' : 'what it shows does not come from there'}`));
         }
         hydrated = true;
         reindex();
@@ -1007,31 +1027,42 @@ export function createViewStore(
     };
     overlayOn(onto);
     const create = async () => {
-      // Removed while this waited, or elsewhere since the last read (or no longer readable): what is
-      // shown is saved whole, over the default view.
-      const isThere = onto !== undefined && byId.has(onto) && (!stored.has(onto) || (await storedVersion(onto)).rec !== undefined);
-      const below = isThere ? onto : undefined;
-      const rec = StoredViewSchema.parse({ id: viewId, name, scope, version: 1, ...(below !== undefined ? { base: below } : {}), overlay: overlayOn(below) });
+      // Taken over the view below as it is stored now, so that the new one looks as what is shown. When
+      // that view is gone (removed while this waited, or elsewhere), or holds a filter this version
+      // cannot read and what is shown does not replace, the new one is saved whole, over the default view.
+      const isStored = onto !== undefined && stored.has(onto);
+      const read = isStored ? await readBelow(onto) : undefined;
+      let below = onto !== undefined && byId.has(onto) && (!isStored || read) ? onto : undefined;
+      const overlayNow = () => {
+        try {
+          return overlayOn(below);
+        } catch {
+          return overlayOn((below = undefined));
+        }
+      };
+      const overlay = read ? asIfRead(read, overlayNow) : overlayNow();
+      const rec = StoredViewSchema.parse({ id: viewId, name, scope, version: 1, ...(below !== undefined ? { base: below } : {}), overlay });
       await provider.create(rec);
+      const isThere = byId.has(shown.activeId);
+      const { draft, modified } = state;
+      if (read) adopt(read);
       stored.set(viewId, rec);
       setAside.delete(viewId);
       unreadableIds.delete(viewId);
       touch(viewId);
       reindex();
+      if (moves === shown.moves) {
+        activeId = viewId;
+        // Edited since, or its base rewritten by a newer version meanwhile; not "All" where a removal of the view left the person.
+        const shownNow = isThere || modified ? draft : shown.draft;
+        changes = changesFor(viewId, shownNow);
+        keepShownIfUnreadable(shownNow);
+      } // else the person went to another view meanwhile: they stay there
+      emit();
+      return viewOrThrow(viewId);
     };
     // After what is being written to the view below it: one being removed must not get a new view over it.
-    await (onto !== undefined && stored.has(onto) ? serial(onto, create) : create());
-    if (moves !== shown.moves) {
-      emit(); // the person went to another view meanwhile: they stay there
-      return viewOrThrow(viewId);
-    }
-    activeId = viewId;
-    // Edited since, or its base rewritten by a newer version meanwhile; not "All" where a removal of the view left the person.
-    const shownNow = byId.has(shown.activeId) || state.modified ? state.draft : shown.draft;
-    changes = changesFor(viewId, shownNow);
-    keepShownIfUnreadable(shownNow);
-    emit();
-    return viewOrThrow(viewId);
+    return onto !== undefined && stored.has(onto) ? serial(onto, create) : create();
   };
 
   const refresh = async (): Promise<ViewStoreState> => {
@@ -1143,6 +1174,42 @@ export function createViewStore(
     }
   };
   /** The views made over `id` (not itself, which a damaged record may name). */
+  /** A record read by itself, and what this store held for its id when the read started. */
+  type ReadAlone = { rec: StoredView; raw: ReadRecord; held: StoredView | undefined };
+  /** The views `id` rests on, itself first, as stored now. `undefined` when one is gone or cannot be read: nothing can rest on `id` then. */
+  const readBelow = async (id: string): Promise<Map<string, ReadAlone> | undefined> => {
+    const read = new Map<string, ReadAlone>();
+    for (let cur: string | null | undefined = id; cur != null && !systemById.has(cur) && !read.has(cur); cur = read.get(cur)!.rec.base) {
+      const held = stored.get(cur);
+      const { rec, raw } = await storedVersion(cur);
+      if (!rec || !raw) return undefined;
+      read.set(cur, { rec, raw, held });
+    }
+    return read;
+  };
+  /** Take records read by themselves, except where this store wrote or read another since. */
+  const adopt = (read: ReadonlyMap<string, ReadAlone>) => {
+    for (const [id, { rec, raw, held }] of read) {
+      if (stored.get(id) !== held) continue;
+      take(rec, held);
+      noteSetAside(rec, raw);
+      unreadableIds.delete(id);
+      touch(id);
+    }
+    reindex();
+  };
+  /** What `job` gives with those records taken, and nothing changed after it. */
+  const asIfRead = <R>(read: ReadonlyMap<string, ReadAlone>, job: () => R): R => {
+    const before = [stored, setAside, unreadableIds] as const;
+    [stored, setAside, unreadableIds] = [new Map(stored), new Map(setAside), new Map(unreadableIds)];
+    try {
+      adopt(read);
+      return job();
+    } finally {
+      [stored, setAside, unreadableIds] = before;
+      reindex();
+    }
+  };
   const childrenOf = (id: string) => [...stored.values()].filter((s) => s.base === id && s.id !== id);
   const forget = (id: string) => {
     stored.delete(id);

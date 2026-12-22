@@ -1480,9 +1480,11 @@ describe('saved-view store: what a link or a refresh left does not outlive it (#
     const create = storage.create.bind(storage);
     let go!: () => void;
     const gate = new Promise<void>((done) => (go = done));
-    storage.create = async (x: never) => (await gate, create(x));
+    let asked!: () => void;
+    const creating = new Promise<void>((done) => (asked = done));
+    storage.create = async (x: never) => (asked(), await gate, create(x));
     const saving = views.saveAs('Mine');
-    await Promise.resolve();
+    await creating; // after the last read of the base
     await remote('j', { [F]: badFilter });
     go();
     await saving;
@@ -1736,6 +1738,39 @@ describe('saved-view store: edge cases (#221)', () => {
     expect(views.get()).toMatchObject({ activeId: 'mine', modified: false, draft: { membership: jazzRule, ordering: byPlays } });
   });
 
+  it('saveAs over a view changed elsewhere looks as what was shown, also after the next read', async () => {
+    const rewrite = (filter: unknown) => (storage: ReturnType<typeof memory>) => storage.update('team', { version: 2, overlay: { values: { 'membership.rule.filter': filter }, unset: [] } } as never);
+    const cases = {
+      'another filter': ['team', rewrite(rockRule.rule.filter)],
+      'a filter this version cannot read': ['team', rewrite({ field: 'genre', operator: 'soundsLike', value: 'jazz' })],
+      'the one below it changed': ['mid', rewrite(rockRule.rule.filter)],
+      'the one below it deleted': ['mid', (storage: ReturnType<typeof memory>) => storage.delete('team')],
+    } as const;
+    for (const [what, [from, change]] of Object.entries(cases)) {
+      const { storage, views } = await opened([over('team', 'jazz'), over('mid', undefined, { base: 'team' })]);
+      views.select(from);
+      views.edit({ ordering: byPlays });
+      await change(storage);
+      await views.saveAs('Mine');
+      for (const _ of ['saved', 'read again']) {
+        expect(views.get(), what).toMatchObject({ activeId: 'mine', modified: false, draft: { membership: jazzRule, ordering: byPlays } });
+        expect(views.get().unreadable.mine?.showable ?? true, what).toBe(true);
+        await views.refresh();
+      }
+    }
+  });
+
+  it('saveAs over a view whose new filter cannot be read, with none shown, rests on nothing', async () => {
+    const { storage, views } = await opened([over('team', undefined)]);
+    views.select('team');
+    await storage.update('team', { version: 2, overlay: { values: { 'membership.rule.filter': { field: 'genre', operator: 'soundsLike', value: 'x' } }, unset: [] } } as never);
+    views.edit({ ordering: byPlays });
+    await views.saveAs('Mine');
+    expect(((await storage.getOne('mine')) as StoredView).base ?? null).toBeNull();
+    await views.refresh();
+    expect(views.get()).toMatchObject({ activeId: 'mine', modified: false, draft: { membership: {}, ordering: byPlays } });
+  });
+
   it('over a view that cannot be read, only what that one holds is unknown', async () => {
     const odd = { scope: 'everyone' as never };
     const { views } = await opened([
@@ -1752,6 +1787,7 @@ describe('saved-view store: edge cases (#221)', () => {
     const { unreadable } = views.get();
     expect(unreadable.overGrid).toEqual({ parts: ['presentation.mode'], showable: true });
     expect(unreadable.own).toBeUndefined();
+    expect(unreadable.overNoBase!.parts).toContain('presentation.density'); // it may hold any part
     for (const id of ['inherits', 'far', 'overNoBase']) expect(unreadable[id]).toMatchObject({ showable: false });
     views.select('own');
     expect(views.get().draft.membership).toEqual(rockRule);
@@ -1796,6 +1832,41 @@ describe('saved-view store: edge cases (#221)', () => {
     late = undefined;
     await views.refresh();
     expect(views.get().views.map((v) => v.id).slice(2)).toEqual(['mine']);
+  });
+
+  it('a list that lags keeps the order, does not bring back a removed view, and a base it leaves out is read', async () => {
+    let late: ((data: any[]) => any[]) | undefined;
+    const { storage, views } = await opened([over('a', 'jazz'), over('b', undefined, { base: 'a' }), over('c', 'rock')], (p) => ({
+      ...plain(p),
+      getList: async (q) => { const got = await p.getList(q); return late ? { ...got, data: late(structuredClone(got.data)) } : got; },
+    }));
+    const names = () => views.get().views.slice(2).map((v) => v.name);
+    const old = structuredClone((await storage.getList({})).data);
+    await views.rename('a', 'A');
+    late = () => old;
+    await views.refresh();
+    expect(names()).toEqual(['A', 'b', 'c']);
+    late = undefined;
+    await views.remove('c');
+    late = () => old;
+    await views.refresh();
+    expect(names()).toEqual(['A', 'b']);
+    late = (data) => data.filter((v) => v.id !== 'a');
+    const fresh = createViewStore(songs, { ...plain(storage), getList: async (q) => { const got = await storage.getList(q); return { ...got, data: late!(got.data) }; } });
+    await fresh.hydrate();
+    fresh.select('b');
+    expect(fresh.get().draft.membership).toEqual(jazzRule);
+  });
+
+  it('an explicit part equal to the default stays in the record over a base that cannot be read', async () => {
+    const { storage, views } = await opened([
+      over('odd', undefined, { overlay: 'broken' as never }),
+      over('mine', 'jazz', { base: 'odd', overlay: { values: { 'presentation.mode': 'table' }, unset: [] } as never }),
+    ]);
+    const parts = ['membership.rule.filter', 'membership.rule.search', 'membership.pinned', 'membership.excluded', 'membership.limit'];
+    expect(views.fromUrlState({ view: 'mine', changes: { values: {}, unset: parts } } as never)).toBe(true);
+    await views.save();
+    expect(((await storage.getOne('mine')) as StoredView).overlay.values).toMatchObject({ 'presentation.mode': 'table' });
   });
 
   it('the id of an unreadable record that is gone is free; one still there is not', async () => {
