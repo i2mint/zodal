@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { readFileSync } from 'node:fs';
-import { isSecretName, redact, secretValues, scrubSecrets, REDACTED } from '../src/sensitivity.js';
+import { isSecretName, holdsSecretName, redact, secretValues, scrubSecrets, REDACTED } from '../src/sensitivity.js';
 import { secretPaths, SchemaIntrospectionError, hasDefault } from '../src/schema-secrets.js';
 
 const secret = z.string().meta({ sensitivity: 'secret' });
@@ -184,5 +184,39 @@ describe('names a dependent could not rely on (#202)', () => {
     const value = "a b!c~(d)/e'";
     const query = new URLSearchParams({ key: value }).toString();
     expect(scrubSecrets(`GET /?${query}`, [value])).toBe(`GET /?key=${REDACTED}`);
+  });
+});
+
+describe('names that are paths (#210)', () => {
+  it.each(['use:apiKey', 'use.apiKey', 'allow/token', 'has__password', ' use:apiKey', 'ConnectionString:Default', 'ConnectionString__Default', 'CONNECTION_STRING__MAIN', 'conn-string.main'])(
+    '%s is secret', (k) => expect(isSecretName(k)).toBe(true));
+  it.each(['useApiKey', 'use_api_key', 'use-api-key', 'withCredentials', 'has token', 'use:cache', 'connectionStringName', 'ConnectionString:Length'])(
+    '%s is not', (k) => expect(isSecretName(k)).toBe(false));
+});
+
+describe('holdsSecretName', () => {
+  it('finds a value under a secret-looking name, at any depth', () => {
+    for (const v of [{ openaiApiKey: 'sk' }, { a: [{ token: 'x' }] }, new Map([['apiKey', 'x']]), { h: [['Authorization', 'Bearer x']] }, { pin: 1234 }, { credentials: { user: 'u' } }, new Set([{ password: 'x' }])]) {
+      expect(holdsSecretName(v), JSON.stringify(v)).toBe(true);
+    }
+  });
+  it('not an ordinary value, an empty secret, a flag, or a name declared public', () => {
+    for (const v of [undefined, null, 'apiKey', 3, [], ['apiKey'], ['a', 'token'], { maxTokens: 5 }, { apiKey: '' }, { apiKey: null }, { useApiKey: 'x' }, { token: false }]) {
+      expect(holdsSecretName(v), JSON.stringify(v)).toBe(false);
+    }
+    expect(holdsSecretName({ init: { credentials: 'include' } }, [['init', 'credentials']])).toBe(false);
+    expect(holdsSecretName({ init: { credentials: 'include' }, credentials: 'x' }, [['init', 'credentials']])).toBe(true);
+  });
+  it('ends on a cycle and on shared objects, and does not vouch for what is too deep', () => {
+    const cycle: any = { name: 'n' };
+    cycle.self = cycle;
+    expect(holdsSecretName(cycle)).toBe(false);
+    expect(holdsSecretName(cycle, [['self', 'self', 'apiKey']])).toBe(false);
+    let wide: any = {};
+    for (let i = 0; i < 30; i++) wide = { a: wide, b: wide };
+    expect(holdsSecretName(wide)).toBe(false);
+    let deep: any = {};
+    for (let i = 0; i < 40; i++) deep = { deep };
+    expect(holdsSecretName(deep)).toBe(true);
   });
 });

@@ -563,13 +563,17 @@ export interface CollectionStoreOptions<T> {
   evaluate?: (items: readonly T[], query: Query) => readonly T[];
 }
 
-/** Whether the core evaluator refuses a filter: an operator it does not know, or no field. */
+/** Whether the core evaluator refuses a filter: an operator it does not know, or no field. No filter at all is fine. */
 function usesUnknownOperator(filter: FilterExpression | undefined): boolean {
-  if (filter === undefined) return false;
+  return filter !== undefined && isUnreadable(filter);
+}
+
+/** The same for a part of a filter, where `undefined` is no filter condition either. */
+function isUnreadable(filter: FilterExpression | undefined): boolean {
   if (!filter || typeof filter !== 'object') return true; // malformed: match nothing
-  if ('and' in filter) return !Array.isArray(filter.and) || filter.and.some(usesUnknownOperator);
-  if ('or' in filter) return !Array.isArray(filter.or) || filter.or.some(usesUnknownOperator);
-  if ('not' in filter) return usesUnknownOperator(filter.not);
+  if ('and' in filter) return !Array.isArray(filter.and) || filter.and.some(isUnreadable);
+  if ('or' in filter) return !Array.isArray(filter.or) || filter.or.some(isUnreadable);
+  if ('not' in filter) return isUnreadable(filter.not);
   const { field, operator } = filter as FilterCondition;
   return typeof field !== 'string' || !(FILTER_OPERATORS as readonly string[]).includes(operator);
 }

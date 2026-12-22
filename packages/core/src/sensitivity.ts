@@ -16,10 +16,12 @@ import { MAX_DEPTH, childrenOf, valuesAt, type SecretPath } from './value-paths.
 export type { SecretPath } from './value-paths.js';
 
 // How a key is judged (on its de-camelCased, separator-normalized words):
-// 1. A flag is never a secret: `withCredentials`, `useCookie`, `isPin`, `hasToken`.
+// 1. A flag is never a secret: `withCredentials`, `useCookie`, `isPin`, `hasToken`. A flag word that is
+//    a whole segment of a path (`use:apiKey`, `allow.token`) makes no flag of what follows it.
 // 2. A private key is, whatever follows it (`privateKeyPath`: where it is, or often the key itself),
 //    except a word that only describes it (`privateKeyFormat`, `privateKeyAlgorithm`). So are named
-//    connection strings (.NET's `ConnectionStrings:Default`, `ConnectionStrings__Default`).
+//    connection strings (.NET's `ConnectionStrings:Default`, `ConnectionStrings__Default`, and the
+//    singular where a separator ends the segment).
 // 3. Format suffixes are dropped first: `privateKeyPem`, `credentialsJson`, `authHeader`
 //    (unless the name with its suffix names a secret: `connectionString`).
 // 4. `...key` is secret unless a non-secret qualifier precedes it (sortKey,
@@ -63,6 +65,11 @@ const SECRET_WHATEVER_FOLLOWS =
 const SECRET_WHOLE = /^(?:pwd|key|pin|sas)$/;
 const TOKEN_COUNTS = /^tokens? (?:count|limit|budget|usage|used)$/;
 
+/** What ends a segment of a path-like key: `a.b`, `a/b`, `a:b`, `a__b`. */
+const SEGMENT_END = '(?:[.:/]|__)';
+const FLAG_SEGMENT = new RegExp(`^(?:${[...FLAG_PREFIX].join('|')})${SEGMENT_END}`, 'i');
+const CONNECTION_STRING_SEGMENT = new RegExp(`(conn(?:ection)?[ _-]?string)(?=${SEGMENT_END})`, 'gi');
+
 /** Split a dotted/snake/colon/camelCase key into lowercased, space-separated words. */
 function normalizeKey(key: string): string {
   return key
@@ -79,9 +86,9 @@ function normalizeKey(key: string): string {
  * `publicKey`, `isPrivate` do not.
  */
 export function isSecretName(key: string): boolean {
-  let words = normalizeKey(key).trim().split(' ').filter(Boolean);
+  let words = normalizeKey(key.replace(CONNECTION_STRING_SEGMENT, (m) => m + (m === m.toUpperCase() ? 'S' : 's'))).trim().split(' ').filter(Boolean);
   if (words.length === 0) return false;
-  if (words.length > 1 && FLAG_PREFIX.has(words[0])) return false;
+  if (words.length > 1 && FLAG_PREFIX.has(words[0]) && !FLAG_SEGMENT.test(key.trim())) return false;
   let k = words.join(' ');
   if (SECRET_WHATEVER_FOLLOWS.test(k)) return true;
   while (words.length > 1 && FORMAT_SUFFIX.has(words[words.length - 1])) {
@@ -154,6 +161,44 @@ function childPaths(paths: readonly SecretPath[], k: string | number): SecretPat
     if (p[0] === '*' || String(p[0]) === String(k)) out.push(p.slice(1));
   }
   return out;
+}
+
+/**
+ * Does `value` hold something under a name that reads as a secret, at any depth: a key of an object or
+ * a Map, or the name of a `[name, value]` pair? These are the keys {@link redact} masks by name. An
+ * empty string, a boolean and a `null` are no secret. `publicPaths` are names declared public.
+ */
+export function holdsSecretName(value: unknown, publicPaths: readonly SecretPath[] = []): boolean {
+  const seen = new WeakSet<object>();
+  const below = (node: unknown, depth: number, allow: readonly SecretPath[]): boolean => {
+    if (node === null || typeof node !== 'object') return false;
+    if (depth > MAX_DEPTH) return true; // not looked at, so not vouched for
+    if (allow.length === 0) {
+      // Once is enough, and ends a cycle. With names allowed it depends on the path, which gets shorter.
+      if (seen.has(node)) return false;
+      seen.add(node);
+    }
+    const isSecret = (name: unknown, v: unknown, names: readonly SecretPath[]): boolean =>
+      typeof name === 'string' && isSecretName(name) && !names.some((p) => p.length === 0) && holdsText(v);
+    if (Array.isArray(node) || node instanceof Set) {
+      const items = [...node];
+      if (items.length === 2 && isSecret(items[0], items[1], [])) return true;
+      return items.some((v, i) => below(v, depth + 1, childPaths(allow, i)));
+    }
+    const entries: Iterable<[unknown, unknown]> = node instanceof Map ? node : Object.entries(node);
+    return [...entries].some(([k, v]) => {
+      const names = childPaths(allow, String(k));
+      return isSecret(k, v, names) || below(v, depth + 1, names);
+    });
+  };
+  return below(value, 0, publicPaths);
+}
+
+/** Is there a non-empty string or a number anywhere in `value`? */
+function holdsText(value: unknown): boolean {
+  const found = new Set<string>();
+  collectPrimitives(value, found, 0, new WeakSet());
+  return [...found].some((s) => s.length > 0);
 }
 
 /** Every primitive at a secret path in `value` (strings and numbers, any length; Map and Set contents too): used to scrub text. */

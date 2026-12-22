@@ -1,7 +1,9 @@
 """The query cases shared with the TypeScript evaluator (tests/fixtures/query-parity.json)."""
 
 import json
+from collections import UserDict
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -26,6 +28,19 @@ def test_parity(case):
 @pytest.mark.parametrize('none', [None, False, 0, ''])
 def test_what_javascript_calls_falsy_is_no_filter(none):
     assert apply_query([{'id': 'a'}], {'filter': none})['total'] == 1
+
+
+@pytest.mark.parametrize('empty', [{}, [], (), UserDict(), MappingProxyType({})], ids=repr)
+def test_an_empty_filter_is_refused_whatever_its_type(empty):
+    with pytest.raises(ValueError):
+        apply_query([{'id': 'a'}], {'filter': empty})
+
+
+@pytest.mark.parametrize('name', ['and', 'or'])
+@pytest.mark.parametrize('parts', [{}, '', None, {'field': 'id'}], ids=repr)
+def test_and_or_take_a_list(name, parts):
+    with pytest.raises(ValueError, match='takes a list'):
+        filter_to_function({name: parts})
 
 
 @pytest.mark.parametrize('of', [list, set, frozenset])
