@@ -8,7 +8,7 @@
  * The two stores share no transaction, and a failure of either is never passed over. `create` takes
  * back what it wrote. `update` writes the metadata first, since content that was replaced is gone:
  * when the content then fails, the error says that the other fields are written, and repeating the
- * call completes it. `delete` deletes the content first: when that fails the item stays.
+ * call completes it. `delete` reads the item, then deletes the content first: when that fails the item stays.
  *
  * What `getOne` gives for a content field is a `ContentRef`. Written back to the same item, it means
  * "unchanged". Any other `ContentRef` in a write is refused: a reference is not content. The answer to
@@ -267,6 +267,20 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
   }
 
   /**
+   * Delete an existing item (the caller has checked). Content first: when that fails the item stays, so
+   * the delete can be repeated. Content left behind would go to a later item with this id.
+   */
+  async function deleteItem(id: string): Promise<void> {
+    await deleteContent(id);
+    for (const field of contentFields) lastGiven.delete(givenKey(id, field));
+    try {
+      await metadataProvider.delete(id);
+    } catch (err) {
+      throw isNotFound(err) ? err : halfDone(`Item ${id} was not deleted, but any content it had was`, err);
+    }
+  }
+
+  /**
    * Write content fields of an existing item (the caller has checked). A content store that keeps
    * records may have none for an item created without content: it is given one.
    */
@@ -391,21 +405,16 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
 
     async delete(id: string): Promise<void> {
       checkDeletes('delete');
-      // Content first: when that fails the item stays, so the delete can be repeated. Content left
-      // behind would go to a later item with this id.
-      await deleteContent(id);
-      for (const field of contentFields) lastGiven.delete(givenKey(id, field));
-      try {
-        await metadataProvider.delete(id);
-      } catch (err) {
-        throw isNotFound(err) ? err : halfDone(`Item ${id} was not deleted, but any content it had was`, err);
-      }
+      // Content under an id that has no item here may belong to another provider over the same store.
+      if ((await metadataProvider.getOne(id)) == null) throw new NotFound(id);
+      await deleteItem(id);
     },
 
     async deleteMany(ids: string[]): Promise<void> {
       const present = await existingIds(ids);
       const todo = [...new Set(ids.map(String))].filter((id) => present.has(id));
-      await allDone(todo.map((id) => provider.delete(id)));
+      if (todo.length) checkDeletes('delete');
+      await allDone(todo.map(deleteItem));
     },
 
     // ---- Optional methods ----

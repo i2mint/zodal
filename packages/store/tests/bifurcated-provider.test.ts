@@ -11,6 +11,7 @@ import { isContentRef } from '@zodal/core';
 import { createInMemoryProvider } from '../src/in-memory.js';
 import { createBifurcatedProvider, splitFields } from '../src/bifurcated-provider.js';
 import type { DataProvider } from '../src/data-provider.js';
+import { NotFound } from '../src/not-found.js';
 import { createTieredProvider } from '../src/tiered-provider.js';
 
 // ============================================================================
@@ -780,6 +781,19 @@ describe('a delete the metadata store refuses', () => {
     await expect(docs.delete('nope')).rejects.toMatchObject({ name: 'NotFound' });
     metadataProvider.delete = async () => { throw Object.assign(new Error('forbidden'), { status: 403 }); };
     await expect(docs.delete('1')).rejects.toMatchObject({ message: 'Item 1 was not deleted, but any content it had was: forbidden', status: 403 });
+  });
+
+  it.each([
+    ['holds no such item', (id: string) => Promise.reject(new NotFound(id)), { name: 'NotFound' }],
+    ['answers null for it', () => Promise.resolve(null), { name: 'NotFound' }],
+    ['cannot be read', () => Promise.reject(Object.assign(new Error('503 slow down'), { status: 503 })), { message: '503 slow down', status: 503 }],
+  ])('leaves the content when the metadata store %s (#265)', async (_when, answer, error) => {
+    const metadataProvider = { ...createInMemoryProvider<any>([]), getOne: answer as any, delete: answer as any };
+    // The content store is shared: what it holds under this id is another provider's.
+    const contentProvider = createInMemoryProvider<any>([{ id: '1', body: 'text' }]);
+    const docs = createBifurcatedProvider<any>({ metadataProvider, contentProvider, contentFields: ['body'] });
+    await expect(docs.delete('1')).rejects.toMatchObject(error);
+    expect(await contentProvider.getOne('1')).toEqual({ id: '1', body: 'text' });
   });
 
   it('is not begun when the metadata store keeps its items: a Trash that came with a sign-in, a read-only store', async () => {
