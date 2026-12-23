@@ -340,6 +340,11 @@ describe('random runs (#242, #236, #239)', () => {
     }
   });
 
+  it.each([700839])('a deleted item whose id is used again is not left in the list: run %i (#277)', async (seed) => {
+    const { state, server, fails } = await play(seed, { assignsIds: true, reusesIds: true, givesIds: false, pageSize: 100 });
+    for (const row of state.items as Row[]) expect(row, fails(`row ${row.id} (${row.token})`)).toEqual(server.get(row.id));
+  });
+
   it.each([true, false].map((assignsIds) => ({ assignsIds, givesIds: false, pageSize: 100, isKeeping: true })))('rows kept, put back and read by the host: %o', async (options) => {
     for (let seed = FIRST; seed < FIRST + RUNS; seed++) {
       const { state, server, fails } = await play(seed, options);
