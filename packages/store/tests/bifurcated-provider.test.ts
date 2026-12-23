@@ -692,6 +692,31 @@ describe('BifurcatedProvider — a failure of the content store is never passed 
     expect((await metadataProvider.getList({})).total).toBe(0);
   });
 
+  it('a create replaces the content that a failed one left, and none of it is kept (#258)', async () => {
+    const { metadataProvider, contentProvider } = createProviders();
+    const { create, delete: remove } = contentProvider;
+    const provider = createBifurcatedProvider<any>({ metadataProvider, contentProvider, contentFields: ['attachment', 'cover'] });
+    // The write is done, its answer is lost, and the store is down for the undo.
+    contentProvider.create = async (data) => { await create(data); throw down(); };
+    contentProvider.delete = () => Promise.reject(down());
+    await expect(provider.create({ id: 'x', attachment: 'old', cover: 'old' })).rejects.toThrow(/could not be deleted again: its content/);
+    expect((await metadataProvider.getList({})).total).toBe(0);
+    expect(await contentProvider.getOne('x')).toMatchObject({ attachment: 'old' });
+    Object.assign(contentProvider, { create, delete: remove });
+    await provider.create({ id: 'x', attachment: 'new' });
+    expect(await contentProvider.getOne('x')).toEqual({ id: 'x', attachment: 'new' });
+  });
+
+  it('a create that the content store refuses is sent once (#258)', async () => {
+    const { metadataProvider } = createProviders();
+    const { blobs, store } = blobStore();
+    let sent = 0;
+    const refusing = { ...store, create: async () => { sent += 1; throw Object.assign(new Error('413 too large'), { status: 413 }); } };
+    const provider = createBifurcatedProvider<any>({ metadataProvider, contentProvider: refusing, contentFields });
+    await expect(provider.create({ id: 'x', attachment: 'big' })).rejects.toMatchObject({ status: 413 });
+    expect([sent, blobs.size, (await metadataProvider.getList({})).total]).toEqual([1, 0, 0]);
+  });
+
   it('a create that cannot be taken back says so', async () => {
     const { metadataProvider } = createProviders();
     const { store } = blobStore('attachment');

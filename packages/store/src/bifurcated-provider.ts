@@ -304,6 +304,23 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
   }
 
   /**
+   * Store the content of a new item. The metadata store had none with this id (it took the create), so content
+   * that is there was left by a create that failed, as was its undo: it is replaced. (Another collection's, when
+   * two share a content store and an id: give each its own store or prefix.)
+   */
+  async function createContent(id: string, content: Record<string, any>): Promise<void> {
+    const record = { ...content, [idField]: id };
+    try {
+      await contentProvider.create(record);
+    } catch (error) {
+      const found = await Promise.all(contentFields.map((field) => provider.headContent!(id, field))).catch(() => []);
+      if (!found.some((ref) => ref !== null)) throw error;
+      await deleteContent(id).catch(() => { throw error; });
+      await contentProvider.create(record);
+    }
+  }
+
+  /**
    * Undo a create whose content failed. Returns the error to throw: `cause`, or what could not be
    * undone too. The metadata store had no item with this id (it took the create), so any content
    * stored under it belongs to none.
@@ -368,8 +385,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
       // Then content (if any)
       if (hasContentData(content)) {
         try {
-          const contentWithId = { ...content, [idField]: createdId };
-          await contentProvider.create(contentWithId);
+          await createContent(createdId, content);
         } catch (err) {
           throw await takeBack(createdId, err);
         }
