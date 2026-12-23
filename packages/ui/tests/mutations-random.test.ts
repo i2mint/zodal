@@ -35,9 +35,11 @@ interface Options {
   givesIds: boolean;
   /** The list is a page: some items are not shown. */
   pageSize: number;
+  /** The host also hides rows for longer, keeps what it was given, and reads lists itself. */
+  isKeeping?: boolean;
 }
 
-async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }: Options) {
+async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize, isKeeping }: Options) {
   const random = generator(seed);
   const pick = <V>(list: readonly V[]): V => list[Math.floor(random() * list.length)]!;
   const story: string[] = [];
@@ -142,6 +144,9 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
   };
   /** The list has copies no mutation has seen: one put back after its change was undone is not known. */
   let copies: Row[] = [];
+  let keptRows: Row[] = [];
+  /** What the open updates shown in the list have set. */
+  const openValues = new Set<string>();
   const steps: Record<string, () => void> = {
     create() {
       const token = `t${++count}`;
@@ -159,7 +164,8 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
       const options = mode();
       askedOf.set(value, row.token);
       story.push(`update ${row.id} (${row.token}) ${value} ${options.mode}`);
-      void state.updateItem(row.id, { [pick(['note', 'tag'])]: value }, options).catch(() => {});
+      if (options.mode !== 'pessimistic') openValues.add(value);
+      void state.updateItem(row.id, { [pick(['note', 'tag'])]: value }, options).catch(() => {}).then(() => openValues.delete(value));
     },
     delete() {
       const row = target();
@@ -197,7 +203,7 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
       const last = Math.max(0, Math.ceil(server.size / pageSize) - 1);
       state.setPagination({ pageIndex: Math.floor(random() * (last + 1)), pageSize });
       story.push(`fetch page ${state.pagination.pageIndex}`);
-      void state.fetchData();
+      void state.fetchData().then(() => (keptRows = []));
     },
     /** The host puts the rows in another order, and hands them back: they stay so. */
     sort() {
@@ -238,6 +244,29 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
       copies = state.items.map((x: Row) => ({ ...x }));
       state.replaceItems(copies);
     },
+    /** The host hides rows, and keeps them as they were shown, until it has another list: a copy, of one with an open change. */
+    keep() {
+      const rows = (state.items as Row[]).filter(() => random() < 0.4);
+      story.push(`keep ${rows.map((x) => x.id)}`);
+      const isChanged = (x: Row) => openValues.has(x.note) || openValues.has(x.tag) || held.get(x.id) === x.token;
+      keptRows.push(...rows.map((x) => (isChanged(x) && random() < 0.5 ? { ...x } : x)));
+      state.replaceItems((state.items as Row[]).filter((x) => !rows.includes(x)));
+    },
+    /** It shows some of them again, as they were: of those it has no row of. */
+    putBack() {
+      const has = new Set((state.items as Row[]).map((x) => x.token));
+      const back = keptRows.filter((x) => random() < 0.6 && !has.has(x.token) && has.add(x.token) && !undone.has(x.token));
+      if (!back.length) return;
+      story.push(`put back ${back.map((x) => `${x.id} (${x.token})`)}`);
+      state.replaceItems([...state.items, ...back]);
+    },
+    /** It reads a list itself. */
+    list() {
+      const rows = [...server.values()].filter(() => random() < 0.7).map((x) => ({ ...x }));
+      story.push(`list ${rows.map((x) => x.id)}`);
+      keptRows = [];
+      state.setItems(rows, server.size);
+    },
     tick() {
       if (!state.items.length) return;
       const row = pick(state.items as Row[]);
@@ -251,6 +280,7 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
   /** A row that came or went while the host hid it is not in its count. */
   let isCounted = true;
   const names = ['create', 'create', 'update', 'update', 'update', 'delete', 'delete', 'undo', 'undo', 'flush', 'answer', 'answer', 'answer', 'answer', 'retry', 'fetch', 'copy', 'sort', 'hide', 'tick'];
+  if (isKeeping) names.splice(names.indexOf('copy'), 4, 'keep', 'keep', 'putBack', 'putBack', 'list');
   const fails = (what: string) => `seed ${seed} ${JSON.stringify({ assignsIds, reusesIds, givesIds, pageSize })}: ${what}\n${story.join('\n')}`;
   const check = () => {
     expect(wrong, fails('a change reached another item')).toEqual([]);
@@ -266,7 +296,7 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize }:
     check();
     // Rows may come and go; those that stay keep their order, unless the list is read again or sorted.
     const after: string[] = state.items.map((x: Row) => x.token);
-    const isRead = name === 'sort' || name === 'hide' || (name === 'answer' && story.at(-1)?.startsWith('answer list'));
+    const isRead = isKeeping || name === 'sort' || name === 'hide' || (name === 'answer' && story.at(-1)?.startsWith('answer list'));
     // An item read before its create is answered is there twice for that long: left out.
     const once = (x: string) => [before, after].every((list) => list.filter((y) => y === x).length === 1);
     if (!isRead) expect(after.filter(once), fails('the order')).toEqual(before.filter(once));
@@ -307,6 +337,13 @@ describe('random runs (#242, #236, #239)', () => {
       if (options.givesIds || options.reusesIds) continue; // the host names items by id: one used again names the new item too
       const expected = [...server.values()].filter((x) => ticked.has(x.token)).map((x) => x.id);
       expect([...state.selection.ids].sort(), fails(`the selection; ticked: ${[...ticked]}`)).toEqual(expected.sort());
+    }
+  });
+
+  it.each([true, false].map((assignsIds) => ({ assignsIds, givesIds: false, pageSize: 100, isKeeping: true })))('rows kept, put back and read by the host: %o', async (options) => {
+    for (let seed = FIRST; seed < FIRST + RUNS; seed++) {
+      const { state, server, fails } = await play(seed, options);
+      for (const row of state.items as Row[]) expect(row, fails(`row ${row.id} (${row.token})`)).toEqual(server.get(row.id));
     }
   });
 

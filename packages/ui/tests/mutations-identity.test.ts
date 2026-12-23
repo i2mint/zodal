@@ -914,16 +914,84 @@ describe('what the host took out of the list, or reads itself (#252)', () => {
     expect(h.state.items[1]).toEqual({ id: '2', name: 'by the host' });
   });
 
-  it('an open edit of a new item is not shown on an older one with its id', async () => {
+  it('an older item with the id of a new one is not taken for it when the host lists it', async () => {
     const h = await setup({ items: rows('1', '2', '3'), pageSize: 2 });
-    h.state.setPagination({ pageIndex: 1, pageSize: 2 });
-    await h.state.fetchData();
+    h.state.setItems(rows('3'), 3);
     h.state.createItem({ id: '2', name: 'new' }).catch(() => {});
     h.state.updateItem('2', { name: 'edited' }).catch(() => {});
-    h.state.setPagination({ pageIndex: 0, pageSize: 2 });
-    await h.state.fetchData();
-    expect(h.state.items.find((x: Row) => x.id === '2')).toEqual({ id: '2', name: 'item 2' });
+    for (const between of [[], rows('3')]) {
+      if (between.length) h.state.setItems(between, 3);
+      h.state.setItems(rows('1', '2'), 3);
+      void h.state.updateItem('1', { name: 'other' });
+      expect(h.state.items).toEqual([{ id: '1', name: 'other' }, { id: '2', name: 'item 2' }]);
+    }
     await h.settle();
+    expect(h.state.items).toEqual([{ id: '1', name: 'other' }, { id: '2', name: 'item 2' }]);
+  });
+
+  it('nor once that one is stored under another id', async () => {
+    const h = await setup({ items: rows('1', '2', '3'), assigns: 'c1' });
+    h.state.setItems(rows('3'), 3);
+    void h.state.createItem({ id: '2', name: 'new' });
+    h.state.setItems(rows('1'), 3);
+    await h.settle();
+    h.state.setItems(rows('1', '2'), 4);
+    await h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items).toEqual([{ id: '1', name: 'other' }, { id: '2', name: 'item 2' }]);
+    await h.state.updateItem('2', edited);
+    expect(h.sent.at(-1)).toBe('update 2');
+  });
+
+  it('a row put back in any state it was shown in is as it is now', async () => {
+    const h = await setup();
+    const without = () => h.state.replaceItems(h.state.items.filter((x: Row) => x.id !== '2'));
+    void h.state.updateItem('2', { name: 'a' });
+    const first: Row[] = h.state.items;
+    without();
+    void h.state.updateItem('2', { name: 'b' });
+    h.state.replaceItems(first);
+    void h.state.updateItem('1', { name: 'other' });
+    without();
+    await h.settle();
+    h.state.replaceItems(first);
+    await h.state.updateItem('1', { name: 'last' });
+    expect(h.state.items[1]).toEqual({ id: '2', name: 'b' });
+  });
+
+  it('so is a new one that was stored, and changed, while it was hidden', async () => {
+    const h = await setup({ assigns: 'c1' });
+    void h.state.createItem({ name: 'new' });
+    const first: Row[] = h.state.items;
+    h.state.replaceItems(first.slice(0, 4));
+    await h.settle();
+    h.state.replaceItems(first);
+    void h.state.updateItem('c1', { name: 'edited' });
+    h.state.replaceItems(h.state.items.slice(0, 4));
+    await h.settle();
+    h.state.replaceItems(first);
+    await h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items.at(-1)).toEqual({ id: 'c1', name: 'edited' });
+  });
+
+  it('a list the host reads itself is as it was read, also where it has the value of a change that was undone', async () => {
+    const h = await setup({ mode: 'undoable' });
+    void h.state.updateItem('2', { name: 'done' });
+    h.state.setItems(rows('3', '4'), 4);
+    h.undo(0);
+    h.state.setItems([{ id: '1', name: 'item 1' }, { id: '2', name: 'done' }], 4); // another client did it
+    void h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items[1]).toEqual({ id: '2', name: 'done' });
+  });
+
+  it('a count the host gives is of its list, also when it is the count there was', async () => {
+    for (const isUndone of [false, true]) {
+      const h = await setup({ mode: isUndone ? 'undoable' : 'optimistic', assigns: 'c1' });
+      void h.state.createItem({ name: 'new' });
+      h.state.setItems(rows('1', '2', '3', '4', '5'), 5);
+      if (isUndone) h.undo(0);
+      else await h.settle();
+      expect(h.state.totalCount).toBe(h.state.items.length);
+    }
   });
 
   it('a refused create that the provider stored after all is shown when the host lists it, though it is the very object', async () => {

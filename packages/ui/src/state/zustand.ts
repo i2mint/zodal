@@ -135,9 +135,11 @@ export function createZustandStoreSlice<T>(
     getCollectionStore: () => store,
 
     setItems(items: T[], total?: number, source?: ItemsSource<T>) {
+      m?.given(false);
       set((s: CollectionState<T>) => store.actions.setItems(s, items, total, source));
     },
     replaceItems(items: T[], total?: number) {
+      m?.given(true);
       set((s: CollectionState<T>) => store.actions.replaceItems(s, items, total));
     },
     syncSelection(removedIds?: readonly string[]) {
@@ -253,9 +255,11 @@ export function createZustandStoreSlice<T>(
             }
           };
           const belongs = (item: T): boolean => data.length >= total && matches(item) === true;
+          // A provider may search in its own way (whole words, no accents): then an edit moves nothing.
+          const isSearched = ran.search !== undefined && !evaluate;
           set((s: CollectionState<T>) => {
             // Unsettled mutations stay visible over the fresh list, and so do those stored since it was asked for.
-            const shown = thisReading ? (thisReading.overlay(data as any[], { belongs, matches, view: nameOf([ran, firstRow]) }) as T[]) : data;
+            const shown = thisReading ? (thisReading.overlay(data as any[], { belongs, ...(!isSearched && { matches }), view: nameOf([ran, firstRow]) }) as T[]) : data;
             // Record what the provider answered, and which rows it sent (not the local overlays).
             let next = store.actions.setItems(s, shown, total + (shown.length - data.length), { query: ran, rows: data, total });
             next = store.actions.setLoading(next, false);

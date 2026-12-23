@@ -119,6 +119,11 @@ export interface Mutations<T> {
    * where `belongs` says the list should have it. Call `end` when the reading is over, whatever came of it.
    */
   startRead(): { overlay: (items: T[], list: ReadList<T>) => T[]; end: () => void };
+  /**
+   * Call it when the host changes the list itself. `isSame`: it is the list it had, with rows hidden, shown again or
+   * changed, so a copy of a row shown before is that row. Else (the default) it may be read anew.
+   */
+  given(isSame: boolean): void;
   /** `items`, a list just read, with every open mutation applied: show this in place of it. */
   overlay(items: readonly T[]): T[];
 }
@@ -256,9 +261,9 @@ export function createMutations<T extends Record<string, any>>(
    */
   const show = (edit: () => void, settled?: { target: Target; isStored: boolean }) => {
     const { items: before, totalCount } = get();
-    changes.sync(before);
+    const isRead = changes.sync(before);
     listNow();
-    if (totalCount !== lastTotal) recount(); // the host, or a fetch, counted anew
+    if (isRead || totalCount !== lastTotal) recount(); // the host, or a fetch, counted anew
     const { made: madeBefore } = changes.current();
     edit();
     const items = listNow();
@@ -280,7 +285,7 @@ export function createMutations<T extends Record<string, any>>(
 
   /** What a mutation asked of `id` is asked of. */
   const targetOf = (id: string): Target => {
-    changes.sync(get().items);
+    if (changes.sync(get().items)) recount();
     return changes.targetOf(id) ?? renamed.get(id) ?? changes.storedAs(id);
   };
   /** The key of a target now, or as last known. */
@@ -322,8 +327,6 @@ export function createMutations<T extends Record<string, any>>(
     send: (itemId: string) => Promise<T | void>;
     /** Of a delete: its item, noted when it was asked for, so a retry forgets the same one. */
     item?: Named;
-    /** Of a create: its id was made up here, and names no other item. */
-    isNamedHere?: boolean;
   }
 
   function run(spec: Spec, mode: MutationMode): Promise<T | undefined> {
@@ -397,7 +400,7 @@ export function createMutations<T extends Record<string, any>>(
       const rekey = () => {
         const to = idNow(target);
         if (to === before) return;
-        if (spec.isNamedHere) renamed.set(target.id, target);
+        if (target.isNamedHere) renamed.set(target.id, target);
         // One queue still, whichever id a mutation is asked under.
         const queue = chains.get(before);
         if (queue) follow(to, Promise.all([queue, chains.get(to)]));
@@ -539,8 +542,8 @@ export function createMutations<T extends Record<string, any>>(
       const item = (isNamedHere ? { ...data, [idField]: newId() } : { ...data }) as T;
       // Key the queue by the item when it has an id, else by this call (unrelated creates run apart).
       const id = given == null && !isLocal ? `(new:${++mutationSeq})` : idOf(item);
-      const target = changes.newTarget(id);
-      return run({ target, effect: { kind: 'create', item }, send: () => provider.create({ ...item }), isNamedHere }, mode);
+      const target = Object.assign(changes.newTarget(id), isNamedHere && { isNamedHere });
+      return run({ target, effect: { kind: 'create', item }, send: () => provider.create({ ...item }) }, mode);
     },
 
     update(id, data, call = {}) {
@@ -571,6 +574,7 @@ export function createMutations<T extends Record<string, any>>(
 
     overlay: (items) => changes.overlay(items),
 
+    given: (isSame) => changes.given(isSame),
     startRead() {
       const reading = changes.startRead();
       // What is shown when it ends is what was read, before the host changes it.
