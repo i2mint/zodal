@@ -716,4 +716,10 @@ describe('displays of a URL with a password that nothing marks (#254)', () => {
     expect(secretPaths).toEqual([['token'], ['endpoint'], ['mirrors', 1, 'url']]);
     expect(splitOptions(descriptor, { endpoint: 'https://host/x' }).secretPaths).toEqual([['token']]);
   });
+
+  it('a live option, which the app gives in code, is not among the secrets', () => {
+    const live = withOptions('live', z.object({ client: z.custom<unknown>() }));
+    const { live: paths, secretPaths, data } = splitOptions(live, { client: 'https://me:hunter2pw@host/x' });
+    expect([paths, secretPaths, data]).toEqual([[['client']], [], {}]);
+  });
 });

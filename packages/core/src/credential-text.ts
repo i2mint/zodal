@@ -53,7 +53,7 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
   const namesSecret = secretNameRule(isSecretName);
   const addUser = (user: string, password: string) => {
     add(password);
-    if (user.length >= TOKEN_LENGTH) add(user);
+    if (isToken(user)) add(user);
   };
 
   let looked = 0;
@@ -61,7 +61,7 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
     if (looked++ >= MAX_FOUND) break;
     // As a URL class reads it, which escapes the text by its own rules, and as it is written.
     const parsed = url.includes('@') && /^\s*[a-z][a-z\d+.-]*:/i.test(url) ? parseUrl(url) : undefined;
-    if (parsed?.password || parsed?.username) {
+    if ((parsed?.password || parsed?.username) && (isSecret || !isPort(decoded(parsed.password)))) {
       addUser(parsed.username, parsed.password);
       if (isSecret && parsed.href !== text) found.add(parsed.href);
     }
@@ -101,6 +101,12 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
   return [...found];
 }
 
+/** Is a user name as long as a token? By its letters: a URL class writes one that is no ASCII, or an e-mail address, longer. */
+const isToken = (user: string): boolean => decoded(user).length >= TOKEN_LENGTH;
+
+/** Is this no password but a port, after which the URL ends (`localhost:3000 contact: me@example.org`)? */
+const isPort = (password: string): boolean => /^\d{1,5}\s/.test(password);
+
 const secretNameRule = (isSecretName: (name: string) => boolean) => (name: string): boolean =>
   name.length <= MAX_NAME && (isSecretName(name) || SIGNATURE_NAME.test(name));
 
@@ -117,31 +123,50 @@ function credentialOf(part: string, { namesSecret, isSecret }: { namesSecret: (n
 /**
  * `text`, which nothing says is secret, with each credential that {@link findCredentials} finds in it replaced by
  * `marker` where it stands: the host, the user name and the rest stay readable, also when the password is a
- * word of them. Replaced whole when a credential cannot be placed.
+ * word of them. Replaced whole when a credential cannot be placed, or when it is not clear where the host is
+ * (`me:pass@host/@scope/package`).
  */
 export function hideCredentials(text: string, { isSecretName, marker }: { isSecretName: (name: string) => boolean; marker: string }): string {
-  const find = (value: string) => findCredentials(value, { isSecretName, isSecret: false }).filter((v) => decoded(v) !== marker);
-  if (!find(text).length) return text;
+  const found = findCredentials(text, { isSecretName, isSecret: false }).filter((v) => decoded(v) !== marker);
+  if (!found.length) return text;
   const namesSecret = secretNameRule(isSecretName);
-  const hideIn = (url: string): string => {
-    const start = URL_START.exec(url)?.[0];
-    if (start === undefined) return url;
-    let rest = url.slice(start.length);
-    let login = '';
-    // The longest reading: a password may hold an `@` or a `/`.
-    const info = userInfos(rest, false).filter(({ user, password }) => password || user.length >= TOKEN_LENGTH).sort((a, b) => b.end - a.end)[0];
-    if (info) {
-      login = info.user.length >= TOKEN_LENGTH ? marker : `${info.user}:${marker}`;
-      rest = rest.slice(info.end);
+  /** Where a credential stands, from and up to; they may overlap (`;password=p@ss` after a port). */
+  const spans: [number, number][] = [];
+  const texts: string[] = [];
+  let offset = 0;
+  for (const [i, url] of text.split(SEPARATED_URLS).entries()) {
+    const start = i % 2 ? undefined : URL_START.exec(url)?.[0];
+    if (start !== undefined) {
+      const at = offset + start.length;
+      const rest = url.slice(start.length);
+      const logins = userInfos(rest, false).filter(({ user, password }) => password || isToken(user));
+      if (new Set(logins.map(({ end }) => end)).size > 1) return marker;
+      for (const { user, password, end } of logins) {
+        const span: [number, number] = [isToken(user) ? at : at + user.length + 1, at + end];
+        spans.push(span);
+        texts.push(user, password);
+      }
+      let from = at;
+      for (const [n, part] of rest.split(/([?#&;])/).entries()) {
+        const value = n >= 2 && n % 2 === 0 ? credentialOf(part, { namesSecret, isSecret: false }) : undefined;
+        if (value !== undefined) {
+          spans.push([from + part.length - value.length, from + part.length]);
+          texts.push(value);
+        }
+        from += part.length;
+      }
     }
-    const parts = rest.split(/([?#&;])/); // the separators are at the odd places
-    return start + login + parts.map((part, i) => {
-      const value = i >= 2 && i % 2 === 0 ? credentialOf(part, { namesSecret, isSecret: false }) : undefined;
-      return value === undefined ? part : part.slice(0, part.length - value.length) + marker;
-    }).join('');
-  };
-  const hidden = text.split(SEPARATED_URLS).map((part, i) => (i % 2 ? part : hideIn(part))).join('');
-  return find(hidden).length ? marker : hidden;
+    offset += url.length;
+  }
+  const placed = new Set(texts.flatMap((written) => [decoded(written), decoded(written.replaceAll('+', ' '))]));
+  if (!found.every((v) => placed.has(decoded(v)))) return marker;
+  let hidden = '';
+  let done = 0;
+  for (const [from, to] of spans.sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
+    if (from >= done) hidden += text.slice(done, from) + marker;
+    done = Math.max(done, to);
+  }
+  return hidden + text.slice(done);
 }
 
 function parseUrl(text: string): URL | undefined {
@@ -173,7 +198,8 @@ function userInfos(rest: string, isSecret: boolean): { user: string; password: s
       const info = rest.slice(0, end);
       const colon = info.indexOf(':');
       return colon < 0 ? { user: info, password: '', end } : { user: info.slice(0, colon), password: info.slice(colon + 1), end };
-    });
+    })
+    .filter(({ password }) => isSecret || !isPort(password));
 }
 
 /**

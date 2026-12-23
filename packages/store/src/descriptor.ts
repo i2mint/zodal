@@ -272,7 +272,7 @@ export function splitOptions<O extends Record<string, unknown>>(
   const live = liveOptionPaths(descriptor);
   const marked = secretOptionPaths(descriptor, options);
   let data: unknown = redact(options, marked, inspectSecrets(descriptor.options).publicPaths);
-  const secretPaths = [...marked, ...credentialPaths(options, data).filter((path) => !marked.some((known) => isWithin(path, known)))];
+  const secretPaths = [...marked, ...credentialPaths(options, data).filter((path) => ![...marked, ...live].some((known) => isWithin(path, known)))];
   for (const path of live) data = replaceAt(data, path, undefined);
   data = dropUndefined(data);
   return { data: data as Partial<O>, secretPaths, live };
