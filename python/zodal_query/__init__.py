@@ -302,7 +302,11 @@ def filter_to_function(expression):
 
 
 def matches_search(row, search, *, fields=None, exclude=()):
-    """Case-insensitive substring search over ``fields``, else over every string field."""
+    """Case-insensitive substring search over ``fields``, else over every string field.
+
+    The TypeScript leaves out, when it is given no fields, those whose name says that they hold a
+    secret (``apiKey``). Names are not judged here: give ``fields`` when a row has any.
+    """
     if not search:
         return True
     needle = search.lower()
@@ -353,7 +357,8 @@ def apply_query(rows, params=None, *, search_fields=None, exclude_from_search=()
     """Filter, search, count, sort and paginate (1-based pages), as ``applyQuery`` does.
 
     ``params`` is zodal's ``GetListParams``: ``filter``, ``search``, ``sort`` (a list of
-    ``{'id': field, 'desc': bool}``) and ``pagination`` (``{'page', 'pageSize'}``).
+    ``{'id': field, 'desc': bool}``), ``pagination`` (``{'page', 'pageSize'}``) and
+    ``searchFields``, for when ``search_fields`` is not given.
     Returns ``{'data': [...], 'total': n}``.
     """
     params = params or {}
@@ -363,11 +368,12 @@ def apply_query(rows, params=None, *, search_fields=None, exclude_from_search=()
     if expression or is_container:  # what JavaScript calls truthy: an empty object or list too
         result = list(filter(filter_to_function(expression), result))
     if params.get('search'):
+        fields = params.get('searchFields') if search_fields is None else search_fields
         result = [
             r
             for r in result
             if matches_search(
-                r, params['search'], fields=search_fields, exclude=exclude_from_search
+                r, params['search'], fields=fields, exclude=exclude_from_search
             )
         ]
     total = len(result)

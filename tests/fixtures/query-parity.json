@@ -622,6 +622,21 @@
    }
   },
   {
+   "name": "search the fields the parameters name",
+   "params": {
+    "search": "a",
+    "searchFields": [
+     "rating"
+    ]
+   },
+   "expected": {
+    "ids": [
+     "g"
+    ],
+    "total": 1
+   }
+  },
+  {
    "name": "search with filter",
    "params": {
     "search": "ta",

@@ -17,7 +17,7 @@ export interface InMemoryProviderOptions {
   idField?: string;
   /** Delay in ms to simulate network latency. Default: 0. */
   simulateDelay?: number;
-  /** Searchable fields for the `search` parameter. Default: all string fields. */
+  /** Searchable fields for the `search` parameter. Default: all string fields without a secret name (`withCollectionSearch` gives a collection's). */
   searchFields?: string[];
   /**
    * How items are copied into and out of the store, so that a caller mutating a

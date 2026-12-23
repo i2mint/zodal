@@ -121,6 +121,14 @@ export function isSecretName(key: string): boolean {
   return SECRET_ENDING.test(ending());
 }
 
+/** Secret in a record, though `isSecretName` does not know them alone: what a password is stored as. */
+const STORED_SECRET = /^(hash|salt)$/i;
+/** A record's `key` is what names it, where an option's is a secret. */
+const RECORD_KEY = /^_?key$/i;
+
+/** Does the name of a record's field say that it holds a secret? As {@link isSecretName}, but for `hash`, `salt` and `key`. */
+export const isSecretFieldName = (key: string): boolean => STORED_SECRET.test(key) || (isSecretName(key) && !RECORD_KEY.test(key));
+
 /** The redaction marker written in place of a secret value. */
 export const REDACTED = '[secret]';
 
