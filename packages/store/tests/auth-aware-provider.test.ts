@@ -631,6 +631,24 @@ describe('what a merge leaves out is merged later, and nothing else is taken for
     expect(await ids(bases.bob)).toEqual(['a', 'b', 'z']);
   });
 
+  it('a merge of one\'s own that stops at another store marks nothing as merged into the account', async () => {
+    const [base, backup] = [createInMemoryProvider<any>([]), createInMemoryProvider<any>([])];
+    let isBackupDown = true;
+    const down = { ...backup, upsert: async (x: any) => { if (isBackupDown && x.id === 'z') throw refusal(401); return backup.upsert!(x); } };
+    const merge = mergeByUpdatedAt<any>({});
+    const account = createAuthAwareProvider<any>({
+      local: createInMemoryProvider<any>(['a', 'z'].map((id) => p(id, id))),
+      remote: () => ({ key: 'alice', provider: base }),
+      merge: async (records, remote, local) => { await merge(records, down, local); return merge(records, remote, local); },
+      onMergeError: () => {},
+    });
+    await account.getList({});
+    expect(await ids(base)).toEqual([]);
+    isBackupDown = false;
+    await account.getList({});
+    expect(await ids(base)).toEqual(['a', 'z']);
+  });
+
   it('reports the error that stopped the merge, also when what was merged cannot be noted', async () => {
     const base = createInMemoryProvider<any>([]);
     const mergeState = { ...createInMemoryProvider<any>([]), upsert: async () => { throw new Error('disk full'); } };

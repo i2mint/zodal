@@ -298,7 +298,7 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
     const failed: MergeFailure[] = [];
     /** `error`, which stops the merge at this record. */
     const stop = (error: unknown, id: string): unknown => {
-      if (typeof error === 'object' && error !== null) stoppedAt.set(error, { records, result, failed: [...failed, { id, error, isRefused: false }] });
+      if (typeof error === 'object' && error !== null) stoppedAt.set(error, { records, remote, result, failed: [...failed, { id, error, isRefused: false }] });
       return error;
     };
     const todo: { item: T; id: string }[] = [];
@@ -362,8 +362,8 @@ const statusOf = (error: unknown): number | undefined => {
   const status = (error as { status?: unknown } | null)?.status;
   return typeof status === 'number' ? status : undefined;
 };
-/** What a merge of these `records` had done when an error stopped it, at the last of the `failed`. */
-type Stopped = Pick<MergeIncomplete, 'result' | 'failed'> & { records: readonly unknown[] };
+/** What a merge of these `records` into `remote` had done when an error stopped it, at the last of the `failed`. */
+type Stopped = Pick<MergeIncomplete, 'result' | 'failed'> & { records: readonly unknown[]; remote: unknown };
 /** Beside the error, which is the account's own: it may be thrown again, by a later merge that did nothing. */
 const stoppedAt = new WeakMap<object, Stopped>();
 /** Whether an error is about the account as a whole (signed out, too slow, too many requests), whatever the record. */
@@ -494,7 +494,7 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
       if (isMergeIncomplete(error)) stopped = incomplete = error;
       else {
         const stop = typeof error === 'object' && error !== null ? stoppedAt.get(error) : undefined;
-        if (stop?.records !== dirty) throw error;
+        if (stop?.records !== dirty || stop.remote !== target.provider) throw error;
         stopped = stop;
       }
     }
