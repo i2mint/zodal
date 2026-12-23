@@ -7,6 +7,7 @@
  * resolvers (`views.ts`) and every store adapter share one implementation.
  */
 
+import { isSecretFieldName } from './sensitivity.js';
 import { FILTER_OPERATORS, type FilterCondition, type FilterExpression } from './types.js';
 
 /**
@@ -235,12 +236,24 @@ export function compareSortKeys(a: unknown, b: unknown): number {
   return compareMixed(a, b);
 }
 
+/** `isSecretFieldName`, asked once per name: every item of a search has the same few. */
+const secretNames = new Map<string, boolean>();
+function namesSecret(name: string): boolean {
+  let isSecret = secretNames.get(name);
+  if (isSecret === undefined) {
+    if (secretNames.size >= 1000) secretNames.clear(); // records keyed by data
+    secretNames.set(name, (isSecret = isSecretFieldName(name)));
+  }
+  return isSecret;
+}
+
 /**
  * Case-insensitive substring search over string fields.
  *
  * Searches `fields` when given, else every own string-valued field of the item
- * except those in `exclude` (content fields, for a content provider). An empty
- * search matches everything.
+ * except those in `exclude` (content fields, for a content provider) and those whose
+ * name says that they hold a secret: a row must not be found by a value that no screen
+ * shows. An empty search matches everything.
  */
 export function matchesSearch(
   item: Record<string, unknown>,
@@ -253,7 +266,7 @@ export function matchesSearch(
   const keys =
     fields ??
     Object.keys(item).filter(
-      (k) => typeof item[k] === 'string' && !(exclude && exclude.has(k)),
+      (k) => typeof item[k] === 'string' && !(exclude && exclude.has(k)) && !namesSecret(k),
     );
   return keys.some((k) => {
     const value = item[k];

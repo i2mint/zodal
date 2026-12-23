@@ -14,7 +14,7 @@ import { peelZodWrapper, zodPipeKind } from './zod-unwrap.js';
 import type { ChoiceArity, ChoiceData, ChoiceOption, FieldAffordance, FilterType, SortDirection, AggregationFn, InferenceTrace, InferenceStep } from './types.js';
 import type { AffordanceRegistry } from './registry.js';
 import { contentStartsOver, inferSticky, ISO_DATE_FORMATS } from './field-history.js';
-import { isSecretName } from './sensitivity.js';
+import { isSecretFieldName } from './sensitivity.js';
 import { isMarkedPublic, mayBeMarkedSecret } from './schema-secrets.js';
 
 // ============================================================================
@@ -777,10 +777,6 @@ const ID_SUFFIX_PATTERNS = /(_id|Id|ID|_key|Key)$/;
 const CREATED_PATTERNS = /^(created_?at|creation_?date|date_?created|ctime)$/i;
 const UPDATED_PATTERNS = /^(updated_?at|modified_?at|last_?modified|mtime|changed_?at)$/i;
 const DELETED_PATTERNS = /^(deleted_?at|removed_?at)$/i;
-/** Secret in a record, though `isSecretName` does not know them alone: what a password is stored as. */
-const STORED_SECRET_PATTERNS = /^(hash|salt)$/i;
-/** A record's `key` is what names it (see `ID_PATTERNS`), where an option's is a secret. */
-const RECORD_KEY = /^_?key$/i;
 /** A number under such a name counts them (`tokens`, `newTokens`). */
 const COUNTED_TOKENS = /tokens$/i;
 const EMAIL_PATTERNS = /^(email|e_?mail)$/i;
@@ -816,8 +812,7 @@ function holdsNoSecret(key: string, schema: z.ZodType): boolean {
  */
 function isSecretField(key: string, schema: z.ZodType): boolean {
   if (mayBeMarkedSecret(schema)) return true;
-  const isNamedSecret = STORED_SECRET_PATTERNS.test(key) || (isSecretName(key) && !RECORD_KEY.test(key));
-  return isNamedSecret && !holdsNoSecret(key, schema) && !isMarkedPublic(schema);
+  return isSecretFieldName(key) && !holdsNoSecret(key, schema) && !isMarkedPublic(schema);
 }
 
 /**

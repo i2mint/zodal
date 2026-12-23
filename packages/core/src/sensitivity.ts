@@ -11,7 +11,7 @@
  * Map, a Set) is replaced whole.
  */
 
-import { decoded, findCredentials } from './credential-text.js';
+import { decoded, findCredentials, hideCredentials } from './credential-text.js';
 import { MAX_DEPTH, childrenOf, valuesAt, type SecretPath } from './value-paths.js';
 
 export type { SecretPath } from './value-paths.js';
@@ -121,6 +121,14 @@ export function isSecretName(key: string): boolean {
   return SECRET_ENDING.test(ending());
 }
 
+/** Secret in a record, though `isSecretName` does not know them alone: what a password is stored as. */
+const STORED_SECRET = /^(hash|salt)$/i;
+/** A record's `key` is what names it, where an option's is a secret. */
+const RECORD_KEY = /^_?key$/i;
+
+/** Does the name of a record's field say that it holds a secret? As {@link isSecretName}, but for `hash`, `salt` and `key`. */
+export const isSecretFieldName = (key: string): boolean => STORED_SECRET.test(key) || (isSecretName(key) && !RECORD_KEY.test(key));
+
 /** The redaction marker written in place of a secret value. */
 export const REDACTED = '[secret]';
 
@@ -145,7 +153,8 @@ function isSecretEntry(node: object): node is { value: unknown } {
  * A copy of `value` with every value at a secret path replaced by
  * {@link REDACTED}, and every key that looks like a secret replaced too (the
  * runtime keys of records and loose objects, `[name, value]` header pairs and
- * `{ name, value }` objects are checked by name). Never writes into `value`. Objects that cannot be copied
+ * `{ name, value }` objects are checked by name). In any other text the credentials of a URL are replaced
+ * where they stand (`https://me:[secret]@host/x`), unless it is at a public path. Never writes into `value`. Objects that cannot be copied
  * safely (class instances, Maps, Sets, `Headers`, null-prototype objects) are
  * replaced whole, except `Date`s; an object met twice (shared or circular) is
  * replaced by the marker the second time.
@@ -162,6 +171,7 @@ function redactNode(
   allow: readonly SecretPath[],
 ): unknown {
   if (paths.some((p) => p.length === 0)) return node === undefined ? node : REDACTED;
+  if (typeof node === 'string') return allow.some((p) => p.length === 0) ? node : hideCredentials(node, { isSecretName, marker: REDACTED });
   if (node === null || typeof node !== 'object') return node;
   if (node instanceof Date) return new Date(node.getTime());
   if (depth > MAX_DEPTH || seen.has(node)) return REDACTED;
