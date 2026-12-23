@@ -339,7 +339,7 @@ export const descriptor = defineProviderDescriptor({
 ```
 
 Rules the helpers enforce or rely on:
-- **Secrets never leave as values.** `secretOptionPaths` finds marked and secret-named fields at any depth (a secret-named container makes the whole container secret). Display, log, share or export options only through `redactOptions` / `splitOptions`; `createFromDescriptor` scrubs secret values from every error. Mark an option that takes a URL or connection string with a password in it: errors are scrubbed of such a password without a mark, displays are not. A secret with a `.default(...)` is refused (the default would ship in the schema).
+- **Secrets never leave as values.** `secretOptionPaths` finds marked and secret-named fields at any depth (a secret-named container makes the whole container secret). Display, log, share or export options only through `redactOptions` / `splitOptions`; `createFromDescriptor` scrubs secret values from every error. A password in a URL is hidden without a mark, in errors and in displays; mark an option that takes a connection string that is no URL (`Server=h;Password=p`). A secret with a `.default(...)` is refused (the default would ship in the schema).
 - **Declare every option `create` reads**: validation strips unknown keys.
 - A satellite describes only itself; the app aggregates descriptors. For metadata + content, the app builds `bifurcatedDescriptor(children)` from its own list of descriptors (a real discriminated union, so child forms and child secrets work).
 - Rendering options as a form is not yet a zodal generator (`toFormConfig` targets collection records, and its name heuristics make `*Key`/`*Id` fields read-only): see the zodal issue on an options-form generator.

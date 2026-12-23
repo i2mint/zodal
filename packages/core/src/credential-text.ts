@@ -32,6 +32,8 @@ const SHORT_VALUE = 4;
 const URL_START = /^\s*(?:[a-z][a-z\d+.-]*:)+\/\//i;
 /** Several URLs in one text, as a cluster is given. */
 const NEXT_URL = /,\s*(?=[a-z][a-z\d+.-]*:\/\/)/i;
+/** The same, with what is between them. */
+const SEPARATED_URLS = new RegExp(`(${NEXT_URL.source})`, 'i');
 const SIGNATURE_NAME = /(?:^sig|signature)$/i;
 
 export interface CredentialsInOptions {
@@ -48,7 +50,7 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
   const add = (value: string) => {
     for (const v of [value, decoded(value), decoded(value.replaceAll('+', ' '))]) if (v && v !== text) found.add(v);
   };
-  const namesSecret = (name: string) => name.length <= MAX_NAME && (isSecretName(name) || SIGNATURE_NAME.test(name));
+  const namesSecret = secretNameRule(isSecretName);
   const addUser = (user: string, password: string) => {
     add(password);
     if (user.length >= TOKEN_LENGTH) add(user);
@@ -68,12 +70,8 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
     const rest = url.slice(start[0].length);
     for (const { user, password } of userInfos(rest, isSecret)) addUser(user, password);
     for (const part of rest.split(/[?#&;]/).slice(1)) {
-      const at = part.indexOf('=');
-      if (at <= 0) continue;
-      const [name, value] = [decoded(part.slice(0, at)), part.slice(at + 1)];
-      // `?key=name` may be a column, or a path; `?key=AIza5...` is a key.
-      const isWord = FLAG_VALUE.test(value) || (!isSecret && value.length < SHORT_VALUE) || (!isSecret && /^key$/i.test(name) && WORD_VALUE.test(value) && value.length < TOKEN_LENGTH);
-      if (!((namesSecret(name) && !isWord) || (isSecret && value.length >= TOKEN_LENGTH))) continue;
+      const value = credentialOf(part, { namesSecret, isSecret });
+      if (value === undefined) continue;
       if (looked++ >= MAX_FOUND) break;
       add(value);
     }
@@ -103,6 +101,49 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
   return [...found];
 }
 
+const secretNameRule = (isSecretName: (name: string) => boolean) => (name: string): boolean =>
+  name.length <= MAX_NAME && (isSecretName(name) || SIGNATURE_NAME.test(name));
+
+/** The value of `name=value` in the query of a URL, when it is a credential. */
+function credentialOf(part: string, { namesSecret, isSecret }: { namesSecret: (name: string) => boolean; isSecret: boolean }): string | undefined {
+  const at = part.indexOf('=');
+  if (at <= 0) return undefined;
+  const [name, value] = [decoded(part.slice(0, at)), part.slice(at + 1)];
+  // `?key=name` may be a column, or a path; `?key=AIza5...` is a key.
+  const isWord = FLAG_VALUE.test(value) || (!isSecret && value.length < SHORT_VALUE) || (!isSecret && /^key$/i.test(name) && WORD_VALUE.test(value) && value.length < TOKEN_LENGTH);
+  return (namesSecret(name) && !isWord) || (isSecret && value.length >= TOKEN_LENGTH) ? value : undefined;
+}
+
+/**
+ * `text`, which nothing says is secret, with each credential that {@link findCredentials} finds in it replaced by
+ * `marker` where it stands: the host, the user name and the rest stay readable, also when the password is a
+ * word of them. Replaced whole when a credential cannot be placed.
+ */
+export function hideCredentials(text: string, { isSecretName, marker }: { isSecretName: (name: string) => boolean; marker: string }): string {
+  const find = (value: string) => findCredentials(value, { isSecretName, isSecret: false }).filter((v) => decoded(v) !== marker);
+  if (!find(text).length) return text;
+  const namesSecret = secretNameRule(isSecretName);
+  const hideIn = (url: string): string => {
+    const start = URL_START.exec(url)?.[0];
+    if (start === undefined) return url;
+    let rest = url.slice(start.length);
+    let login = '';
+    // The longest reading: a password may hold an `@` or a `/`.
+    const info = userInfos(rest, false).filter(({ user, password }) => password || user.length >= TOKEN_LENGTH).sort((a, b) => b.end - a.end)[0];
+    if (info) {
+      login = info.user.length >= TOKEN_LENGTH ? marker : `${info.user}:${marker}`;
+      rest = rest.slice(info.end);
+    }
+    const parts = rest.split(/([?#&;])/); // the separators are at the odd places
+    return start + login + parts.map((part, i) => {
+      const value = i >= 2 && i % 2 === 0 ? credentialOf(part, { namesSecret, isSecret: false }) : undefined;
+      return value === undefined ? part : part.slice(0, part.length - value.length) + marker;
+    }).join('');
+  };
+  const hidden = text.split(SEPARATED_URLS).map((part, i) => (i % 2 ? part : hideIn(part))).join('');
+  return find(hidden).length ? marker : hidden;
+}
+
 function parseUrl(text: string): URL | undefined {
   try {
     return new URL(text);
@@ -115,7 +156,7 @@ function parseUrl(text: string): URL | undefined {
  * The user name and password before the host, in what follows `scheme://`. Two readings, when the
  * password holds a `/`, `#`, `?` or `@` that should have been escaped (`me:pa/ss@host`).
  */
-function userInfos(rest: string, isSecret: boolean): { user: string; password: string }[] {
+function userInfos(rest: string, isSecret: boolean): { user: string; password: string; end: number }[] {
   const authority = rest.split(/[/?#]/, 1)[0]!;
   const ends = new Set([authority.lastIndexOf('@')]);
   // `host:80/me@home`, `h1:80,h2:80/me@home` and `[::1]:80/me@home` hold no password, though in a text that is secret the first may.
@@ -131,7 +172,7 @@ function userInfos(rest: string, isSecret: boolean): { user: string; password: s
     .map((end) => {
       const info = rest.slice(0, end);
       const colon = info.indexOf(':');
-      return colon < 0 ? { user: info, password: '' } : { user: info.slice(0, colon), password: info.slice(colon + 1) };
+      return colon < 0 ? { user: info, password: '', end } : { user: info.slice(0, colon), password: info.slice(colon + 1), end };
     });
 }
 

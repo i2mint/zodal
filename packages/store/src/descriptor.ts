@@ -249,7 +249,8 @@ function replaceAt(value: unknown, path: SecretPath, replacement: unknown, i = 0
 
 /**
  * A copy of `options` that is safe to display, log, share or export: secrets
- * replaced by `'[secret]'`, live options (clients, functions) by `'[live]'`.
+ * replaced by `'[secret]'`, live options (clients, functions) by `'[live]'`. Of a URL that nothing marks as
+ * secret, only the password, a token for a user name and query values with a secret name are.
  * Never writes into `options`.
  */
 export function redactOptions<O>(descriptor: ProviderDescriptor<O>, options: O): O {
@@ -261,7 +262,7 @@ export function redactOptions<O>(descriptor: ProviderDescriptor<O>, options: O):
 /**
  * Split options into what can be shared and what cannot: `data` (redacted, live
  * options removed: safe for a share link, a saved view, a code exporter),
- * `secretPaths` (to read from the environment instead), and `live` (paths the
+ * `secretPaths` (to read from the environment instead, a URL with a password among them), and `live` (paths the
  * app must supply in code: clients, functions).
  */
 export function splitOptions<O extends Record<string, unknown>>(
@@ -269,10 +270,23 @@ export function splitOptions<O extends Record<string, unknown>>(
   options: O,
 ): { data: Partial<O>; secretPaths: SecretPath[]; live: SecretPath[] } {
   const live = liveOptionPaths(descriptor);
-  let data: unknown = redact(options, secretOptionPaths(descriptor, options), inspectSecrets(descriptor.options).publicPaths);
+  const marked = secretOptionPaths(descriptor, options);
+  let data: unknown = redact(options, marked, inspectSecrets(descriptor.options).publicPaths);
+  const secretPaths = [...marked, ...credentialPaths(options, data).filter((path) => !marked.some((known) => isWithin(path, known)))];
   for (const path of live) data = replaceAt(data, path, undefined);
   data = dropUndefined(data);
-  return { data: data as Partial<O>, secretPaths: secretOptionPaths(descriptor, options), live };
+  return { data: data as Partial<O>, secretPaths, live };
+}
+
+const isWithin = (path: SecretPath, known: SecretPath): boolean =>
+  known.length <= path.length && known.every((k, i) => k === '*' || String(k) === String(path[i]));
+
+/** Where a text with a credential in it (a URL with a password) was changed in `shown`, the redacted copy of `value`. */
+function credentialPaths(value: unknown, shown: unknown, path: SecretPath = []): SecretPath[] {
+  if (typeof value === 'string') return value !== shown && !unmarkedSecrets(value).next().done ? [path] : [];
+  if (!value || typeof value !== 'object' || !shown || typeof shown !== 'object') return [];
+  const isList = Array.isArray(value);
+  return Object.entries(shown).flatMap(([k, v]) => credentialPaths((value as Record<string, unknown>)[k], v, [...path, isList ? Number(k) : k]));
 }
 
 function dropUndefined(value: unknown): unknown {
