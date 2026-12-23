@@ -54,6 +54,33 @@ export function zodPipeKind(schema: unknown): 'plain' | 'codec' | 'transform' | 
 }
 
 /**
+ * The schema of a `z.lazy`, by its `_zod`; throws what its getter throws.
+ *
+ * Zod caches it on `_zod.innerType`, so the getter runs once. But after a getter that threw,
+ * or that had nothing to give yet, Zod may keep `undefined` there for good, and the schema
+ * would never parse again: then the property is made anew, to ask the getter until it answers.
+ */
+function resolveLazy(zod: any): z.ZodType {
+  const askAgain = () =>
+    Object.defineProperty(zod, 'innerType', {
+      configurable: true,
+      get() {
+        const value = zod.def.getter();
+        if (value) Object.defineProperty(zod, 'innerType', { configurable: true, writable: true, value });
+        return value;
+      },
+    });
+  try {
+    if (zod.innerType) return zod.innerType;
+  } catch (error) {
+    askAgain();
+    throw error;
+  }
+  askAgain();
+  return zod.innerType;
+}
+
+/**
  * One unwrapping step: the schema a wrapper stands for, or `undefined` when `schema` is
  * not a wrapper. Peels the {@link ZOD_WRAPPER_TYPES}, a pipe and (by default) a `z.lazy`.
  */
@@ -70,10 +97,9 @@ export function peelZodWrapper(
     return zodPipeKind(schema) === 'transform' ? def.in : def.out;
   }
   if (def.type === 'lazy' && lazy !== 'keep') {
-    // Zod caches the resolved schema on `_zod.innerType`.
-    if (lazy === 'strict') return zod.innerType ?? def.getter();
+    if (lazy === 'strict') return resolveLazy(zod);
     try {
-      return zod.innerType ?? def.getter();
+      return resolveLazy(zod);
     } catch {
       return undefined;
     }

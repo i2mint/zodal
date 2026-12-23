@@ -196,7 +196,7 @@ export function defineCollection<TSchema extends z.ZodObject<any>>(
   // 3. Resolve identity fields
   const key = resolveKey(schema, { key: config?.idField });
   const idField = key.idField;
-  const labelField = config?.labelField ?? detectLabelField(schema, fieldAffordances);
+  const labelField = config?.labelField ?? detectLabelField(schema, fieldAffordances, idField);
 
   // 4. Operations
   const operations = config?.operations ?? [];
@@ -467,6 +467,7 @@ function checkFieldHistory(schema: z.ZodObject<any>, fieldAffordances: Record<st
 function detectLabelField(
   schema: z.ZodObject<any>,
   fieldAffordances: Record<string, ResolvedFieldAffordance>,
+  idField: string,
 ): string {
   // Check for summaryField flag
   for (const [key, fa] of Object.entries(fieldAffordances)) {
@@ -476,15 +477,16 @@ function detectLabelField(
   // Common label field names
   const labelNames = ['name', 'title', 'label', 'displayName', 'display_name', 'username'];
   for (const name of labelNames) {
-    if (name in fieldAffordances) return name;
+    if (name in fieldAffordances && fieldAffordances[name].readable !== false) return name;
   }
 
-  // First string field that's not an ID
+  // First string field that's not an ID, nor a secret
   for (const [key, fa] of Object.entries(fieldAffordances)) {
-    if (fa.zodType === 'string' && fa.editable !== false) return key;
+    if (fa.zodType === 'string' && fa.editable !== false && fa.readable !== false) return key;
   }
 
-  return Object.keys(fieldAffordances)[0] ?? '';
+  // Whatever may be read; the id when nothing else may
+  return Object.keys(fieldAffordances).find((key) => fieldAffordances[key].readable !== false) ?? idField;
 }
 
 /** Generate a human-readable description of the collection's affordances. */
