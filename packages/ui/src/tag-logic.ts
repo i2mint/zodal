@@ -10,7 +10,7 @@
  */
 
 import type { FilterCondition, FilterExpression } from '@zodal/core';
-import { optionRaw, type VocabularyOption } from './generators/form-config.js';
+import { isTypedElement, NUMERIC_TYPES, optionRaw, type VocabularyOption } from './generators/form-config.js';
 
 export { optionRaw };
 import type { Suggestion, SuggestionSource } from './registry/tester.js';
@@ -25,6 +25,8 @@ export interface TagMessages {
   removed: (label: string) => string;
   duplicate: (label: string) => string;
   notAllowed: (label: string) => string;
+  /** Typed text that is no value of the element's type (`elementType`: a Zod type, such as `'number'`). */
+  wrongType: (label: string, elementType: string) => string;
   /** Accessible name of a chip's remove button. */
   remove: (label: string) => string;
   /** Accessible name of the selected-values list. */
@@ -44,11 +46,15 @@ export interface TagMessages {
   allOf: string;
 }
 
+/** What an element's Zod type is called in a message, where its own name is not a word for everyone. */
+const ELEMENT_NAMES: Readonly<Record<string, string>> = { int: 'number', float: 'number', bigint: 'whole number', boolean: 'choice: type true or false' };
+
 export const DEFAULT_TAG_MESSAGES: TagMessages = {
   added: (label) => `${label} added`,
   removed: (label) => `${label} removed`,
   duplicate: (label) => `${label} is already added`,
   notAllowed: (label) => `${label} is not one of the allowed values`,
+  wrongType: (label, elementType) => `${label} is not a ${ELEMENT_NAMES[elementType] ?? elementType}`,
   remove: (label) => `Remove ${label}`,
   selected: (fieldLabel) => `Selected ${fieldLabel}`,
   suggestions: (fieldLabel) => `${fieldLabel} suggestions`,
@@ -150,13 +156,15 @@ export function matchOptions(
 /** What committing a draft would do. */
 export type DraftResolution =
   | { ok: true; value: TagValue; label: string }
-  | { ok: false; reason: 'empty' | 'duplicate' | 'notAllowed'; label: string };
+  | { ok: false; reason: 'empty' | 'duplicate' | 'notAllowed' | 'wrongType'; label: string };
 
 /**
  * Decide what a typed draft means. An exact (case-insensitive) match on an
  * allowed choice's value or label commits that choice (its `raw`); anything else
- * is a new value, accepted only when `allowCreate` is true. A value already
- * selected is refused as a duplicate.
+ * is a new value, accepted only when `allowCreate` is true, and read by the
+ * field's `elementType` (a number for a number element, refused as `'wrongType'`
+ * when it is not one; text when no type is given). A value already selected is
+ * refused as a duplicate.
  */
 export function resolveDraft(
   draft: string,
@@ -164,17 +172,29 @@ export function resolveDraft(
     choices,
     allowCreate,
     selected,
-  }: { choices: readonly TagOption[]; allowCreate: boolean; selected: readonly unknown[] },
+    elementType,
+  }: { choices: readonly TagOption[]; allowCreate: boolean; selected: readonly unknown[]; elementType?: string },
 ): DraftResolution {
   const text = draft.trim();
   if (!text) return { ok: false, reason: 'empty', label: text };
   const lower = text.toLowerCase();
   const match = choices.find((o) => o.value.toLowerCase() === lower || o.label.toLowerCase() === lower);
-  const value: TagValue = match ? optionRaw(match) : text;
   const label = match ? match.label : text;
   if (!match && !allowCreate) return { ok: false, reason: 'notAllowed', label };
+  const value = match ? optionRaw(match) : readElement(text, elementType);
+  if (value === undefined) return { ok: false, reason: 'wrongType', label };
   if (selected.some((v) => tagKey(v) === tagKey(value))) return { ok: false, reason: 'duplicate', label };
   return { ok: true, value, label };
+}
+
+/** Typed text as an element of this Zod type; `undefined` when it is none. */
+function readElement(text: string, elementType: string | undefined): TagValue | undefined {
+  if (!isTypedElement(elementType)) return undefined;
+  if (elementType === 'bigint') return /^[+-]?\d+$/.test(text) ? BigInt(text.replace('+', '')) : undefined;
+  if (elementType === 'boolean') return { true: true, false: false }[text.toLowerCase()];
+  if (elementType === undefined || !NUMERIC_TYPES.has(elementType)) return text;
+  const number = Number(text);
+  return Number.isFinite(number) ? number : undefined;
 }
 
 /** Commit a choice the user picked from a list (not typed). Refuses duplicates. */

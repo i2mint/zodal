@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { defineCollection } from '@zodal/core';
 import { toColumnDefs } from '../src/generators/column-defs.js';
 import { toFormConfig } from '../src/generators/form-config.js';
+import { toOptionsFormConfig } from '../src/generators/options-form-config.js';
 import { toFilterConfig } from '../src/generators/filter-config.js';
 
 // ============================================================================
@@ -430,6 +431,23 @@ describe('toFormConfig — tag fields', () => {
     expect(byName.tags.type).toBe('tags');
     expect(byName.tags.options).toBeUndefined();
     expect(byName.tags.allowCreate).toBe(true);
+  });
+
+  it('says what its elements are, and offers to add one only where text can be one', () => {
+    const shape = {
+      names: z.array(z.string()), counts: z.array(z.number().int()).optional(), sizes: z.set(z.number().nullable()),
+      days: z.array(z.date()), things: z.set(z.object({ a: z.string() })), pairs: z.array(z.array(z.number())),
+      mixed: z.array(z.union([z.string(), z.number()])), labels: z.array(z.enum(['x', 'y'])),
+    };
+    const expected = {
+      names: ['string', true], counts: ['number', true], sizes: ['number', true],
+      days: ['date', false], things: ['object', false], pairs: ['array', false],
+      mixed: ['union', true], labels: ['enum', false],
+    };
+    const seen = (fields: { name: string; elementType?: string; allowCreate?: boolean }[]) => Object.fromEntries(fields.map((f) => [f.name, [f.elementType, f.allowCreate]]));
+    expect(seen(toFormConfig(defineCollection(z.object(shape))))).toEqual(expected);
+    expect(seen(toOptionsFormConfig(z.object(shape)))).toEqual(expected);
+    expect(toFormConfig(defineCollection(z.object({ name: z.string() })))[0]).not.toHaveProperty('elementType');
   });
 
   it('a numeric enum array does not crash the form, and filter/columns carry the vocabulary too', () => {

@@ -36,7 +36,7 @@ import {
   valuesAt,
 } from '@zodal/core';
 import type { SecretPath } from '@zodal/core';
-import { defaultOf, fieldOptions, historyProps, numericFieldProps, stringFieldProps, widgetTypeFor } from './form-config.js';
+import { defaultOf, fieldOptions, historyProps, listFieldProps, numericFieldProps, stringFieldProps, widgetTypeFor } from './form-config.js';
 import type { FormFieldConfig, VocabularyOption } from './form-config.js';
 
 /** One entry of an options form. */
@@ -163,7 +163,6 @@ function fieldOf(key: string, fieldSchema: z.ZodType, path: string[], index: num
     codeOnly || (!asFieldset && ctx.live.below(path)) || (secret && !asFieldset && !MASKABLE_TYPES.has(zodType));
   // The schema's vocabulary only: an options object has no collection affordances to curate it.
   const options: VocabularyOption[] | undefined = suppliedInCode || secret ? undefined : fieldOptions(fieldSchema, {});
-  const isList = zodType === 'array' || zodType === 'set';
   // The default of a secret, or one that holds a secret, would be shown in the form: leave it out.
   const given = secret ? undefined : defaultOf(fieldSchema);
   // Whatever is there counts, not only text: a boolean and a `Date` too.
@@ -208,7 +207,7 @@ function fieldOf(key: string, fieldSchema: z.ZodType, path: string[], index: num
     ...(suppliedInCode || secret ? {} : numericFieldProps(zodType, fieldSchema, typeof meta.step === 'number' ? meta.step : undefined)),
     // A secret keeps its length limits (a password input's maxLength reveals nothing), unlike numeric props.
     ...(suppliedInCode ? {} : stringFieldProps(fieldSchema, type)),
-    ...(isList && !suppliedInCode && !secret ? { allowCreate: !options } : {}),
+    ...(suppliedInCode || secret ? {} : listFieldProps(fieldSchema, options)),
     ...(defaultValue !== undefined ? { defaultValue } : {}),
     ...(secret ? { secret } : {}),
     ...(suppliedInCode ? { suppliedInCode } : {}),
