@@ -1039,7 +1039,7 @@ describe('createZustandStoreSlice: the list, its views and the mutations togethe
     it('a copy the host kept of one that is open is its row, with what the host added to it', async () => {
       const page = (n: number) => ({ pagination: { page: n, pageSize: 2 } });
       for (const isRefused of [false, true]) for (const isEdited of [false, true]) {
-        const { provider, state, shown } = await make('optimistic', { newId: () => 'tmp' });
+        const { provider, state, shown } = await make('optimistic');
         const held = deferred();
         const { create } = provider;
         provider.create = async (data) => { await held.held; if (isRefused) throw new Error('refused'); return create({ ...data, id: '9' }); };
