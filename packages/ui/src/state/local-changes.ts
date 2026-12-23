@@ -356,7 +356,10 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     // A provider refuses an id that is taken: when a delete was sent for an older item with it, that one is gone.
     const older = others.filter((other) => other.since < target.createSent!);
     const gone = older.some((other) => other.deleteSent !== undefined) ? older : [];
-    for (const other of gone) other.isGone = true;
+    for (const other of gone) {
+      other.isGone = true;
+      noteForCreates(other, id, 'deleted'); // a create sent before may have made that one
+    }
     targets.set(id, [...others.filter((other) => !gone.includes(other)), target]);
     return gone.length > 0;
   };
