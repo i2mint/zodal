@@ -950,7 +950,7 @@ describe('what the host took out of the list, or reads itself (#252)', () => {
       if (how === 'undone') h.undo(0);
       else await h.settle();
       h.state.replaceItems(all);
-      await h.state.updateItem('1', edited);
+      await h.state.updateItem('1', { name: 'other' }, { mode: 'optimistic' });
       expect([h.ids, h.state.totalCount]).toEqual([['1', '2', '3', '4'], 4]);
     }
   });
@@ -962,7 +962,7 @@ describe('what the host took out of the list, or reads itself (#252)', () => {
     h.state.replaceItems(h.state.items.slice(0, 4));
     await h.settle();
     h.state.replaceItems([...h.state.items, kept]);
-    await h.state.updateItem('1', edited);
+    await h.state.updateItem('1', { name: 'other' }, { mode: 'optimistic' });
     expect([h.ids, h.state.totalCount]).toEqual([['1', '2', '3', '4', 'c1'], 5]);
   });
 
@@ -981,7 +981,7 @@ describe('what the host took out of the list, or reads itself (#252)', () => {
       const h = await setup({ mode: 'undoable' });
       void h.state.createItem({ id: '9', name: 'new' });
       h.state[give](h.state.items.map((x: Row, n: number) => ({ ...x, name: `row ${n}` })), 5);
-      h.state.updateItem('9', edited).catch(() => {});
+      h.state.updateItem('9', { name: 'edited' }).catch(() => {});
       h.undo(0);
       await h.settle();
       expect([h.ids, h.state.totalCount, h.sent]).toEqual([['1', '2', '3', '4'], 4, []]);
@@ -992,15 +992,15 @@ describe('what the host took out of the list, or reads itself (#252)', () => {
     const h = await setup();
     const { update } = h.provider;
     h.provider.update = async (id: string, data: Partial<Row>) => void (await update(id, data)) as unknown as Row; // answers without the item
-    await h.state.updateItem('2', edited);
+    await h.state.updateItem('2', { name: 'edited' });
     await h.inner.update('2', { name: 'by another client' });
     await h.state.fetchData();
-    const all = h.state.items;
     void h.state.updateItem('2', { note: 'later' });
+    const all = h.state.items;
     h.state.replaceItems(h.state.items.filter((x: Row) => x.id !== '2'));
     await h.settle();
     h.state.replaceItems(all);
-    await h.state.updateItem('1', edited);
+    await h.state.updateItem('1', { name: 'other' }, { mode: 'optimistic' });
     expect(h.state.items[1]).toEqual({ id: '2', name: 'by another client', note: 'later' });
   });
 
@@ -1009,11 +1009,11 @@ describe('what the host took out of the list, or reads itself (#252)', () => {
     const read = rows('1', '2', '3', '4');
     h.state.setItems(read, 4);
     h.state.replaceItems(read.slice(0, 1));
-    await h.state.updateItem('3', edited);
+    await h.state.updateItem('3', { name: 'edited' });
     await h.state.deleteItem('2');
     h.state.replaceItems(read);
-    await h.state.updateItem('1', edited);
-    expect(h.state.items).toEqual([{ id: '1', name: 'edited' }, { id: '3', name: 'edited' }, { id: '4', name: 'item 4' }]);
+    await h.state.updateItem('1', { name: 'other' }, { mode: 'optimistic' });
+    expect(h.state.items).toEqual([{ id: '1', name: 'other' }, { id: '3', name: 'edited' }, { id: '4', name: 'item 4' }]);
   });
 
   it('a row put back in any state it was shown in is as it is now', async () => {
