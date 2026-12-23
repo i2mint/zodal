@@ -7,7 +7,7 @@
 
 import { z } from 'zod';
 import type { ChoiceData, CollectionDefinition, FieldAffordance, FieldChoice, NumericBounds, ResolvedFieldHistory, WidgetOptions } from '@zodal/core';
-import { getDateBounds, getFieldChoices, getStringFormat, getNumericBounds, getNumericStep, getStringLength, holdsSecretName, inferSticky, inspectSecrets, isMarkedPublic, isMarkedSecret, isSecretName, resolveFieldHistory } from '@zodal/core';
+import { getDateBounds, getFieldChoices, getStringFormat, getNumericBounds, getNumericStep, getStringLength, holdsSecretName, holdsSecretPair, inferSticky, inspectSecrets, isMarkedPublic, isMarkedSecret, isSecretName, resolveFieldHistory } from '@zodal/core';
 import type { ChoiceArity } from '@zodal/core';
 
 export interface FormFieldConfig {
@@ -268,7 +268,7 @@ function defaultProps(key: string, schema: z.ZodType): Pick<FormFieldConfig, 'de
   const secretName = isSecretName(key) && !isMarkedPublic(schema);
   if (value === undefined || secretName || isMarkedSecret(schema)) return {};
   const { paths, publicPaths } = inspectSecrets(schema);
-  return paths.length > 0 || holdsSecretName(value, publicPaths) ? {} : { defaultValue: value };
+  return paths.length > 0 || holdsSecretName(value, publicPaths) || holdsSecretPair(schema, value) ? {} : { defaultValue: value };
 }
 
 /** The value a `.default()` / `.prefault()` on the way down gives this field, if any. */

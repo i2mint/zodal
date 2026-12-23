@@ -115,7 +115,7 @@ export interface SecretInspection {
   paths: SecretPath[];
   /** The subset of `paths` marked explicitly (`.meta({ sensitivity: 'secret' })`), not matched by name. */
   marked: SecretPath[];
-  /** Fields whose names look secret but are declared `.meta({ sensitivity: 'public' })`, and the entries (`'*'`) of a record whose values are, where nothing else the schema allows there could hold a secret: never redacted by name. */
+  /** Fields whose names look secret but are declared `.meta({ sensitivity: 'public' })`, and the entries (`'*'`) of a record whose values are, where nothing else the schema allows there could hold a secret of that name: never redacted by name. */
   publicPaths: SecretPath[];
   /**
    * Secrets whose value would be published with the schema: a default, catch
@@ -127,6 +127,20 @@ export interface SecretInspection {
 }
 
 const key = (p: SecretPath) => JSON.stringify(p);
+
+/** The only names a record has whose keys are an enum, literals or numbers (none of these is a secret name); `undefined`: any. */
+function keysOf(keyType: unknown): string[] | undefined {
+  const def = (keyType as any)?._zod?.def;
+  if (def?.type === 'enum') return Object.values(def.entries).map(String);
+  if (def?.type === 'literal') return def.values.map(String);
+  if (def?.type === 'number') return [];
+  if (def?.type === 'union') {
+    const names = (def.options as unknown[]).map(keysOf);
+    return names.every((n) => n !== undefined) ? names.flat() : undefined;
+  }
+  // A key schema with a `.catch()` takes any name.
+  return ZOD_WRAPPER_TYPES.has(def?.type) && def.type !== 'catch' ? keysOf(def.innerType) : undefined;
+}
 
 /** Schemas whose values hold no names of their own, or that only step to another schema. Any other may hold any name. */
 const NAMELESS = new Set([
@@ -142,11 +156,17 @@ export function inspectSecrets(schema: unknown): SecretInspection {
   const containers: { path: SecretPath; values: unknown[] }[] = [];
   /** The records whose values are marked public, and what else may hold any name, by where it is. */
   const publicRecords: SecretPath[] = [];
-  const unvouched: { path: SecretPath; except: typeof declared; deep: boolean }[] = [];
+  const publicFields: SecretPath[] = [];
+  const unvouched: { path: SecretPath; except: typeof declared; deep: boolean; name?: string; isDropped?: boolean }[] = [];
   /** The names an object declares, which its catchall, or what it lets through undeclared, is not about. */
   let declared: readonly { at: number; names: ReadonlySet<string> }[] = [];
-  /** `deep`: nothing says what is below the names there either. Otherwise that is walked, and doubted, on its own. */
-  const doubt = (path: SecretPath, deep = false) => unvouched.push({ path: [...path], except: declared, deep });
+  /**
+   * Something else may hold a secret at `path`: under any name, or under `name`. `deep`: nothing says what is
+   * below the names there either; otherwise that is walked, and doubted, on its own. `isDropped`: a name it
+   * takes there is not in the output.
+   */
+  const doubt = (path: SecretPath, { deep = false, ...rest }: { deep?: boolean; name?: string; isDropped?: boolean } = {}) =>
+    unvouched.push({ path: [...path], except: declared, deep, ...rest });
 
   const walk = (s: unknown, path: (string | number)[], depth: number, byName: boolean): void => {
     if (depth > MAX_DEPTH) {
@@ -177,7 +197,7 @@ export function inspectSecrets(schema: unknown): SecretInspection {
       return;
     }
     if (ZOD_WRAPPER_TYPES.has(def.type)) return walk(def.innerType, path, depth + 1, false);
-    if (!NAMELESS.has(def.type) && !['object', 'record', 'map'].includes(def.type)) doubt(path, true);
+    if (!NAMELESS.has(def.type) && !['object', 'record', 'map'].includes(def.type)) doubt(path, { deep: true });
     switch (def.type) {
       case 'pipe':
         walk(def.in, path, depth + 1, false);
@@ -190,15 +210,16 @@ export function inspectSecrets(schema: unknown): SecretInspection {
         // (e.g. fetch's `credentials: 'include'`, a mode, not a credential).
         for (const [k, field] of Object.entries(shape ?? {})) {
           const declaredPublic = isSecretName(k) && isMarkedPublic(field);
-          if (declaredPublic) publicPaths.set(key([...path, k]), [...path, k]);
-          else if (isSecretName(k)) doubt(path);
+          if (declaredPublic) publicFields.push([...path, k]);
+          else if (isSecretName(k)) doubt(path, { name: k });
           walk(field, [...path, k], depth + 1, isSecretName(k) && !declaredPublic);
         }
         if (!def.catchall) {
-          // Accepted, though not in the output: `redact` may be given the raw input, or a default.
+          // Accepted, though not in the output. That still counts against a public record: `redact` may be given the
+          // raw input, or a default. Not against a public field: no field beside another option would be shown then.
           const outer = declared;
           declared = [...outer, { at: path.length, names: new Set(Object.keys(shape ?? {})) }];
-          doubt(path, true);
+          doubt(path, { deep: true, isDropped: true });
           declared = outer;
         }
         if (def.catchall && def.catchall._zod?.def?.type !== 'never') {
@@ -221,7 +242,11 @@ export function inspectSecrets(schema: unknown): SecretInspection {
         }
         // Its keys are names no schema declares: values marked public make them all ordinary ones.
         if (isMarkedPublic(def.valueType) && def.mode !== 'loose') publicRecords.push([...path]);
-        else doubt(path, def.mode === 'loose');
+        else {
+          const names = def.mode === 'loose' ? undefined : keysOf(def.keyType);
+          if (names) for (const name of names) doubt(path, { name });
+          else doubt(path, { deep: def.mode === 'loose' });
+        }
         return walk(def.valueType, [...path, '*'], depth + 1, false);
       case 'tuple':
         (def.items ?? []).forEach((item: unknown, i: number) => walk(item, [...path, i], depth + 1, false));
@@ -240,17 +265,19 @@ export function inspectSecrets(schema: unknown): SecretInspection {
 
   walk(schema, [], 0, false);
 
-  // A public record vouches for its own keys only: not for those of another schema that may stand in
+  // A public record or field vouches for its own keys only: not for those of another schema that may stand in
   // the same place (another option of a union, the other side of an intersection), there or above it.
-  for (const path of publicRecords) {
-    const isDoubted = unvouched.some(
-      ({ path: other, except, deep }) =>
-        (deep ? other.length <= path.length : other.length === path.length) &&
-        other.every((seg, i) => String(seg) === String(path[i]) || seg === '*' || path[i] === '*') &&
-        !except.some(({ at, names }) => at < path.length && names.has(String(path[at]))),
-    );
-    if (!isDoubted) publicPaths.set(key([...path, '*']), [...path, '*']);
-  }
+  const isDoubted = (path: SecretPath, name?: string): boolean =>
+    unvouched.some((other) => {
+      const isHere = other.deep ? other.path.length <= path.length : other.path.length === path.length;
+      const isSamePlace = other.path.every((seg, i) => String(seg) === String(path[i]) || seg === '*' || path[i] === '*');
+      const isDeclaredThere = other.except.some(({ at, names }) => (at < path.length ? names.has(String(path[at])) : at === path.length && name !== undefined && names.has(name)));
+      // A field is one name: an option that has a secret under another name, or drops this one, says nothing of it.
+      const isOfName = name === undefined || (!other.isDropped && (other.name === undefined || other.name === name));
+      return isHere && isSamePlace && !isDeclaredThere && isOfName;
+    });
+  for (const path of publicRecords) if (!isDoubted(path)) publicPaths.set(key([...path, '*']), [...path, '*']);
+  for (const path of publicFields) if (!isDoubted(path.slice(0, -1), String(path.at(-1)))) publicPaths.set(key(path), path);
 
   // A published value (default, catch, example) on a node leaks every secret beneath it.
   const published = new Map<string, SecretPath>();
@@ -306,6 +333,84 @@ function subtreePublished(s: any, depth: number, seen: Set<unknown>, constants =
   }
   for (const k of kids) out.push(...subtreePublished(k, depth + 1, seen, constants));
   return out;
+}
+
+/**
+ * Is there, in this value of `schema`, a tuple of two that is one `[name, value]` pair with a secret name
+ * (`z.tuple([z.string(), z.string()]).default(['Authorization', '...'])`)? `holdsSecretName` finds the pairs in a
+ * list. One alone may as well be a sort (`['key', 'asc']`) or two choices, so the schema has a say: it is no pair
+ * where the second item cannot be any text, or where the tuple or that item is marked public.
+ */
+export function holdsSecretPair(schema: unknown, value: unknown): boolean {
+  /** Pairs already looked at, apart for those under a public mark: values and schemas may be shared, or cyclic. */
+  const seen = [new Map<unknown, Set<unknown>>(), new Map<unknown, Set<unknown>>()] as const;
+  const visit = (s: any, v: unknown, isPublic: boolean): boolean => {
+    if (v === null || typeof v !== 'object' || !s?._zod?.def) return false;
+    isPublic ||= metaOf(s)?.sensitivity === 'public';
+    const bySchema = seen[isPublic ? 1 : 0];
+    const values = bySchema.get(s) ?? new Set();
+    if (values.has(v)) return false;
+    bySchema.set(s, values.add(v));
+
+    const def = s._zod.def;
+    switch (def.type) {
+      case 'tuple': {
+        const itemAt = (i: number) => def.items?.[i] ?? def.rest;
+        return Array.isArray(v) && ((!isPublic && isSecretPair(v, itemAt(1))) || v.some((item, i) => visit(itemAt(i), item, false)));
+      }
+      case 'object': {
+        const shape = (typeof def.shape === 'function' ? def.shape() : def.shape) ?? {};
+        return Object.entries(v).some(([k, member]) => visit(Object.hasOwn(shape, k) ? shape[k] : def.catchall, member, false));
+      }
+      case 'array': case 'set': case 'record': case 'map':
+        return childrenOf(v).some((member) => visit(def.element ?? def.valueType, member, false));
+      default:
+        return standsFor(s).some((inner) => visit(inner, v, isPublic));
+    }
+  };
+  try {
+    return visit(schema, value, false);
+  } catch {
+    return true; // a value that cannot be read (a getter that throws, nested too deep): nobody can vouch for it
+  }
+}
+
+/** The schemas that say what a value of this one is: what it wraps, both sides of a pipe, every option. */
+function standsFor(schema: unknown): unknown[] {
+  const def = (schema as any)?._zod?.def;
+  if (def?.type === 'pipe') return [def.in, def.out];
+  if (def?.type === 'union') return def.options ?? [];
+  if (def?.type === 'intersection') return [def.left, def.right];
+  const inner = peelZodWrapper(schema);
+  return inner ? [inner] : [];
+}
+
+const SORT_DIRECTION = /^(?:asc|desc)(?:ending)?(?: nulls (?:first|last))?$/i;
+
+/** Two items: a secret name, and a text that is no sort direction, where the schema of the second allows any text. */
+function isSecretPair([name, text, ...more]: unknown[], second: unknown): boolean {
+  if (more.some((item) => item !== undefined) || typeof name !== 'string' || typeof text !== 'string' || !text) return false;
+  const areColumnNames = name.toLowerCase() === 'key' && text.toLowerCase() === 'value';
+  if (!isSecretName(name) || areColumnNames || SORT_DIRECTION.test(text)) return false;
+  return !isMarkedPublic(second) && allowsAnyText(second);
+}
+
+/** Schemas that allow no text, or only those they list. */
+const CLOSED = new Set([
+  'object', 'array', 'record', 'tuple', 'map', 'set',
+  'enum', 'literal', 'number', 'int', 'bigint', 'boolean', 'date', 'symbol', 'undefined', 'null', 'void', 'never', 'nan',
+]);
+
+function allowsAnyText(schema: unknown, seen = new Set<unknown>()): boolean {
+  if (seen.has(schema) || CLOSED.has((schema as any)?._zod?.def?.type)) return false;
+  seen.add(schema);
+  const inner = standsFor(schema);
+  const type = (schema as any)?._zod?.def?.type;
+  // A value must meet both sides of these; a transform says nothing of it.
+  if (type === 'pipe' || type === 'intersection') {
+    return inner.filter((s: any) => s?._zod?.def?.type !== 'transform').every((s) => allowsAnyText(s, new Set(seen)));
+  }
+  return inner.length === 0 || inner.some((s) => allowsAnyText(s, seen));
 }
 
 /** Does this schema (through wrappers) hold named members: an object, or a union/intersection of objects? */

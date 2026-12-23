@@ -174,6 +174,7 @@ export {
   secretPaths,
   inspectSecrets,
   SchemaIntrospectionError,
+  holdsSecretPair,
 } from './schema-secrets.js';
 export type { SecretInspection } from './schema-secrets.js';
 

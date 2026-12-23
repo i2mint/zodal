@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { readFileSync } from 'node:fs';
 import { findCredentials } from '../src/credential-text.js';
 import { isSecretName, holdsSecretName, unmarkedSecrets, redact, secretValues, scrubSecrets, REDACTED } from '../src/sensitivity.js';
-import { inspectSecrets, secretPaths, SchemaIntrospectionError, hasDefault } from '../src/schema-secrets.js';
+import { holdsSecretPair, inspectSecrets, secretPaths, SchemaIntrospectionError, hasDefault } from '../src/schema-secrets.js';
 
 const secret = z.string().meta({ sensitivity: 'secret' });
 
@@ -274,6 +274,123 @@ describe('a record whose values are marked public (#210)', () => {
     const schema = z.object({ extra: z.union([open, z.object({ credentials: z.object({ user: z.string(), password: z.string() }) })]) });
     expect(shown(schema, { extra: { credentials: { user: 'u', password: 'p' } } })).toEqual({ extra: { credentials: REDACTED } });
   });
+});
+
+describe('a field marked public vouches for its own name only (#230)', () => {
+  const open = z.object({ password: z.string().meta({ sensitivity: 'public' }), n: z.number().optional() });
+  const field = z.string().meta({ sensitivity: 'public' });
+  const shown = (schema: z.ZodType, value: unknown) => {
+    const { paths, publicPaths } = inspectSecrets(schema);
+    return redact(value, paths, publicPaths);
+  };
+
+  it.each<[string, z.ZodType]>([
+    ['a record', z.union([open, z.record(z.string(), z.string())])],
+    ['a record, the other way round', z.union([z.record(z.string(), z.string()), open])],
+    ['a loose object', z.union([open, z.looseObject({ k: z.string() })])],
+    ['a catchall', z.union([open, z.object({ k: z.string() }).catchall(z.string())])],
+    ['anything', z.union([open, z.unknown()])],
+    ['the other side of an intersection', z.intersection(open, z.record(z.string(), z.any()))],
+    ['the same name, not marked', z.union([open, z.object({ password: z.string() })])],
+    ['a record whose keys catch any name', z.union([open, z.record(z.number().catch(0), z.string())])],
+    ['a record of that name', z.union([open, z.record(z.enum(['password', 'b']), z.string())])],
+  ])('not for %s that may hold it', (_what, schema) => {
+    expect(shown(schema, { password: 'x' })).toEqual({ password: REDACTED });
+    expect(shown(z.object({ at: schema }), { at: { password: 'x' } })).toEqual({ at: { password: REDACTED } });
+  });
+
+  it.each<[string, z.ZodType]>([
+    ['alone', open],
+    ['optional', open.optional()],
+    ['beside a secret of another name', z.object({ password: field, apiKey: z.string() })],
+    ['with a catchall of its own', z.object({ password: field }).catchall(z.string())],
+    ['loose', z.looseObject({ password: field })],
+    ['in every option', z.union([open, z.strictObject({ password: field })])],
+    ['beside an option that has another secret', z.union([open, z.object({ token: z.string() })])],
+    ['beside an option that drops it', z.union([open, z.object({ k: z.string() })])],
+    ['beside a text', z.union([open, z.string(), z.null()])],
+    ['beside records of other names, in other words', z.union([open, z.record(z.union([z.literal('a'), z.literal('b')]), z.string()), z.record(z.enum(['c']).readonly(), z.string()), z.record(z.number(), z.string())])],
+    ['beside a record of other names', z.union([open, z.record(z.enum(['a', 'b']), z.string()), z.record(z.literal('c'), z.string())])],
+  ])('still for itself, %s', (_what, schema) => {
+    expect(shown(schema, { password: 'x' })).toEqual({ password: 'x' });
+    expect(shown(z.object({ at: z.array(schema) }), { at: [{ password: 'x' }] })).toEqual({ at: [{ password: 'x' }] });
+  });
+});
+
+describe('a value that is one [name, value] pair (#243)', () => {
+  const pair = z.tuple([z.string(), z.string()]);
+  const isPublic = { sensitivity: 'public' } as const;
+
+  it.each<[string, z.ZodType, unknown]>([
+    ['alone', pair, ['Authorization', 'Bearer x']],
+    ['in wrappers', pair.default(['x', 'y']).optional(), ['x-api-key', 'x']],
+    ['in an object', z.object({ req: z.object({ header: pair }) }), { req: { header: ['token', 'x'] } }],
+    ['in a record, a union and a tuple', z.record(z.string(), z.union([z.string(), z.tuple([pair, z.number()])])), { a: [['password', 'x'], 1] }],
+    ['with a rest, or an optional third', z.tuple([z.string()], z.string()), ['Authorization', 'x']],
+    ['of any second item', z.tuple([z.string(), z.unknown().nullable()]), ['Authorization', 'x']],
+    ['of a text or a number', z.tuple([z.string(), z.union([z.number(), z.string()]).optional()]), ['Authorization', 'x']],
+    ['of a text with a pattern', z.tuple([z.string(), z.templateLiteral(['Bearer ', z.string()])]), ['Authorization', 'Bearer x']],
+    ['that looks like a sort', pair, ['password', 'asc-live-1']],
+    ['named key', pair, ['key', 'invented-1']],
+    ['with a third item left open', z.tuple([z.string(), z.string(), z.string().optional()]), ['token', 'x', undefined]],
+    ['of a text made by a transform', z.tuple([z.string(), z.string().transform((s) => s.trim())]), ['token', 'x']],
+    ['in a lazy schema', z.lazy(() => pair), ['Authorization', 'x']],
+    ['with a lazy second item', z.tuple([z.string(), z.lazy(() => z.string())]), ['Authorization', 'x']],
+    ['made by a preprocess', z.preprocess((v) => v, pair), ['Authorization', 'x']],
+    ['made by a codec', z.codec(z.string(), pair, { decode: (s) => s.split(':') as [string, string], encode: (p) => p.join(':') }), ['Authorization', 'x']],
+    ['in a catchall', z.object({}).catchall(pair), { a: ['Authorization', 'x'] }],
+    ['in an object that is marked public', z.object({ a: pair }).meta(isPublic), { a: ['Authorization', 'x'] }],
+    ['in a list that is marked public', z.array(pair).meta(isPublic), [['Authorization', 'x']]],
+  ])('is found %s', (_what, schema, value) => {
+    expect(holdsSecretPair(schema, value)).toBe(true);
+    // It says nothing of other values: the field is no secret, and can be edited.
+    expect(inspectSecrets(z.object({ at: (schema as any).default(value) }))).toMatchObject({ paths: [], published: [] });
+  });
+
+  it.each<[string, z.ZodType, unknown]>([
+    ['a sort', pair, ['key', 'asc']],
+    ['a sort by a secret name', pair, ['token', 'desc nulls last']],
+    ['a sort by number', z.tuple([z.string(), z.number()]), ['token', -1]],
+    ['two column names', pair, ['key', 'value']],
+    ['two choices, written as literals', z.tuple([z.string(), z.union([z.literal('up'), z.literal('down')])]), ['token', 'up']],
+    ['two choices', z.tuple([z.enum(['token', 'cookie']), z.enum(['token', 'cookie'])]), ['token', 'cookie']],
+    ['an ordinary header', pair, ['Accept', 'text/html']],
+    ['no value', pair, ['Authorization', '']],
+    ['three items', z.tuple([z.string(), z.string(), z.string()]), ['token', 'b', 'c']],
+    ['two choices behind a preprocess', z.tuple([z.string(), z.preprocess((v) => v, z.enum(['up', 'down']))]), ['token', 'up']],
+    ['two choices after a pipe', z.tuple([z.string(), z.string().toLowerCase().pipe(z.enum(['up', 'down']))]), ['token', 'up']],
+    ['a choice or a list', z.tuple([z.string(), z.union([z.enum(['up', 'down']), z.array(z.string())])]), ['token', 'up']],
+    ['a list of texts', z.array(z.string()), ['token', 'cookie']],
+    ['something odd', z.tuple([z.string(), z.any()]), ['token', Object.create(null)]],
+    ['marked public outside the default', pair.default(['Authorization', 'none']).optional().meta(isPublic), ['Authorization', 'none']],
+    ['marked public inside it', pair.meta(isPublic).default(['Authorization', 'none']), ['Authorization', 'none']],
+    ['with its second item marked public', z.tuple([z.string(), z.string().meta(isPublic)]), ['Authorization', 'none']],
+  ])('is not %s', (_what, schema, value) => expect(holdsSecretPair(schema, value)).toBe(false));
+});
+
+it('a pair is looked for in shared, cyclic and unreadable values, in no time (#243)', () => {
+  type Nested = Nested[] | string;
+  const nested: z.ZodType<Nested> = z.lazy(() => z.union([z.string(), z.array(nested)]));
+  let shared: Nested = [];
+  for (let i = 0; i < 40; i++) shared = [shared, shared];
+  const cyclic: Nested[] = [];
+  cyclic.push(cyclic, cyclic);
+  const started = performance.now();
+  expect(holdsSecretPair(nested, shared)).toBe(false);
+  expect(holdsSecretPair(nested, cyclic)).toBe(false);
+  expect(performance.now() - started).toBeLessThan(1000);
+  expect(holdsSecretPair(z.object({ a: z.string() }), { get a() { throw new Error('no'); } })).toBe(true);
+  const onlyItself: z.ZodType = z.lazy(() => z.union([z.literal('a'), onlyItself]));
+  expect(holdsSecretPair(z.tuple([z.string(), onlyItself]), ['token', 'a'])).toBe(false);
+});
+
+it('a very long name is read in no time (#230)', () => {
+  for (const name of ['A'.repeat(200_000), 'data.'.repeat(40_000), 'aB'.repeat(100_000), `${'A'.repeat(200_000)}Key`]) {
+    const started = performance.now();
+    isSecretName(name);
+    expect(performance.now() - started, name.slice(0, 9)).toBeLessThan(1000);
+  }
+  for (const [name, is] of [['HTTPToken', true], ['myAPIKey', true], ['XMLHTTPRequest', false], ['AWSSecretAccessKeyJSON', true], ['ABKey', true]] as const) expect(isSecretName(name), name).toBe(is);
 });
 
 it('a name with a very long run of separators is read in no time', () => {
