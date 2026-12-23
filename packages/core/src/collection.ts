@@ -476,12 +476,12 @@ function detectLabelField(
   // Common label field names
   const labelNames = ['name', 'title', 'label', 'displayName', 'display_name', 'username'];
   for (const name of labelNames) {
-    if (name in fieldAffordances) return name;
+    if (name in fieldAffordances && fieldAffordances[name].readable !== false) return name;
   }
 
-  // First string field that's not an ID
+  // First string field that's not an ID, nor a secret
   for (const [key, fa] of Object.entries(fieldAffordances)) {
-    if (fa.zodType === 'string' && fa.editable !== false) return key;
+    if (fa.zodType === 'string' && fa.editable !== false && fa.readable !== false) return key;
   }
 
   return Object.keys(fieldAffordances)[0] ?? '';

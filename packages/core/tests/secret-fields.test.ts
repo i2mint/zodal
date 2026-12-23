@@ -52,6 +52,12 @@ describe('secret fields of a collection', () => {
     expect(c.fieldAffordances.clientSecret).toMatchObject({ visible: true, searchable: false });
   });
 
+  it('never takes a secret for the label of a record', () => {
+    const labelOf = (shape: z.ZodRawShape) => defineCollection(z.object({ id: z.string(), ...shape })).labelField;
+    expect(labelOf({ accessToken: z.string(), body: z.string() })).toBe('body');
+    expect(labelOf({ name: secret(z.string()), city: z.string() })).toBe('city');
+  });
+
   it('explains a hidden field by its name or by its mark', () => {
     const c = defineCollection(z.object({ id: z.string(), refreshToken: z.string(), note: secret(z.string()) }));
     const why = (field: string) => {
