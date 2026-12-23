@@ -362,10 +362,11 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
   };
   /**
    * The item an open create made may have been read, and changed or deleted, before the create is answered. Not
-   * one that another create made, nor one that has the id after a deleted one.
+   * one that another create made, nor one that has the id after a deleted one. An update of an item that is known
+   * twice, as read and as made here, is about what the answered create made.
    */
   const noteForCreates = ({ since, createSent }: Target, id: string, outcome: T | 'deleted'): void => {
-    if (createSent !== undefined) return;
+    if (createSent !== undefined || (outcome !== 'deleted' && targets.get(id)?.some((other) => other.createSent !== undefined))) return;
     for (const { target } of log) {
       if (target.createSent === undefined || target.storedId !== undefined || since <= target.createSent) continue;
       if (answeredSince.get(target)?.get(id) === 'deleted') continue;
@@ -704,7 +705,11 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
         isVoid = later === 'deleted';
         if (later !== undefined && later !== 'deleted') item = later;
         if (isVoid) Object.assign(target, { storedId: id, isGone: true });
-        else isReuse = stored(target, id);
+        else {
+          isReuse = stored(target, id);
+          // An update answered before was of this item: not of one that another open create makes under the id later.
+          for (const outcomes of answeredSince.values()) if (outcomes.get(id) !== 'deleted') outcomes.delete(id);
+        }
         answeredSince.delete(target);
       }
       if (effect.kind === 'update' && item && !isVoid && idOf(item) !== from) renamed(from, idOf(item));
