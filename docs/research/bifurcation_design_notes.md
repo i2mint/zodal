@@ -58,7 +58,7 @@ I lean toward **Option B** — pragmatic, minimal API surface, well-documented.
 - `getOne` → metadata provider (+ content provider if `detailStrategy: 'eager'`)
 - `create` → split fields, write metadata first, then content
 - `update` → only touch the stores that have changed fields
-- `delete` → delete content first, then metadata
+- `delete` → read the item, then delete content, then metadata
 
 **Why try this:** Follows the existing adapter composition pattern. Consumers don't know or care that two stores are involved. Existing adapters (S3, Supabase, in-memory) serve as metadata or content providers without any changes.
 
