@@ -246,14 +246,36 @@ export function createMutations<T extends Record<string, any>>(
     }
     return items;
   };
-  /** Change the log and show the list it gives, keeping `totalCount` in step with rows added or removed. */
-  const show = (edit: () => void) => {
-    changes.sync(get().items);
+  /** The open creates whose row is in `totalCount`, also while the host hides it; and that count, as last set here. */
+  let counted = new Set<Target>();
+  let lastTotal: number | undefined;
+  const recount = () => void (counted = new Set(changes.current().made.keys()));
+  /**
+   * Change the log and show the list it gives, keeping `totalCount` in step with rows added or removed. `settled`:
+   * the item of a create that ends here, and whether it is stored.
+   */
+  const show = (edit: () => void, settled?: { target: Target; isStored: boolean }) => {
+    const { items: before, totalCount } = get();
+    changes.sync(before);
     listNow();
+    if (totalCount !== lastTotal) recount(); // the host, or a fetch, counted anew
+    const { made: madeBefore } = changes.current();
     edit();
     const items = listNow();
     changes.shown(items);
-    set((s) => ({ items, totalCount: Math.max(0, s.totalCount + items.length - s.items.length) }));
+    const { made } = changes.current();
+    let added = items.length - before.length;
+    // The row of an open create that comes back, or whose item is stored, was counted already, also when the host hid it.
+    for (const target of made.keys()) if (!madeBefore.has(target) && counted.has(target)) added -= 1;
+    if (settled && counted.has(settled.target) && !madeBefore.has(settled.target)) {
+      const isIn = (list: readonly T[]) => list.some((item) => idOf(item) === idNow(settled.target));
+      if (!settled.isStored || (isIn(items) && !isIn(before))) added -= 1;
+    }
+    for (const target of madeBefore.keys()) if (!made.has(target)) counted.delete(target);
+    for (const target of made.keys()) counted.add(target);
+    if (settled) counted.delete(settled.target);
+    lastTotal = Math.max(0, totalCount + added);
+    set(() => ({ items, totalCount: lastTotal }));
   };
 
   /** What a mutation asked of `id` is asked of. */
@@ -325,9 +347,8 @@ export function createMutations<T extends Record<string, any>>(
       withdraw: () => {
         self.isWithdrawn = true;
         self.window?.end(false);
-        takeBack();
-        settle(id);
-        for (const other of askedOfIt()) other.withdraw();
+        // A listener of the host may throw while the list is shown: it is undone all the same.
+        all(takeBack, () => settle(id), ...askedOfIt().map((other) => () => other.withdraw()));
       },
     };
     /** The open mutations asked of the item this create makes. */
@@ -341,7 +362,7 @@ export function createMutations<T extends Record<string, any>>(
     }
     /** Take the local effect back; the item of a create that came to nothing leaves the selection too. */
     const takeBack = () => {
-      if (isLocal) show(() => changes.drop(self));
+      if (isLocal) show(() => changes.drop(self), kind === 'create' ? { target, isStored: false } : undefined);
       else changes.drop(self);
       const key = kind === 'create' ? madeKeys.get(target) : undefined;
       if (key === undefined) return;
@@ -381,7 +402,7 @@ export function createMutations<T extends Record<string, any>>(
         const queue = chains.get(before);
         if (queue) follow(to, Promise.all([queue, chains.get(to)]));
       };
-      all(() => show(() => changes.answered(self, item)), rekey, () => kind === 'create' && moveKey(item));
+      all(() => show(() => changes.answered(self, item), kind === 'create' ? { target, isStored: true } : undefined), rekey, () => kind === 'create' && moveKey(item));
     };
     /** The host's name for the item just created, and what is pending on it, follow it to the id it was stored with. */
     const moveKey = (item: T | undefined) => {
@@ -499,8 +520,10 @@ export function createMutations<T extends Record<string, any>>(
     };
     const undo = (): boolean => {
       if (!self.window) return false; // already sent: too late to undo
-      self.withdraw();
-      feedback({ kind: 'undone', mutation: mutation('scheduled') });
+      all(
+        () => self.withdraw(),
+        () => feedback({ kind: 'undone', mutation: mutation('scheduled') }),
+      );
       return true;
     };
     feedback({ kind: 'scheduled', mutation: mutation('scheduled'), seconds, undo, hold });
@@ -517,7 +540,7 @@ export function createMutations<T extends Record<string, any>>(
       // Key the queue by the item when it has an id, else by this call (unrelated creates run apart).
       const id = given == null && !isLocal ? `(new:${++mutationSeq})` : idOf(item);
       const target = changes.newTarget(id);
-      return run({ target, effect: { kind: 'create', item }, send: () => provider.create(item), isNamedHere }, mode);
+      return run({ target, effect: { kind: 'create', item }, send: () => provider.create({ ...item }), isNamedHere }, mode);
     },
 
     update(id, data, call = {}) {
@@ -551,7 +574,13 @@ export function createMutations<T extends Record<string, any>>(
     startRead() {
       const reading = changes.startRead();
       // What is shown when it ends is what was read, before the host changes it.
-      return { overlay: reading.overlay, end: () => reading.end(get().items) };
+      return {
+        overlay: reading.overlay,
+        end: () => {
+          reading.end(get().items);
+          recount();
+        },
+      };
     },
   };
 }

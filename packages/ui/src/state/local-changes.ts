@@ -128,11 +128,14 @@ interface Answered<T> {
   readonly isReuse: boolean;
 }
 
-/** A row with an open change that the host took out: how it was shown last, and how it is without open changes (`undefined`: its create came to nothing). */
+/** A row that the host took out: how it was shown last, and how it is without open changes (`undefined`: deleted, or its create came to nothing). */
 interface Away<T> {
-  readonly target: Target;
+  /** The item it is, once a change was asked of it. */
+  target?: Target;
   place: Place;
   shown: T;
+  /** It was shown with an open change: a copy of it is known by that, where one of an unchanged row may be the item read anew. */
+  isChanged: boolean;
   row: Row<T> | undefined;
 }
 
@@ -146,12 +149,12 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
   /** What was answered while a create was open for items first known since it was sent, by id: the item it made may be among them. */
   const answeredSince = new Map<Target, Map<string, T | 'deleted'>>();
   /**
-   * Rows with an open change that the host took out of the list (a filter of its own), until the list is read
-   * again: it may put them back. Known by the very object that was shown, so an item read anew is taken as it
-   * is; and by the target while a change of it is open, for a host that keeps copies.
+   * Rows that the host took out of the list (a filter of its own), until the list is read again: it may put them
+   * back, as they were shown last. Known by the very object that was shown, and by the id it had then, for a host
+   * that keeps copies.
    */
   let away = new WeakMap<T, Away<T>>();
-  const awayOpen = new Map<Target, Away<T>>();
+  const awayById = new Map<string, Away<T>>();
   /** `Row.since` of what the host took out. */
   const sinceOf = new WeakMap<T, number>();
   /** What was answered since each reading under way began. */
@@ -197,7 +200,9 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
       const item = answer ?? effect.item; // a provider that answers nothing: the item as it was sent
       const id = idOf(item);
       if (!answer && id !== target.id) return; // it has no id that is known
-      if (isReuse) takeOut(list, id);
+      // The list may have been read since, with the new item in the place it has now: else that row is the deleted one's.
+      const isRead = isReuse && list.byId.has(id) && isSame(list.rows.get(list.byId.get(id)!)!.item, item);
+      if (isReuse && !isRead) takeOut(list, id);
       const known = list.byId.get(id);
       const waiting = list.waiting.get(target);
       // In the list since it was sent: what the list has is as new, or newer.
@@ -358,23 +363,28 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
   /** Whether two targets are one item: it may be known twice (an edit was asked before it was made, or read). */
   const isOne = (a: Target, b: Target): boolean =>
     a === b || (a.storedId !== undefined && a.storedId === b.storedId && !a.isGone === !b.isGone);
-  const awayOf = (target: Target): Away<T> | undefined => [...awayOpen.values()].find((back) => isOne(back.target, target));
+  const awayOf = (target: Target): Away<T> | undefined => {
+    for (const back of awayById.values()) {
+      if (back.target ? isOne(back.target, target) : back.row && target.storedId === idOf(back.row.item)) return back;
+    }
+    return undefined;
+  };
   /** The host took out a row that was shown so. */
   const takeAway = (place: Place, row: Row<T>, shown: T, isChanged: boolean): void => {
     sinceOf.set(shown, row.since);
-    if (!isChanged) return;
-    const target = row.made ?? storedAs(idOf(row.item), row.since);
-    const back = Object.assign(awayOf(target) ?? { target }, { place, row, shown });
+    const back: Away<T> = { target: row.made ?? targets.get(idOf(row.item))?.[0], place, row, shown, isChanged };
     away.set(shown, back);
-    awayOpen.set(back.target, back);
+    awayById.set(idOf(shown), back);
   };
   /** An item the host puts back: its row as it is without open changes, `'gone'`, or none when it is not known. */
   const putBack = (item: T, ids: ReadonlySet<string>, v: View<T>): readonly [Place, Row<T>] | 'gone' | undefined => {
     const id = idOf(item);
     const same = away.get(item);
-    const back = same ?? [...awayOpen.values()].find(({ target }) => idNow(target) === id);
-    if (!back?.row || back.target.isGone) return same && 'gone';
-    const settled = same ? back.row.item : withoutOpen(item, back.shown, back.row.item);
+    const back = same ?? awayById.get(id);
+    if (!back || !(same || back.isChanged)) return undefined;
+    // An item of the host's own may have the id of one that is gone; the very object that was shown is that one.
+    if (!back.row || back.target?.isGone) return same && 'gone';
+    const settled = item === back.shown ? back.row.item : withoutOpen(item, back.shown, back.row.item);
     const now = idOf(settled);
     // Stored since, under another id: the list may have it already, or an open delete hides it.
     const other = now === id ? undefined : base.byId.get(now);
@@ -477,7 +487,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
       if (of === unread) unread.view = last.of.view;
       of = last.of;
       away = new WeakMap();
-      awayOpen.clear();
+      awayById.clear();
       stale();
     }
     if (items !== last?.shown) {
@@ -489,9 +499,6 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
   /** A change is not open any more. */
   const close = (change: Change<T>): void => {
     log = log.filter((other) => other !== change);
-    if (!log.some(({ target }) => isOne(target, change.target))) {
-      for (const target of [...awayOpen.keys()]) if (isOne(target, change.target)) awayOpen.delete(target);
-    }
     stale();
   };
   /** An update gave the item another id: what is asked of it goes there. */
@@ -521,7 +528,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     drop(change) {
       if (change.effect.kind === 'create') {
         stopWaiting(base, change.target);
-        const back = awayOpen.get(change.target);
+        const back = awayOf(change.target);
         if (back?.row?.made) back.row = undefined;
         answeredSince.delete(change.target);
       }
@@ -538,6 +545,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
       let item = given;
       const { target, effect } = change;
       const from = idNow(target);
+      const back = awayOf(target);
       let isVoid = target.isGone === true;
       let isReuse = false;
       if (effect.kind === 'create') {
@@ -558,8 +566,9 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
       const answer: Answered<T> = { change, item, at: ++clock, from, askedOf: askedIn.get(target), isVoid, isReuse };
       for (const reading of readings) reading.push(answer);
       applyAnswer(base, answer, of);
-      const back = awayOf(target);
-      if (back?.row && effect.kind !== 'delete') {
+      if (back?.row && effect.kind === 'delete') back.row = isVoid ? back.row : undefined;
+      else if (back?.row) {
+        back.target = target;
         back.row = { item: item ?? { ...back.row.item, ...(effect.kind === 'update' && effect.data) }, since: back.row.since || answer.at };
       }
       close(change);
