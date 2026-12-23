@@ -721,7 +721,25 @@ describe('displays of a URL with a password that nothing marks (#254)', () => {
     const mirror: Record<string, unknown> = { url: 'https://me:hunter2pw@host/x' };
     mirror.self = mirror;
     const { secretPaths } = splitOptions(descriptor, { endpoint: 'https://a/x', mirrors: [mirror, mirror] } as never);
-    expect(secretPaths).toEqual([['token'], ['mirrors', 0, 'url'], ['mirrors', 1, 'url']]);
+    expect(secretPaths).toEqual([['token'], ['mirrors', 0, 'url'], ['mirrors', 1]]); // where `data` hides something
+  });
+
+  it('what is hidden whole for its name is one path', () => {
+    const { data, secretPaths } = splitOptions(descriptor, { endpoint: 'https://a/x', extra: { auth: { url: 'https://me:hunter2pw@host/x' } } } as never);
+    expect(data).toMatchObject({ extra: { auth: '[secret]' } });
+    expect(secretPaths).toEqual([['token'], ['extra', 'auth']]);
+  });
+
+  it('ends soon, however the options hold each other', () => {
+    let deep: unknown = { url: 'https://me:hunter2pw@host/x' };
+    let chain: unknown = {};
+    for (let i = 0; i < 28; i++) deep = { a: deep, b: deep };
+    for (let i = 0; i < 5000; i++) chain = { chain };
+    const ring: Record<string, unknown>[] = Array.from({ length: 12 }, () => ({}));
+    for (const one of ring) ring.forEach((other, i) => (one[`to${i}`] = other));
+    const from = performance.now();
+    for (const extra of [deep, chain, ring]) splitOptions(descriptor, { endpoint: 'https://a/x', extra } as never);
+    expect(performance.now() - from).toBeLessThan(2000);
   });
 
   it('a live option, which the app gives in code, is not among the secrets', () => {

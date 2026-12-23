@@ -284,16 +284,43 @@ export function splitOptions<O extends Record<string, unknown>>(
 const isWithin = (path: SecretPath, known: SecretPath): boolean =>
   known.length <= path.length && known.every((k, i) => k === '*' || String(k) === String(path[i]));
 
-/** Where a text with a credential in it (a URL with a password) was changed in `shown`, the redacted copy of `value`. */
-function credentialPaths(value: unknown, shown: unknown, path: SecretPath = [], above: readonly object[] = []): SecretPath[] {
-  if (typeof value === 'string') return value !== shown && !unmarkedSecrets(value).next().done ? [path] : [];
-  if (!value || typeof value !== 'object' || !shown || above.includes(value)) return [];
-  // An object that is in the options twice is shown once, and hidden whole the second time.
-  const parts = typeof shown === 'object' ? shown : redact(value, []);
-  if (typeof parts !== 'object') return []; // no plain data
-  const isList = Array.isArray(value);
-  return Object.entries(parts).flatMap(([k, v]) => credentialPaths((value as Record<string, unknown>)[k], v, [...path, isList ? Number(k) : k], [...above, value]));
+/** Nothing deeper is looked into, as in `redact`, which hides it. */
+const MAX_DEPTH = 32;
+/** No more paths than this are given: objects that hold each other can make any number of them. */
+const MAX_CREDENTIAL_PATHS = 1000;
+
+/**
+ * Where `data`, the redacted copy of `options`, hides a text with a credential in it (a URL with a password): the path
+ * of that text, or of what is hidden whole around it (an object with a secret name, or one that is in the options twice).
+ */
+function credentialPaths(options: unknown, data: unknown): SecretPath[] {
+  /** What each object holds, from there: it is looked into once. */
+  const known = new Map<object, SecretPath[]>();
+  const within = (node: unknown, depth: number): SecretPath[] => {
+    if (typeof node === 'string') return unmarkedSecrets(node).next().done ? [] : [[]];
+    if (!node || typeof node !== 'object' || depth > MAX_DEPTH) return [];
+    if (!Array.isArray(node) && Object.getPrototypeOf(node) !== Object.prototype) return []; // no plain data: hidden whole
+    const before = known.get(node);
+    if (before) return before;
+    const paths: SecretPath[] = [];
+    known.set(node, paths); // also what it says of itself, when it leads back to itself
+    const found = Object.entries(node).flatMap(([k, v]) => within(v, depth + 1).map((path) => [Array.isArray(node) ? Number(k) : k, ...path]));
+    paths.push(...found.slice(0, MAX_CREDENTIAL_PATHS));
+    return paths;
+  };
+  const out = new Map<string, SecretPath>();
+  for (const path of within(options, 0)) {
+    let shown = data;
+    let depth = 0;
+    while (depth < path.length && shown && typeof shown === 'object') shown = (shown as Record<string, unknown>)[path[depth++]!];
+    const hidden = path.slice(0, depth);
+    if (typeof shown === 'string' && shown !== textAt(options, hidden)) out.set(JSON.stringify(hidden), hidden);
+  }
+  return [...out.values()];
 }
+
+/** The value at a path; a text that is shown as it is (its name is declared public) is the same there. */
+const textAt = (value: unknown, path: SecretPath): unknown => path.reduce<any>((node, k) => node?.[k], value);
 
 function dropUndefined(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(dropUndefined);

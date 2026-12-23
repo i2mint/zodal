@@ -561,6 +561,12 @@ describe('redact hides the credentials of a URL where they stand (#254)', () => 
     ['https:me:hunter2pw@h1, https://me:hunter2pw@h2', '[secret]'], // nor when the same password stands where it can
     ['https:///me:hunter2pw@h1/?password=hunter2pw', '[secret]'],
     ['https://me:hunter2pw@host/x?backup=hunter2pw', '[secret]'],
+    ['https://me:hunter2.pw@host/x?backup=hunter2.pw', '[secret]'],
+    ['https://me:12345678@host/x?backup=12345678', '[secret]'],
+    ['https://me:correcthorsebattery@host/x?backup=correcthorsebattery', '[secret]'],
+    ['https://me:pa%2fss12@host/x?backup=pa%2Fss12', '[secret]'],
+    ['https://me:5432@host:5432/x', 'https://me:[secret]@host:5432/x'],
+    ['https://host/x?tokens=100;page=2&x=1', 'https://host/x?tokens=100;page=2&x=1'],
     ['postgres://postgres:postgres@db.example/app', 'postgres://postgres:[secret]@db.example/app'],
     // A `;` or a `?` that belongs to the value.
     ['https://host/x?api_key=abcd1234;efgh5678&sort=asc', 'https://host/x?api_key=[secret]&sort=asc'],

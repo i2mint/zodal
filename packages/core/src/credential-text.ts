@@ -15,6 +15,8 @@
 const TOKEN_LENGTH = 16;
 /** A column, a number or a path; not letters and digits mixed. */
 const WORD_VALUE = /^(?:[a-z_-]*|\d*|[\w-]*[./][\w./-]*)$/i;
+/** A word, or a port: what a URL says elsewhere without repeating the password. */
+const COMMON_WORD = /^(?:[a-z_-]{0,15}|\d{0,5})$/i;
 /** What a flag holds, whatever its name (`?auth=true`). */
 const FLAG_VALUE = /^(?:true|false|yes|no|on|off|none|null|undefined)$/i;
 /** A longer text is no URL and no connection string. */
@@ -131,7 +133,7 @@ function* queryCredentials(rest: string, rule: CredentialRule): Generator<{ valu
       const name = decoded(part.slice(0, at));
       const short = part.slice(at + 1);
       if (isCredential(name, short, rule)) yield { value: short, from: start };
-      if (!isPlainValue(name, short) && (rule.isSecret || rule.namesSecret(name))) {
+      if (!isPlainValue(name, short) && (rule.isSecret || (rule.namesSecret(name) && !isCount(name, short)))) {
         if (end < start) end = start + rest.slice(start).split(/[&#]/, 1)[0]!.length;
         // SQL Server quotes a value in braces.
         const long = query >= 0 && query < from ? rest.slice(start, end) : (/^\{(?:[^}]|\}\})*\}/.exec(rest.slice(start))?.[0] ?? short);
@@ -149,8 +151,10 @@ const isPlainValue = (name: string, value: string): boolean =>
 function isCredential(name: string, value: string, { namesSecret, isSecret }: CredentialRule): boolean {
   if (isSecret && value.length >= TOKEN_LENGTH) return true;
   if (!namesSecret(name) || FLAG_VALUE.test(value)) return false;
-  return isSecret || !(value.length < SHORT_VALUE || isPlainValue(name, value) || (COUNT_NAME.test(name) && /^\d+$/.test(value)));
+  return isSecret || !(value.length < SHORT_VALUE || isPlainValue(name, value) || isCount(name, value));
 }
+
+const isCount = (name: string, value: string): boolean => COUNT_NAME.test(name) && /^\d+$/.test(value);
 
 /**
  * `text`, which nothing says is secret, with each credential that {@link findCredentials} finds in it replaced by
@@ -189,8 +193,10 @@ export function hideCredentials(text: string, { isSecretName, marker }: { isSecr
     done = Math.max(done, to);
   }
   hidden += text.slice(done);
-  // Again elsewhere (`?backup=`)? A word may well be the host's or the user's.
-  return found.some((v) => v.length >= SHORT_VALUE && !WORD_VALUE.test(v) && hidden.includes(v)) ? marker : hidden;
+  // Again elsewhere (`?backup=`), escaped in the same way or not? A word may well be the host's or the user's.
+  const read = decoded(hidden);
+  const isAgain = (v: string) => v.length >= SHORT_VALUE && !COMMON_WORD.test(v) && (hidden.includes(v) || read.includes(decoded(v)));
+  return found.some(isAgain) ? marker : hidden;
 }
 
 /** A URL that has a login as a URL class reads it: also one without `//`, or with more slashes. */
