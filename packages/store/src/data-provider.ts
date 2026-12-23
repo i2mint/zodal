@@ -18,6 +18,11 @@ export interface GetListParams {
   sort?: SortingState[];
   filter?: FilterExpression;
   search?: string;
+  /**
+   * The fields `search` looks in, for a provider that searches in memory and was given no `searchFields` of its own
+   * (`applyQuery` reads it; a server decides by itself). See `withCollectionSearch`.
+   */
+  searchFields?: readonly string[];
   pagination?: { page: number; pageSize: number };
 }
 

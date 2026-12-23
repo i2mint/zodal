@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
+  DEFAULT_TAG_MESSAGES,
   createSuggestionController,
   fromContainsAllFilter,
   fromContainsFilter,
@@ -37,6 +38,45 @@ describe('resolveDraft', () => {
 
   it('refuses duplicates, comparing numbers by their string key', () => {
     expect(resolveDraft('Low', { choices: PRIORITIES, allowCreate: false, selected: [1] })).toMatchObject({ ok: false, reason: 'duplicate' });
+  });
+
+  it('reads a new value by the element type, and refuses what is none', () => {
+    const read = (text: string, elementType?: string) => {
+      const got = resolveDraft(text, { choices: [], allowCreate: true, selected: [], elementType });
+      return got.ok ? got.value : got.reason;
+    };
+    expect(['5', ' -1.5 ', '1e3', '0'].map((t) => read(t, 'number'))).toEqual([5, -1.5, 1000, 0]);
+    expect(['x', '5x', 'Infinity', 'NaN', '1 2'].map((t) => read(t, 'number'))).toEqual(Array(5).fill('wrongType'));
+    expect(['12345678901234567890', '-3', '+3', '1.5', 'x'].map((t) => read(t, 'bigint'))).toEqual([12345678901234567890n, -3n, 3n, 'wrongType', 'wrongType']);
+    expect(['True', 'false', 'yes', 'constructor'].map((t) => read(t, 'boolean'))).toEqual([true, false, 'wrongType', 'wrongType']);
+    expect(['date', 'object', 'array'].map((type) => read('2026-01-01', type))).toEqual(Array(3).fill('wrongType'));
+    expect(['string', 'union', undefined].map((type) => read('5', type))).toEqual(['5', '5', '5']);
+  });
+
+  it('a number typed another way is the duplicate it is, and a choice keeps its own value', () => {
+    expect(resolveDraft('5.0', { choices: [], allowCreate: true, selected: [5], elementType: 'number' })).toMatchObject({ ok: false, reason: 'duplicate' });
+    expect(resolveDraft('high', { choices: PRIORITIES, allowCreate: false, selected: [], elementType: 'number' })).toMatchObject({ ok: true, value: 3 });
+    expect(DEFAULT_TAG_MESSAGES.wrongType('5x', 'number')).toBe('5x is not a number');
+    expect(DEFAULT_TAG_MESSAGES.wrongType('2026-01-01', 'date')).toBe('2026-01-01 cannot be added here');
+  });
+
+  it('stores no other number than the one typed, and shows the one stored', () => {
+    const read = (text: string) => resolveDraft(text, { choices: [], allowCreate: true, selected: [], elementType: 'number' });
+    expect(['0x10', '9007199254740993', '9007199254740993.0', '1e999'].map((t) => read(t))).toEqual(['0x10', '9007199254740993', '9007199254740993.0', '1e999'].map((label) => ({ ok: false, reason: 'wrongType', label })));
+    expect(read('1e3')).toEqual({ ok: true, value: 1000, label: '1000' });
+    expect(Object.is((read('-0') as { value: unknown }).value, 0)).toBe(true);
+  });
+
+  it('reads a suggestion by the element type too, typed or picked', () => {
+    const suggested = [{ value: '5', label: '5' }, { value: 'x', label: 'x' }, { value: '7', label: 'Seven' }];
+    const open = { choices: suggested, allowCreate: true, selected: [], elementType: 'number' };
+    expect(resolveDraft('5', open)).toEqual({ ok: true, value: 5, label: '5' });
+    expect(resolveDraft('seven', open)).toEqual({ ok: true, value: 7, label: 'Seven' });
+    expect(resolveChoice(suggested[0]!, [], { elementType: 'number' })).toEqual({ ok: true, value: 5, label: '5' });
+    expect(resolveChoice(suggested[0]!, [5], { elementType: 'number' })).toMatchObject({ ok: false, reason: 'duplicate' });
+    expect(resolveChoice(suggested[1]!, [], { elementType: 'number' })).toMatchObject({ ok: false, reason: 'wrongType' });
+    expect(resolveDraft('x', { choices: suggested, allowCreate: false, selected: [], elementType: 'date' })).toMatchObject({ ok: false, reason: 'wrongType' });
+    expect(resolveChoice(suggested[0]!, [])).toEqual({ ok: true, value: '5', label: '5' });
   });
 
   it('treats blank text as empty', () => {

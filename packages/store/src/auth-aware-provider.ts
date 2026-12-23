@@ -208,7 +208,8 @@ const retryDelay = (tries: number): number => (tries <= 1 ? 0 : Math.min(1000 * 
  * stopped half-way. An account that stamps `updatedAt` itself defeats that.
  *
  * A record that fails does not stop the others: the merge then rejects with {@link MergeIncomplete},
- * which says what was done. An account that is signed out, busy or down stops it. A record without an
+ * which says what was done. An account that is signed out, busy or down stops it (`createAuthAwareProvider`
+ * then begins the next merge with the other records). A record without an
  * id is not merged: it could not be told from a copy sent before.
  */
 export function mergeByUpdatedAt<T extends Record<string, any>>({
@@ -295,6 +296,11 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
       else await remote.update(id, whole);
     };
     const failed: MergeFailure[] = [];
+    /** `error`, which stops the merge at this record. */
+    const stop = (error: unknown, id: string): unknown => {
+      if (typeof error === 'object' && error !== null) stoppedAt.set(error, { records, remote, result, failed: [...failed, { id, error, isRefused: false }] });
+      return error;
+    };
     const todo: { item: T; id: string }[] = [];
     for (const item of records) {
       const id = String(keyOf(item));
@@ -328,9 +334,9 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
         } catch (error) {
           const isRefused = !isDevice && isRefusal(error);
           if (!isDevice) {
-            if (isAboutTheAccount(error)) throw error;
+            if (isAboutTheAccount(error)) throw stop(error, id);
             if (!isRefused && !answers) {
-              await remote.getList({ pagination: { page: 1, pageSize: 1 } }).catch(() => { throw error; });
+              await remote.getList({ pagination: { page: 1, pageSize: 1 } }).catch(() => { throw stop(error, id); });
               answers = true;
             }
           }
@@ -356,6 +362,10 @@ const statusOf = (error: unknown): number | undefined => {
   const status = (error as { status?: unknown } | null)?.status;
   return typeof status === 'number' ? status : undefined;
 };
+/** What a merge of these `records` into `remote` had done when an error stopped it, at the last of the `failed`. */
+type Stopped = Pick<MergeIncomplete, 'result' | 'failed'> & { records: readonly unknown[]; remote: unknown };
+/** Beside the error, which is the account's own: it may be thrown again, by a later merge that did nothing. */
+const stoppedAt = new WeakMap<object, Stopped>();
 /** Whether an error is about the account as a whole (signed out, too slow, too many requests), whatever the record. */
 const isAboutTheAccount = (error: unknown): boolean => [401, 408, 429].includes(statusOf(error) ?? 0);
 /** Whether the account said no to this record: sending it again as it is would not help. */
@@ -474,31 +484,44 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
     const lastFailure = (item: T) => failedAt.get(stateId(target.key, idOf(item))) ?? 0;
     const dirty = mine.filter((item) => merged.get(idOf(item)) !== stampOf(item)).sort((a, b) => lastFailure(a) - lastFailure(b));
     if (dirty.length === 0) return undefined;
+    let failure: unknown;
     let incomplete: MergeIncomplete | undefined;
+    let stopped: Pick<MergeIncomplete, 'result' | 'failed'> | undefined;
     try {
       await merge(dirty, target.provider, local);
     } catch (error) {
-      if (!isMergeIncomplete(error)) throw error;
-      incomplete = error;
-    }
-    // Only what it says was merged: a merge of one's own may know the records under other ids, or have stopped before some.
-    const done = incomplete && new Set([...incomplete.result.written, ...incomplete.result.kept].map(String));
-    for (const item of dirty) {
-      if (done && !done.has(idOf(item))) continue;
-      const record: MergeStateRecord = {
-        id: stateId(target.key, idOf(item)),
-        account: target.key,
-        record: idOf(item),
-        stamp: stampOf(item),
-      };
-      if (mergeState.upsert) await mergeState.upsert(record);
+      failure = error;
+      if (isMergeIncomplete(error)) stopped = incomplete = error;
       else {
-        await mergeState.delete(record.id).catch(() => {});
-        await mergeState.create(record);
+        const stop = typeof error === 'object' && error !== null ? stoppedAt.get(error) : undefined;
+        if (stop?.records !== dirty || stop.remote !== target.provider) throw error;
+        stopped = stop;
       }
     }
+    // Those that failed go last the next time. One that stopped the merge may be the cause itself: it does not keep the others out.
+    for (const { id } of stopped?.failed ?? []) failedAt.set(stateId(target.key, id), ++failures);
+    // Only what it says was merged: a merge of one's own may know the records under other ids, or have stopped before some.
+    const done = stopped && new Set([...stopped.result.written, ...stopped.result.kept].map(String));
+    try {
+      for (const item of dirty) {
+        if (done && !done.has(idOf(item))) continue;
+        const record: MergeStateRecord = {
+          id: stateId(target.key, idOf(item)),
+          account: target.key,
+          record: idOf(item),
+          stamp: stampOf(item),
+        };
+        if (mergeState.upsert) await mergeState.upsert(record);
+        else {
+          await mergeState.delete(record.id).catch(() => {});
+          await mergeState.create(record);
+        }
+      }
+    } catch (error) {
+      if (!stopped || incomplete) throw error; // else the account's own error says more
+    }
+    if (stopped && !incomplete) throw failure;
     if (!incomplete) return undefined;
-    for (const { id } of incomplete.failed) failedAt.set(stateId(target.key, id), ++failures);
     const refused = new Set(incomplete.failed.filter((failure) => failure.isRefused).map(({ id }) => id));
     // One it does not name at all was not refused.
     return { incomplete, isRefused: dirty.every((item) => done!.has(idOf(item)) || refused.has(idOf(item))) };

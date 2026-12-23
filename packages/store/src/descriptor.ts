@@ -249,7 +249,8 @@ function replaceAt(value: unknown, path: SecretPath, replacement: unknown, i = 0
 
 /**
  * A copy of `options` that is safe to display, log, share or export: secrets
- * replaced by `'[secret]'`, live options (clients, functions) by `'[live]'`.
+ * replaced by `'[secret]'`, live options (clients, functions) by `'[live]'`. Of a URL that nothing marks as
+ * secret, only the password, a token for a user name and query values with a secret name are.
  * Never writes into `options`.
  */
 export function redactOptions<O>(descriptor: ProviderDescriptor<O>, options: O): O {
@@ -261,7 +262,7 @@ export function redactOptions<O>(descriptor: ProviderDescriptor<O>, options: O):
 /**
  * Split options into what can be shared and what cannot: `data` (redacted, live
  * options removed: safe for a share link, a saved view, a code exporter),
- * `secretPaths` (to read from the environment instead), and `live` (paths the
+ * `secretPaths` (to read from the environment instead, a URL with a password among them), and `live` (paths the
  * app must supply in code: clients, functions).
  */
 export function splitOptions<O extends Record<string, unknown>>(
@@ -269,11 +270,57 @@ export function splitOptions<O extends Record<string, unknown>>(
   options: O,
 ): { data: Partial<O>; secretPaths: SecretPath[]; live: SecretPath[] } {
   const live = liveOptionPaths(descriptor);
-  let data: unknown = redact(options, secretOptionPaths(descriptor, options), inspectSecrets(descriptor.options).publicPaths);
+  const marked = secretOptionPaths(descriptor, options);
+  const { publicPaths } = inspectSecrets(descriptor.options);
+  let data: unknown = redact(options, marked, publicPaths);
+  const isKnown = (path: SecretPath): boolean =>
+    [...marked, ...live].some((known) => isWithin(path, known)) || publicPaths.some((p) => p.length === path.length && isWithin(path, p));
+  const secretPaths = [...marked, ...credentialPaths(options, data).filter((path) => !isKnown(path))];
   for (const path of live) data = replaceAt(data, path, undefined);
   data = dropUndefined(data);
-  return { data: data as Partial<O>, secretPaths: secretOptionPaths(descriptor, options), live };
+  return { data: data as Partial<O>, secretPaths, live };
 }
+
+const isWithin = (path: SecretPath, known: SecretPath): boolean =>
+  known.length <= path.length && known.every((k, i) => k === '*' || String(k) === String(path[i]));
+
+/** Nothing deeper is looked into, as in `redact`, which hides it. */
+const MAX_DEPTH = 32;
+/** No more paths than this are given: objects that hold each other can make any number of them. */
+const MAX_CREDENTIAL_PATHS = 1000;
+
+/**
+ * Where `data`, the redacted copy of `options`, hides a text with a credential in it (a URL with a password): the path
+ * of that text, or of what is hidden whole around it (an object with a secret name, or one that is in the options twice).
+ */
+function credentialPaths(options: unknown, data: unknown): SecretPath[] {
+  /** What each object holds, from there: it is looked into once. */
+  const known = new Map<object, SecretPath[]>();
+  const within = (node: unknown, depth: number): SecretPath[] => {
+    if (typeof node === 'string') return unmarkedSecrets(node).next().done ? [] : [[]];
+    if (!node || typeof node !== 'object' || depth > MAX_DEPTH) return [];
+    if (!Array.isArray(node) && Object.getPrototypeOf(node) !== Object.prototype) return []; // no plain data: hidden whole
+    const before = known.get(node);
+    if (before) return before;
+    const paths: SecretPath[] = [];
+    known.set(node, paths); // also what it says of itself, when it leads back to itself
+    const found = Object.entries(node).flatMap(([k, v]) => within(v, depth + 1).map((path) => [Array.isArray(node) ? Number(k) : k, ...path]));
+    paths.push(...found.slice(0, MAX_CREDENTIAL_PATHS));
+    return paths;
+  };
+  const out = new Map<string, SecretPath>();
+  for (const path of within(options, 0)) {
+    let shown = data;
+    let depth = 0;
+    while (depth < path.length && shown && typeof shown === 'object') shown = (shown as Record<string, unknown>)[path[depth++]!];
+    const hidden = path.slice(0, depth);
+    if (typeof shown === 'string' && shown !== textAt(options, hidden)) out.set(JSON.stringify(hidden), hidden);
+  }
+  return [...out.values()];
+}
+
+/** The value at a path; a text that is shown as it is (its name is declared public) is the same there. */
+const textAt = (value: unknown, path: SecretPath): unknown => path.reduce<any>((node, k) => node?.[k], value);
 
 function dropUndefined(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(dropUndefined);

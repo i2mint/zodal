@@ -63,6 +63,7 @@ export type {
 
 // Provider wrapping
 export { wrapProvider } from './wrap-provider.js';
+export { withCollectionSearch } from './collection-search.js';
 
 // Auth-aware provider (local signed out, remote signed in, merge up on first sign-in)
 export { createAuthAwareProvider, mergeByUpdatedAt, defaultTimeOf, MergeIncomplete, isMergeIncomplete } from './auth-aware-provider.js';
