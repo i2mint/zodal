@@ -120,10 +120,11 @@ export interface Mutations<T> {
    */
   startRead(): { overlay: (items: T[], list: ReadList<T>) => T[]; end: () => void };
   /**
-   * Call it when the host changes the list itself. `isSame`: it is the list it had, with rows hidden, shown again or
-   * changed, so a copy of a row shown before is that row. Else (the default) it may be read anew.
+   * Call it when the host gives a list itself, before it is shown. `isSame`: it is the list it had, with rows hidden,
+   * shown again or changed, so a copy of a row shown before is that row. Else it may be read anew. A list not given
+   * so is taken at the next mutation, as one read anew.
    */
-  given(isSame: boolean): void;
+  given(items: T[], isSame: boolean): void;
   /** `items`, a list just read, with every open mutation applied: show this in place of it. */
   overlay(items: readonly T[]): T[];
 }
@@ -262,6 +263,7 @@ export function createMutations<T extends Record<string, any>>(
   const show = (edit: () => void, settled?: { target: Target; isStored: boolean }) => {
     const { items: before, totalCount } = get();
     const isRead = changes.sync(before);
+    const notCounted = changes.dropped();
     listNow();
     if (isRead || totalCount !== lastTotal) recount(); // the host, or a fetch, counted anew
     const { made: madeBefore } = changes.current();
@@ -269,7 +271,7 @@ export function createMutations<T extends Record<string, any>>(
     const items = listNow();
     changes.shown(items);
     const { made } = changes.current();
-    let added = items.length - before.length;
+    let added = items.length - before.length + notCounted;
     // The row of an open create that comes back, or whose item is stored, was counted already, also when the host hid it.
     for (const target of made.keys()) if (!madeBefore.has(target) && counted.has(target)) added -= 1;
     if (settled && counted.has(settled.target) && !madeBefore.has(settled.target)) {
@@ -574,15 +576,16 @@ export function createMutations<T extends Record<string, any>>(
 
     overlay: (items) => changes.overlay(items),
 
-    given: (isSame) => changes.given(isSame),
+    given(items, isSame) {
+      if (changes.sync(items, isSame)) recount();
+    },
     startRead() {
       const reading = changes.startRead();
       // What is shown when it ends is what was read, before the host changes it.
       return {
         overlay: reading.overlay,
         end: () => {
-          reading.end(get().items);
-          recount();
+          if (reading.end(get().items)) recount();
         },
       };
     },

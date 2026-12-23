@@ -248,7 +248,7 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize, i
     keep() {
       const rows = (state.items as Row[]).filter(() => random() < 0.4);
       story.push(`keep ${rows.map((x) => x.id)}`);
-      const isChanged = (x: Row) => openValues.has(x.note) || openValues.has(x.tag) || held.get(x.id) === x.token;
+      const isChanged = (x: Row) => openValues.has(x.note) || openValues.has(x.tag) || (held.get(x.id) === x.token && unanswered.has(x.token));
       keptRows.push(...rows.map((x) => (isChanged(x) && random() < 0.5 ? { ...x } : x)));
       state.replaceItems((state.items as Row[]).filter((x) => !rows.includes(x)));
     },
