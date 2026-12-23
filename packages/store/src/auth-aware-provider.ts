@@ -298,7 +298,7 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
     const failed: MergeFailure[] = [];
     /** `error`, which stops the merge at this record. */
     const stop = (error: unknown, id: string): unknown => {
-      if (typeof error === 'object' && error !== null) stoppedAt.set(error, { result, failed: [...failed, { id, error, isRefused: false }] });
+      if (typeof error === 'object' && error !== null) stoppedAt.set(error, { records, result, failed: [...failed, { id, error, isRefused: false }] });
       return error;
     };
     const todo: { item: T; id: string }[] = [];
@@ -362,8 +362,10 @@ const statusOf = (error: unknown): number | undefined => {
   const status = (error as { status?: unknown } | null)?.status;
   return typeof status === 'number' ? status : undefined;
 };
-/** What a merge had done when an error stopped it, at the last of the `failed`. Beside the error, which is the account's own. */
-const stoppedAt = new WeakMap<object, Pick<MergeIncomplete, 'result' | 'failed'>>();
+/** What a merge of these `records` had done when an error stopped it, at the last of the `failed`. */
+type Stopped = Pick<MergeIncomplete, 'result' | 'failed'> & { records: readonly unknown[] };
+/** Beside the error, which is the account's own: it may be thrown again, by a later merge that did nothing. */
+const stoppedAt = new WeakMap<object, Stopped>();
 /** Whether an error is about the account as a whole (signed out, too slow, too many requests), whatever the record. */
 const isAboutTheAccount = (error: unknown): boolean => [401, 408, 429].includes(statusOf(error) ?? 0);
 /** Whether the account said no to this record: sending it again as it is would not help. */
@@ -483,31 +485,40 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
     const dirty = mine.filter((item) => merged.get(idOf(item)) !== stampOf(item)).sort((a, b) => lastFailure(a) - lastFailure(b));
     if (dirty.length === 0) return undefined;
     let failure: unknown;
+    let incomplete: MergeIncomplete | undefined;
+    let stopped: Pick<MergeIncomplete, 'result' | 'failed'> | undefined;
     try {
       await merge(dirty, target.provider, local);
     } catch (error) {
       failure = error;
-      if (!isMergeIncomplete(error) && !(typeof error === 'object' && error !== null && stoppedAt.has(error))) throw error;
+      if (isMergeIncomplete(error)) stopped = incomplete = error;
+      else {
+        const stop = typeof error === 'object' && error !== null ? stoppedAt.get(error) : undefined;
+        if (stop?.records !== dirty) throw error;
+        stopped = stop;
+      }
     }
-    const incomplete = isMergeIncomplete(failure) ? failure : undefined;
-    const stopped = incomplete ?? stoppedAt.get(failure as object);
     // Those that failed go last the next time. One that stopped the merge may be the cause itself: it does not keep the others out.
     for (const { id } of stopped?.failed ?? []) failedAt.set(stateId(target.key, id), ++failures);
     // Only what it says was merged: a merge of one's own may know the records under other ids, or have stopped before some.
     const done = stopped && new Set([...stopped.result.written, ...stopped.result.kept].map(String));
-    for (const item of dirty) {
-      if (done && !done.has(idOf(item))) continue;
-      const record: MergeStateRecord = {
-        id: stateId(target.key, idOf(item)),
-        account: target.key,
-        record: idOf(item),
-        stamp: stampOf(item),
-      };
-      if (mergeState.upsert) await mergeState.upsert(record);
-      else {
-        await mergeState.delete(record.id).catch(() => {});
-        await mergeState.create(record);
+    try {
+      for (const item of dirty) {
+        if (done && !done.has(idOf(item))) continue;
+        const record: MergeStateRecord = {
+          id: stateId(target.key, idOf(item)),
+          account: target.key,
+          record: idOf(item),
+          stamp: stampOf(item),
+        };
+        if (mergeState.upsert) await mergeState.upsert(record);
+        else {
+          await mergeState.delete(record.id).catch(() => {});
+          await mergeState.create(record);
+        }
       }
+    } catch (error) {
+      if (!stopped || incomplete) throw error; // else the account's own error says more
     }
     if (stopped && !incomplete) throw failure;
     if (!incomplete) return undefined;
