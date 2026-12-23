@@ -17,11 +17,12 @@
  */
 
 import { isNotFound, NotFound } from './not-found.js';
-import { isContentRef, type ContentRef } from '@zodal/core';
+import type { ContentRef } from '@zodal/core';
 import type { ContentWriteInit, DataProvider, GetListParams, GetListResult } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
 import { DEFAULT_CAPABILITIES } from './capabilities.js';
 import { getManyByField } from './by-ids.js';
+import { contentToWrite as contentWithoutRefs, isRefTo } from './content-refs.js';
 
 // ============================================================================
 // Types
@@ -203,24 +204,24 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
    */
   const lastGiven = new Map<string, ContentRef>();
   const givenKey = (id: string, field: string) => JSON.stringify([id, field]);
-  const isSameContent = (a: ContentRef, b: { itemId: unknown; field: string }) => String(a.itemId) === String(b.itemId) && a.field === b.field;
 
   /** The reference to give out for this field of this item. */
   async function refTo(id: string, field: string): Promise<ContentRef> {
     const ref = await toContentRef(id, field);
-    if (ref && !isSameContent(ref, { itemId: id, field })) lastGiven.set(givenKey(id, field), ref);
+    if (ref && !isRefTo(ref, id, field)) lastGiven.set(givenKey(id, field), ref);
     else lastGiven.delete(givenKey(id, field));
     return ref;
   }
 
   /** Is `ref` what a read of this field of this item gives? */
   async function isOwnRef(ref: ContentRef, id: string, field: string): Promise<boolean> {
-    if (isSameContent(ref, { itemId: id, field })) return true;
+    if (isRefTo(ref, id, field)) return true;
     try {
-      return isSameContent(ref, await refTo(id, field));
+      const given = await refTo(id, field);
+      return isRefTo(ref, given.itemId, given.field);
     } catch (err) {
       const last = lastGiven.get(givenKey(id, field));
-      if (last && isSameContent(ref, last)) return true;
+      if (last && isRefTo(ref, last.itemId, last.field)) return true;
       throw err;
     }
   }
@@ -255,16 +256,7 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
   }
 
   /** The content to write, without the fields given as the item's own reference (`id`: none for a new item). */
-  async function contentToWrite(content: Record<string, any>, id?: string): Promise<Record<string, any>> {
-    const out: Record<string, any> = {};
-    for (const [field, value] of Object.entries(content)) {
-      if (!isContentRef(value)) out[field] = value;
-      else if (id === undefined || !(await isOwnRef(value, id, field))) {
-        throw new TypeError(`Field '${field}' was given a reference to the content of item ${value.itemId}, not content. Read it with getContent('${value.itemId}', '${value.field}') first, or leave the field out.`);
-      }
-    }
-    return out;
-  }
+  const contentToWrite = (content: Record<string, any>, id?: string) => contentWithoutRefs(content, id, { isOwnRef });
 
   /** Delete the content of an item, which may have none. */
   async function deleteContent(id: string): Promise<void> {

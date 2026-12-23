@@ -12,8 +12,9 @@
  * option, `ifAbsent` atomically.
  */
 
-import type { ContentRef } from '@zodal/core';
+import { isContentRef, type ContentRef } from '@zodal/core';
 import type { ContentWriteInit, DataProvider } from './data-provider.js';
+import { contentToWrite } from './content-refs.js';
 import { createInMemoryProvider } from './in-memory.js';
 import type { InMemoryProviderOptions } from './in-memory.js';
 
@@ -149,6 +150,11 @@ export function createInMemoryBlobProvider<T extends Record<string, any>>(
     getCapabilities: () => ({ ...records.getCapabilities!(), contentIfAbsent: 'atomic' as const }),
     async setContent(id, field, content, init = {}) {
       const key = k(id, field);
+      if (isContentRef(content)) {
+        await contentToWrite({ [field]: content }, id); // refuses any but its own, which changes nothing
+        const kept = blobs.get(key);
+        return kept ? refOf(id, field, kept) : { _tag: 'ContentRef', field, itemId: id };
+      }
       // Check-and-set with no await in between: atomic within this process.
       const existing = blobs.get(key);
       if (init.ifAbsent && existing) return refOf(id, field, existing);
