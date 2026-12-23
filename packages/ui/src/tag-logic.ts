@@ -191,7 +191,7 @@ export function resolveDraft(
 function readElement(text: string, elementType: string | undefined): TagValue | undefined {
   if (!isTypedElement(elementType)) return undefined;
   if (elementType === 'bigint') return /^[+-]?\d+$/.test(text) ? BigInt(text.replace('+', '')) : undefined;
-  if (elementType === 'boolean') return { true: true, false: false }[text.toLowerCase()];
+  if (elementType === 'boolean') return /^(true|false)$/i.test(text) ? text.toLowerCase() === 'true' : undefined;
   if (elementType === undefined || !NUMERIC_TYPES.has(elementType)) return text;
   const number = Number(text);
   return Number.isFinite(number) ? number : undefined;
