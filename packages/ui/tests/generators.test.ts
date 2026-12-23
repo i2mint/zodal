@@ -455,12 +455,14 @@ describe('toFormConfig — tag fields', () => {
       coerced: z.coerce.date(), piped: z.string().pipe(z.coerce.date()), counted: z.string().pipe(z.coerce.number()), read: z.string().transform(Number).pipe(z.number()),
       both: z.string().and(z.string().min(2)), sizes: z.union([z.number(), z.bigint()]), shapes: z.discriminatedUnion('k', [z.object({ k: z.literal('a') }), z.object({ k: z.literal('b') })]),
       dated: z.union([z.date(), z.object({ a: z.string() })]), named: z.union([z.string(), z.object({ a: z.string() })]),
+      trimmed: z.preprocess((x) => x, z.string()), mixed: z.union([z.number(), z.preprocess((x) => x, z.string())]),
     };
     const fields = toOptionsFormConfig(z.object(Object.fromEntries(Object.entries(elements).map(([k, element]) => [k, z.array(element)]))));
     expect(Object.fromEntries(fields.map((f) => [f.name, [f.elementType, f.allowCreate]]))).toEqual({
       coerced: ['string', true], piped: ['string', true], counted: ['string', true], read: ['string', true],
       both: ['string', true], sizes: ['number', true], shapes: ['object', false],
       dated: ['date', false], named: ['string', true],
+      trimmed: ['unknown', true], mixed: ['union', true],
     });
   });
 

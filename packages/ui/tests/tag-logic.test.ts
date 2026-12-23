@@ -62,7 +62,7 @@ describe('resolveDraft', () => {
 
   it('stores no other number than the one typed, and shows the one stored', () => {
     const read = (text: string) => resolveDraft(text, { choices: [], allowCreate: true, selected: [], elementType: 'number' });
-    expect(['0x10', '9007199254740993', '1e999'].map((t) => read(t))).toEqual(['0x10', '9007199254740993', '1e999'].map((label) => ({ ok: false, reason: 'wrongType', label })));
+    expect(['0x10', '9007199254740993', '9007199254740993.0', '1e999'].map((t) => read(t))).toEqual(['0x10', '9007199254740993', '9007199254740993.0', '1e999'].map((label) => ({ ok: false, reason: 'wrongType', label })));
     expect(read('1e3')).toEqual({ ok: true, value: 1000, label: '1000' });
     expect(Object.is((read('-0') as { value: unknown }).value, 0)).toBe(true);
   });

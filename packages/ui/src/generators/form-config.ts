@@ -135,6 +135,7 @@ function inputTypeOf(schema: z.ZodType, depth = 0): string {
   const def = (schema as any)?._zod?.def;
   if (!def || depth > MAX_ELEMENT_DEPTH) return 'unknown';
   if (def.coerce && def.type === 'date') return 'string';
+  if (def.type === 'transform') return 'unknown'; // `z.preprocess`: a function takes it, which says nothing of its type
   if (zodPipeKind(schema) === 'plain') return inputTypeOf(def.in, depth + 1);
   if (def.type === 'intersection' || def.type === 'union') {
     const types = [...new Set<string>((def.options ?? [def.left, def.right]).map((s: z.ZodType) => inputTypeOf(s, depth + 1)))].filter((type) => type !== 'null' && type !== 'undefined');

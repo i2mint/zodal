@@ -196,7 +196,7 @@ function readElement(text: string, elementType: string | undefined): TagValue | 
   if (elementType === undefined || !NUMERIC_TYPES.has(elementType)) return text;
   const number = DECIMAL_TEXT.test(text) ? Number(text) : NaN;
   // A whole number that JavaScript cannot hold would be stored as another one.
-  return !Number.isFinite(number) || (/^[+-]?\d+$/.test(text) && !Number.isSafeInteger(number)) ? undefined : number || 0; // no -0
+  return !Number.isFinite(number) || (/^[+-]?\d+\.?0*$/.test(text) && !Number.isSafeInteger(number)) ? undefined : number || 0; // no -0
 }
 
 /**
