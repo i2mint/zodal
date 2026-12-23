@@ -138,7 +138,8 @@ function keysOf(keyType: unknown): string[] | undefined {
     const names = (def.options as unknown[]).map(keysOf);
     return names.every((n) => n !== undefined) ? names.flat() : undefined;
   }
-  return ZOD_WRAPPER_TYPES.has(def?.type) ? keysOf(def.innerType) : undefined;
+  // A key schema with a `.catch()` takes any name.
+  return ZOD_WRAPPER_TYPES.has(def?.type) && def.type !== 'catch' ? keysOf(def.innerType) : undefined;
 }
 
 /** Schemas whose values hold no names of their own, or that only step to another schema. Any other may hold any name. */
@@ -388,19 +389,27 @@ const SORT_DIRECTION = /^(?:asc|desc)(?:ending)?(?: nulls (?:first|last))?$/i;
 
 /** Two items: a secret name, and a text that is no sort direction, where the schema of the second allows any text. */
 function isSecretPair([name, text, ...more]: unknown[], second: unknown): boolean {
-  if (more.length || typeof name !== 'string' || typeof text !== 'string' || !text) return false;
-  // `['key', 'value']`: what two columns are called.
-  if (!isSecretName(name) || name.toLowerCase() === 'key' || SORT_DIRECTION.test(text)) return false;
+  if (more.some((item) => item !== undefined) || typeof name !== 'string' || typeof text !== 'string' || !text) return false;
+  const areColumnNames = name.toLowerCase() === 'key' && text.toLowerCase() === 'value';
+  if (!isSecretName(name) || areColumnNames || SORT_DIRECTION.test(text)) return false;
   return !isMarkedPublic(second) && allowsAnyText(second);
 }
 
 /** Schemas that allow no text, or only those they list. */
-const CLOSED = new Set(['enum', 'literal', 'number', 'int', 'bigint', 'boolean', 'date', 'symbol', 'undefined', 'null', 'void', 'never', 'nan']);
+const CLOSED = new Set([
+  'object', 'array', 'record', 'tuple', 'map', 'set',
+  'enum', 'literal', 'number', 'int', 'bigint', 'boolean', 'date', 'symbol', 'undefined', 'null', 'void', 'never', 'nan',
+]);
 
 function allowsAnyText(schema: unknown, seen = new Set<unknown>()): boolean {
   if (seen.has(schema) || CLOSED.has((schema as any)?._zod?.def?.type)) return false;
   seen.add(schema);
   const inner = standsFor(schema);
+  const type = (schema as any)?._zod?.def?.type;
+  // A value must meet both sides of these; a transform says nothing of it.
+  if (type === 'pipe' || type === 'intersection') {
+    return inner.filter((s: any) => s?._zod?.def?.type !== 'transform').every((s) => allowsAnyText(s, new Set(seen)));
+  }
   return inner.length === 0 || inner.some((s) => allowsAnyText(s, seen));
 }
 

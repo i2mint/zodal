@@ -292,6 +292,7 @@ describe('a field marked public vouches for its own name only (#230)', () => {
     ['anything', z.union([open, z.unknown()])],
     ['the other side of an intersection', z.intersection(open, z.record(z.string(), z.any()))],
     ['the same name, not marked', z.union([open, z.object({ password: z.string() })])],
+    ['a record whose keys catch any name', z.union([open, z.record(z.number().catch(0), z.string())])],
     ['a record of that name', z.union([open, z.record(z.enum(['password', 'b']), z.string())])],
   ])('not for %s that may hold it', (_what, schema) => {
     expect(shown(schema, { password: 'x' })).toEqual({ password: REDACTED });
@@ -330,6 +331,9 @@ describe('a value that is one [name, value] pair (#243)', () => {
     ['of a text or a number', z.tuple([z.string(), z.union([z.number(), z.string()]).optional()]), ['Authorization', 'x']],
     ['of a text with a pattern', z.tuple([z.string(), z.templateLiteral(['Bearer ', z.string()])]), ['Authorization', 'Bearer x']],
     ['that looks like a sort', pair, ['password', 'asc-live-1']],
+    ['named key', pair, ['key', 'invented-1']],
+    ['with a third item left open', z.tuple([z.string(), z.string(), z.string().optional()]), ['token', 'x', undefined]],
+    ['of a text made by a transform', z.tuple([z.string(), z.string().transform((s) => s.trim())]), ['token', 'x']],
     ['in a lazy schema', z.lazy(() => pair), ['Authorization', 'x']],
     ['with a lazy second item', z.tuple([z.string(), z.lazy(() => z.string())]), ['Authorization', 'x']],
     ['made by a preprocess', z.preprocess((v) => v, pair), ['Authorization', 'x']],
@@ -353,6 +357,9 @@ describe('a value that is one [name, value] pair (#243)', () => {
     ['an ordinary header', pair, ['Accept', 'text/html']],
     ['no value', pair, ['Authorization', '']],
     ['three items', z.tuple([z.string(), z.string(), z.string()]), ['token', 'b', 'c']],
+    ['two choices behind a preprocess', z.tuple([z.string(), z.preprocess((v) => v, z.enum(['up', 'down']))]), ['token', 'up']],
+    ['two choices after a pipe', z.tuple([z.string(), z.string().toLowerCase().pipe(z.enum(['up', 'down']))]), ['token', 'up']],
+    ['a choice or a list', z.tuple([z.string(), z.union([z.enum(['up', 'down']), z.array(z.string())])]), ['token', 'up']],
     ['a list of texts', z.array(z.string()), ['token', 'cookie']],
     ['something odd', z.tuple([z.string(), z.any()]), ['token', Object.create(null)]],
     ['marked public outside the default', pair.default(['Authorization', 'none']).optional().meta(isPublic), ['Authorization', 'none']],
