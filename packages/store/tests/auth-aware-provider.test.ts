@@ -461,15 +461,26 @@ describe('what a merge leaves out is merged later, and nothing else is taken for
     down.content = down.undo = false;
     await account.getList({});
     expect(await provider.getContent!('a', 'body')).toBe('mine');
-    // One that is whole is only asked about, and one whose content the account changed later stays.
-    const asked: string[] = [];
-    const spy: DataProvider<any> = { ...local, getContent: (id, field) => { asked.push(id); return local.getContent!(id, field); } };
-    expect((await mergeByUpdatedAt<any>()((await local.getList({})).data, provider, spy)).written).toEqual([]);
-    expect(asked).toEqual([]);
-    await provider.update('a', { updatedAt: '2030-01-01T00:00:00Z' });
-    await provider.setContent!('a', 'body', 'theirs');
-    expect((await mergeByUpdatedAt<any>()((await local.getList({})).data, provider, local)).written).toEqual([]);
-    expect(await provider.getContent!('a', 'body')).toBe('theirs');
+    expect((await provider.getOne('a')).updatedAt).toBe(p('a', '').updatedAt);
+    // Content removed in the account since does not come back, at the next start either.
+    await provider.update('a', { body: null });
+    expect(await mergeByUpdatedAt<any>()((await local.getList({})).data, provider, local)).toMatchObject({ written: [] });
+    expect(await provider.headContent!('a', 'body')).toBeNull();
+  });
+
+  it('the same for an append-only collection, and whatever the time is written as', async () => {
+    for (const time of ['2026-01-01T00:00:00Z', 1_767_225_600_000, new Date('2026-01-01')]) {
+      const { provider: local } = apart([{ ...p('a', 'A'), updatedAt: time }], [{ id: 'a', body: 'mine' }]);
+      const { provider, down } = apart([{ ...p('b', 'theirs'), updatedAt: '2020-01-01T00:00:00Z' }]);
+      await local.create({ ...p('b', 'device'), updatedAt: time });
+      down.content = down.undo = true;
+      const { account } = signIn(local, provider, { appendOnly: true });
+      await account.getList({});
+      down.content = down.undo = false;
+      await account.getList({});
+      expect([await provider.getContent!('a', 'body'), (await provider.getOne('a')).updatedAt]).toEqual(['mine', time]);
+      expect((await provider.getOne('b')).name).toBe('theirs');
+    }
   });
 
   it('a record whose fields the account refuses leaves its content as it is', async () => {

@@ -142,7 +142,7 @@ export interface AuthAwareProviderOptions<T> {
   tier?: Omit<TieredProviderOptions<T>, 'hot' | 'cold' | 'idField'>;
   /**
    * Which device records were already merged into which account. Default: in memory, so each start of the app
-   * compares them all again (and, for an account that stores content apart, asks for the content of each): give a stored one.
+   * compares them all again: give a stored one.
    */
   mergeState?: DataProvider<MergeStateRecord>;
   /**
@@ -184,6 +184,8 @@ const listAll = <T extends Record<string, any>>(provider: DataProvider<T>, keyOf
 
 /** How many records are read at once from the account, just before they are written. */
 const READ_AHEAD = 8;
+/** The time of a record whose content is not there yet: 1 ms into 1970, which no app gives. */
+const BEGUN = 1;
 /** How long a merge goes on through failures that are no refusal, before it leaves the rest for the next try. */
 const MAX_LOST_MS = 10_000;
 /** How long after a merge that left records out the next may start: at once the first time, then 2 s, 4 s, ... up to 5 minutes. */
@@ -201,9 +203,9 @@ const retryDelay = (tries: number): number => (tries <= 1 ? 0 : Math.min(1000 * 
  * (`getOne`) just before it is written: give the account's own store, not a cache of it.
  *
  * Content (a `ContentRef` of a bifurcated device store) is read from the device and written with its
- * record; a content field that holds none is left out. Where the account stores it apart, a merge that
- * stops half-way is completed by the next one: `updatedAt` is written last, and content that the
- * account's copy of the same edit does not have is sent.
+ * record; a content field that holds none is left out. Where the account stores it apart, `updatedAt`
+ * is written last (a new record has a time in 1970 until then), so the next merge sends again what
+ * stopped half-way. An account that stamps `updatedAt` itself defeats that.
  *
  * A record that fails does not stop the others: the merge then rejects with {@link MergeIncomplete},
  * which says what was done. An account that is signed out, busy or down stops it. A record without an
@@ -216,6 +218,11 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
   timeOf = defaultTimeOf,
   trashField = TRASH_FIELD,
 }: { idField?: string; updatedAtField?: string; appendOnly?: boolean; timeOf?: (value: unknown) => number; trashField?: string | false } = {}): MergeUp<T> {
+  /** What a new record has for its time until its content is there: of the same type, and older than its own; else `undefined`. */
+  const begunTime = (time: unknown): unknown => {
+    const begun = typeof time === 'number' ? BEGUN : typeof time === 'string' ? new Date(BEGUN).toISOString() : time instanceof Date ? new Date(BEGUN) : undefined;
+    return begun !== undefined && timeOf(begun) < timeOf(time) ? begun : undefined;
+  };
   /** Whether the account's copy stays as it is. */
   const isKept = (item: T, existing: T): boolean => {
     const mark = trashField === false ? undefined : existing[trashField];
@@ -224,7 +231,10 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
       const isRestored = (trashField as string) in item && Number.isFinite(markedAt) && timeOf(item[updatedAtField]) > markedAt;
       if (!isRestored) return true;
     }
-    return appendOnly || !(timeOf(item[updatedAtField]) > timeOf(existing[updatedAtField]));
+    const isOlder = !(timeOf(item[updatedAtField]) > timeOf(existing[updatedAtField]));
+    if (!appendOnly || isOlder) return isOlder;
+    const begun = begunTime(item[updatedAtField]);
+    return begun === undefined || timeOf(existing[updatedAtField]) !== timeOf(begun);
   };
 
   return async (records, remote, device) => {
@@ -250,49 +260,32 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
       }
       return live !== undefined && isKept(item, live);
     };
-    /** Whether both copies are of one edit: then the account may lack its content, when a merge stopped between the two. */
-    const isSameEdit = (item: T, existing: T): boolean => {
-      const [mine, theirs] = [item[updatedAtField], existing[updatedAtField]];
-      return !isMark(existing[trash?.trashField ?? trashField as string]) && ((mine == null && theirs == null) || timeOf(mine) === timeOf(theirs));
-    };
-    const canComplete = contentFields.length > 0 && remote.headContent !== undefined;
-    /** The content fields that the device has content for, and the account none. */
-    const missingIn = async (item: T, id: string): Promise<string[]> => {
-      const missing: string[] = [];
-      for (const field of canComplete ? contentFields : []) {
-        const isInline = item[field] != null && !isContentRef(item[field]);
-        // A device that cannot say is asked for the content itself, later.
-        const has = isInline || (device?.headContent ? await device.headContent(id, field).then((ref) => ref !== null, () => true) : isContentRef(item[field]));
-        if (has && (await remote.headContent!(id, field)) === null) missing.push(field);
-      }
-      return missing;
-    };
-    /** The account's copy, read by itself, whether it stays, and the content to add to it then. */
-    const inAccount = async (item: T, id: string): Promise<{ existing?: T; stays: boolean; missing: string[] }> => {
+    /** The account's copy, read by itself, and whether it stays. */
+    const inAccount = async (item: T, id: string): Promise<{ existing?: T; stays: boolean }> => {
       const row = listed.get(id);
-      let missing: string[] | undefined;
-      if (isKeptByList(item, id) && !(missing = await missingIn(item, id)).length) return { stays: true, missing };
       const read = (provider: DataProvider<T>) =>
         readOne(provider, (row ? keyOf(row) : id) as string).catch((cause) => {
           const reason = cause instanceof Error ? cause.message : String(cause);
           throw copyStatus(new Error(`it could not be read in the account (${reason}). If the account has no such item, its \`getOne\` must reject with NotFound`, { cause }), cause);
         });
       const existing = await read(remote);
-      if (existing) {
-        const stays = Boolean(trash && isMark(existing[trash.trashField])) || isKept(item, existing);
-        return { existing, stays, missing: stays && isSameEdit(item, existing) ? (missing ?? (await missingIn(item, id))) : [] };
-      }
-      if (trash && (await read(trash.trashed))) return { stays: true, missing: [] };
+      if (existing) return { existing, stays: Boolean(trash && isMark(existing[trash.trashField])) || isKept(item, existing) };
+      if (trash && (await read(trash.trashed))) return { stays: true };
       if (row) throw new Error('the account lists it, but does not find it by its id: it may have been deleted since');
-      return { stays: false, missing: [] };
+      return { stays: false };
     };
     /** Write a record. The time of the edit goes last where content is stored apart: until then the record counts as not merged. */
-    const write = async (id: string, existing: T | undefined, { fields, content }: Parts<T>): Promise<void> => {
+    const write = async (item: T, id: string, existing: T | undefined, { fields, content }: Parts<T>): Promise<void> => {
       const whole = { ...fields, ...content } as T;
       const isApart = !remote.upsert && Object.keys(content).some((field) => contentFields.includes(field));
       if (!existing) {
+        const begun = isApart ? begunTime(item[updatedAtField]) : undefined;
         // One it hides in a Trash must not be overwritten: `create` refuses it.
-        await (remote.upsert && !isHidden ? remote.upsert(whole) : remote.create(whole));
+        if (begun === undefined) await (remote.upsert && !isHidden ? remote.upsert(whole) : remote.create(whole));
+        else {
+          await remote.create({ ...whole, [updatedAtField]: begun });
+          await remote.update(id, { [updatedAtField]: item[updatedAtField] } as Partial<T>);
+        }
       } else if (isApart) {
         const { [updatedAtField]: time, ...others } = fields;
         await remote.update(id, others as Partial<T>); // first: refused, it leaves the account's content as it is
@@ -306,7 +299,7 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
     for (const item of records) {
       const id = String(keyOf(item));
       if (keyOf(item) == null) failed.push({ id, error: new Error(`it has no \`${idField}\``), isRefused: true });
-      else if (isKeptByList(item, id) && !(canComplete && listed.has(id) && isSameEdit(item, listed.get(id)!))) result.kept.push(id);
+      else if (isKeptByList(item, id)) result.kept.push(id);
       else todo.push({ item, id });
     }
     let lost = 0; // time spent on failures that are no refusal
@@ -322,16 +315,15 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
         try {
           const read = found[i]!;
           if (read.status === 'rejected') throw read.reason;
-          const { existing, stays, missing } = read.value;
-          if (stays && !missing.length) {
+          const { existing, stays } = read.value;
+          if (stays) {
             result.kept.push(id);
             continue;
           }
           isDevice = true;
           const parts = await partsOf(item, id, device, contentFields);
           isDevice = false;
-          if (stays) await remote.update(id, Object.fromEntries(missing.map((field) => [field, parts.content[field]]).filter(([, value]) => value != null)) as Partial<T>);
-          else await write(id, existing, parts);
+          await write(item, id, existing, parts);
           result.written.push(id);
         } catch (error) {
           const isRefused = !isDevice && isRefusal(error);
