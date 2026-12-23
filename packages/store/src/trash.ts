@@ -19,9 +19,10 @@
  * - `trashed` is the Trash itself as a provider: its `getList` lists only marked items, its delete
  *   purges. `trashView` is the matching system view (`deletedAt isNotNull`).
  * - `emptyTrash()` and `purgeExpired()` delete for real; retention is off unless `retentionDays`.
- *   What a query finds is read again by itself, and deleted for good only when it still has the mark: a
- *   list may lag, or come from a cache, and a store that skips an operator it does not know also gives
- *   live items. Give it the store itself, not a cache of it: a cached item answers that read too.
+ *   What a query finds is deleted for good only when the store shows its mark: a store that skips an
+ *   operator it does not know also gives live items. Each is read again by itself first (`getOne`, a
+ *   hundred at a time), since a list may lag, or come from a cache: one without the mark was restored
+ *   elsewhere, and stays. Give it the store itself, not a cache of it: a cached item answers that read too.
  *
  * The mark lives in the wrapped provider's own storage, as an ordinary field, so a server-side
  * adapter keeps it in its database. **Remove** (from a playlist, a tag) is membership, not this.
@@ -44,6 +45,8 @@ export const TRASH_FIELD = 'deletedAt';
 export const TRASH_VIEW_ID = 'trash';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** How many items are read again, and then purged, at a time. */
+const PURGE_CHUNK = 100;
 
 export interface WithTrashOptions<T> {
   /** The field holding the deletion mark: absent or `null` = live. Default {@link TRASH_FIELD}. */
@@ -138,19 +141,13 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
   /**
    * The ids of the items a query finds in the Trash. The store may not know `isNotNull`, and list live items
    * too: they have no mark. When no row has a value for the field, `null` included, the store may leave it
-   * out of its lists, so each is read by itself. So it is with `isRead`, whatever the list shows.
+   * out of its lists, so each is read by itself.
    */
-  async function idsInTrash(query: Extract<Selection, { kind: 'query' }>['query'], { isIn = isMark, isRead = false } = {}): Promise<ItemId[]> {
+  async function idsInTrash(query: Extract<Selection, { kind: 'query' }>['query'], isIn = isMark): Promise<ItemId[]> {
     const { items } = await resolveSelectionItems(trashed, { kind: 'query', query }, { idOf });
-    const isShown = items.some((item) => markOf(item) !== undefined);
-    const ids = (isShown ? items.filter((item) => isIn(markOf(item))) : items).map(idOf);
-    return isShown && !isRead ? ids : stillIn(ids, isIn);
-  }
-
-  /** Those of `ids` whose item, read by itself, `isIn`. A failure to read one rejects. */
-  async function stillIn(ids: ItemId[], isIn: (value: unknown) => boolean): Promise<ItemId[]> {
-    const read = await fetchByIds(provider, ids, { concurrency });
-    return ids.filter((id) => read.has(id) && isIn(markOf(read.get(id)!)));
+    if (items.some((item) => markOf(item) !== undefined)) return items.filter((item) => isIn(markOf(item))).map(idOf);
+    const read = await fetchByIds(provider, items.map(idOf), { concurrency });
+    return items.map(idOf).filter((id) => read.has(id) && isIn(markOf(read.get(id)!)));
   }
 
   /**
@@ -165,12 +162,12 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
   }
 
   /** What a call on the Trash acts on: ids that are named as they are; of what a query finds, only what `isIn`. */
-  async function idsToActOn(target: readonly ItemId[] | Selection, how: { isIn?: typeof isMark; isRead?: boolean }): Promise<ItemId[]> {
+  async function idsToActOn(target: readonly ItemId[] | Selection, isIn = isMark): Promise<{ named: ItemId[]; found: ItemId[] }> {
     const selection = Array.isArray(target) ? undefined : (target as Selection);
-    if (selection?.kind !== 'query') return idsOf(target, trashed);
-    const ids = new Set([...(await idsInTrash(selection.query, how)), ...(selection.include ?? [])]);
-    for (const id of selection.exclude ?? []) ids.delete(id);
-    return [...ids];
+    if (selection?.kind !== 'query') return { named: await idsOf(target, trashed), found: [] };
+    const excluded = new Set(selection.exclude ?? []);
+    const named = new Set((selection.include ?? []).filter((id) => !excluded.has(id)));
+    return { named: [...named], found: (await idsInTrash(selection.query, isIn)).filter((id) => !excluded.has(id) && !named.has(id)) };
   }
 
   /** Resolve a target in a scope (live items, or the Trash). */
@@ -183,6 +180,20 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     if (ids.length) await provider.deleteMany(ids);
     return ids;
   };
+
+  /**
+   * Purge what a list showed in the Trash, but not what is found without the mark (`isIn`) when it is read by
+   * itself: it was restored since. One that is not found goes too: the store may hide what is in the Trash.
+   */
+  async function purgeListed(ids: ItemId[], isIn = isMark): Promise<ItemId[]> {
+    const purged: ItemId[] = [];
+    for (let at = 0; at < ids.length; at += PURGE_CHUNK) {
+      const some = ids.slice(at, at + PURGE_CHUNK);
+      const read = await fetchByIds(provider, some, { concurrency });
+      purged.push(...(await purgeIds(some.filter((id) => !read.has(id) || isIn(markOf(read.get(id)!))))));
+    }
+    return purged;
+  }
 
   const trashed: DataProvider<T> = {
     ...provider,
@@ -318,17 +329,19 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
 
     async restore(target) {
       // Also a value that is no mark (`false`, `''`): the Trash lists it, for it is not null, and this takes it out.
-      const ids = await idsToActOn(target, { isIn: (value) => value != null });
+      const { named, found } = await idsToActOn(target, (value) => value != null);
+      const ids = [...found, ...named];
       if (ids.length) await provider.updateMany(ids, mark(null));
       return ids;
     },
 
     async purge(target) {
-      return purgeIds(await idsToActOn(target, { isRead: true }));
+      const { named, found } = await idsToActOn(target);
+      return [...(await purgeListed(found)), ...(await purgeIds(named))];
     },
 
     async emptyTrash() {
-      return (await purgeIds(await idsInTrash({}, { isRead: true }))).length;
+      return (await purgeListed(await idsInTrash({}))).length;
     },
 
     async purgeExpired() {
@@ -339,8 +352,7 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
         const t = typeof at === 'number' ? at : Date.parse(String(at));
         return Number.isFinite(t) && t < cutoff;
       };
-      const old = await stillIn(items.filter((item) => isOld(markOf(item))).map(idOf), isOld);
-      return (await purgeIds(old)).length;
+      return (await purgeListed(items.filter((item) => isOld(markOf(item))).map(idOf), isOld)).length;
     },
   };
 }

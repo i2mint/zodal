@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { selectMatching, resolveView, type FilterExpression } from '@zodal/core';
 import { createAuthAwareProvider, createBifurcatedProvider, createInMemoryProvider, createTieredProvider, mergeByUpdatedAt, withTrash, wrapProvider, TRASH_FIELD } from '../src/index.js';
+import { NotFound } from '../src/not-found.js';
 import { providerContract } from '../src/testing.js';
 import type { DataProvider, GetListParams } from '../src/data-provider.js';
 
@@ -378,6 +379,27 @@ describe('withTrash: what is deleted for good (#243)', () => {
     const songs = withTrash<Song>({ ...down.songs.trashed, getOne: async (id) => { if (id === 's2') throw new Error('503'); return down.base.getOne(id); } }, { retentionDays: 30 });
     for (const call of [() => songs.emptyTrash(), () => songs.purgeExpired(), () => songs.purge({ kind: 'query', query: {} })]) await expect(call()).rejects.toThrow('503');
     expect(await down.left()).toEqual(['s1', 's2', 's3', 's4']);
+  });
+
+  it('a store whose getOne hides what is in the Trash can be emptied (#251)', async () => {
+    for (const call of ['emptyTrash', 'purgeExpired', 'purge'] as const) {
+      const base = createInMemoryProvider<Song>(seed());
+      const songs = withTrash<Song>({ ...base, getOne: async (id) => { const row = await base.getOne(id); if (row.deletedAt) throw new NotFound(id); return row; } }, { retentionDays: 30 });
+      await base.updateMany(['s1', 's2'], { deletedAt: '2020-01-01T00:00:00.000Z' } as Partial<Song>);
+      await (call === 'purge' ? songs.purge({ kind: 'query', query: {} }) : songs[call]());
+      expect(ids((await base.getList({})).data), call).toEqual(['s3', 's4']);
+    }
+  });
+
+  it('a big Trash is read and purged part by part: a read that fails keeps only what is left (#251)', async () => {
+    const all = Array.from({ length: 250 }, (_, i) => ({ id: `r${i}`, deletedAt: '2020-01-01T00:00:00.000Z' }));
+    const base = createInMemoryProvider<any>(all);
+    let isDown = true;
+    const songs = withTrash<any>({ ...base, getOne: async (id) => { if (isDown && id === 'r150') throw new Error('503'); return base.getOne(id); } });
+    await expect(songs.emptyTrash()).rejects.toThrow('503');
+    expect((await base.getList({})).total).toBe(150);
+    isDown = false;
+    expect(await songs.emptyTrash()).toBe(150);
   });
 
   it('a store that lists its rows without the mark can be emptied', async () => {
