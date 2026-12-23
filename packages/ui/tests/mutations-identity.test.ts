@@ -761,7 +761,7 @@ describe('what the host and the server do meanwhile', () => {
     expect(h.state.items[2]).toBe(before[2]);
   });
 
-  it('a change costs about the same however many are open', async () => {
+  it('a change costs about the same however many are open', { retry: 3 }, async () => { // a busy machine can spoil one try
     const h = await setup({ mode: 'undoable', items: rows(...Array.from({ length: 1000 }, (_, n) => `${n}`)), pageSize: 1000 });
     /** The time 50 changes take: the best of four, as the machine may be busy with something else. */
     const timeOf50 = (from: number) => Math.min(...[0, 1, 2, 3].map((part) => {

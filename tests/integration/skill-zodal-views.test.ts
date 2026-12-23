@@ -43,14 +43,14 @@ const PROPERTIES: Record<string, string[]> = {
   ViewStoreState: ['modified', 'unreadable'],
   ViewStoreOptions: ['onInvalid'],
   RemovedView: ['rebased'],
-  UnreadableView: ['showable'],
+  UnreadableView: ['showable', 'missingBase'],
   SelectionSchema: ['expectedCount'],
   ViewStateSchema: ['savedViews'],
 };
 
 /** Words in code style that are values or type words, not API names. */
 const VALUE_WORDS = new Set([
-  'query', 'ids', 'kind', 'some', 'manual', 'sort', 'rule', 'pinned', 'excluded', 'limit', 'keys', 'membership', 'ordering',
+  'query', 'ids', 'kind', 'some', 'manual', 'sort', 'rule', 'pinned', 'excluded', 'limit', 'keys', 'membership', 'ordering', 'presentation', 'mode',
   'include', 'exclude', 'destructive', 'filter', 'variant', 'scope', 'true', 'false', 'null', 'items', 'rows', 'total', 'name',
   'view', 'views', 'key', 'id', 'collection', 'provider', 'selection', 'fields', 'affordances', 'state', 'list', 'viewState', 'store', 'item', 'filterA', 'filterB', 'in',
 ]);

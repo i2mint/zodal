@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { defineCollection } from '@zodal/core';
-import { rankViews, toViewConfig, isItemViewMode, VIEW_FIT } from '../src/index.js';
+import { rankViews, toViewConfig, isItemViewMode, offeredView, VIEW_FIT } from '../src/index.js';
 
 const Task = z.object({
   id: z.string(),
@@ -167,5 +167,23 @@ describe('rankViews', () => {
     it('is a strong fit when declared', () => {
       expect(calendar({ day: z.string() }, { calendar: { start: 'day' } }).found).toMatchObject({ applicable: true, score: VIEW_FIT.strong, gaps: [] });
     });
+  });
+});
+
+describe('a view that cannot be drawn is not offered (#244)', () => {
+  it('a groupBy that names no field: a list, a grid and a kanban say so, as toViewConfig does', () => {
+    const tasks = defineCollection(Task, { affordances: { groupBy: { defaultField: 'gone' } } } as never);
+    const ranked = rankViews(tasks);
+    for (const view of ['list', 'grid', 'kanban'] as const) {
+      expect(() => toViewConfig(tasks, view)).toThrow(/gone/);
+      expect(row(ranked, view)).toMatchObject({ applicable: false, score: VIEW_FIT.none, gaps: [{ code: 'groupField', blocking: true, reason: expect.stringContaining('gone') }] });
+    }
+    expect(ranked[0]!.view).toBe('table');
+  });
+
+  it('offeredView: the stored one when it is offered, else the one the collection opens on', () => {
+    const tasks = defineCollection(Task, { affordances: { views: ['list', 'grid'], defaultView: 'grid' } } as never);
+    expect(['list', 'grid', 'calendar', 'toString', undefined, null].map((mode) => offeredView(tasks, mode))).toEqual(['list', 'grid', 'grid', 'grid', 'grid', 'grid']);
+    expect(offeredView(defineCollection(Task), 'calendar')).toBe('table');
   });
 });
