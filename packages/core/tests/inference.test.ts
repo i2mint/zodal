@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
-import { defineCollection } from '../src/index.js';
+import { defineCollection, getStringFormat } from '../src/index.js';
 import {
   inferFieldAffordances,
   getZodBaseType,
@@ -482,5 +482,24 @@ describe('getDateBounds (#106)', () => {
     expect(getDateBounds(z.date())).toEqual({});
     expect(getDateBounds(z.number().min(1))).toEqual({});
     expect(getDateBounds(z.string())).toEqual({});
+  });
+});
+
+describe('dates written in the older way (#241)', () => {
+  it.each<[string, z.ZodType, string | undefined]>([
+    ['z.string().date()', z.string().date(), 'date'],
+    ['z.string().datetime()', z.string().min(1).datetime().optional(), 'datetime'],
+    ['z.iso.date()', z.iso.date(), 'date'],
+    ['z.iso.date() with a check', z.iso.date().min(3), 'date'],
+    ['z.string().email()', z.string().email().max(99), 'email'],
+    ['z.string().regex()', z.string().regex(/a/), undefined],
+    ['z.string().includes()', z.string().includes('a'), undefined],
+    ['z.string()', z.string(), undefined],
+    ['z.number()', z.number(), undefined],
+  ])('getStringFormat of %s', (_what, schema, format) => expect(getStringFormat(schema)).toBe(format));
+
+  it('are carried over in a form, as z.iso.date() is', () => {
+    const { fieldAffordances } = defineCollection(z.object({ id: z.string(), a: z.string().date(), b: z.iso.date(), c: z.string() }));
+    expect(['a', 'b', 'c'].map((key) => Boolean(fieldAffordances[key]!.sticky))).toEqual([true, true, false]);
   });
 });

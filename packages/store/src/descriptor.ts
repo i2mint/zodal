@@ -47,6 +47,7 @@ import {
   ZOD_WRAPPER_TYPES,
   peelZodWrapper,
   type SecretPath,
+  valuesAt,
 } from '@zodal/core';
 import type { DataProvider } from './data-provider.js';
 import { scrubThrown } from './scrub-thrown.js';
@@ -402,7 +403,7 @@ function hasSecretsIn(descriptor: ProviderDescriptor, options: unknown): boolean
       return true; // cannot tell: assume secrets
     }
   }
-  return paths.some((p) => valuesAtPath(options, p).some((v) => v !== undefined && v !== null && v !== ''))
+  return paths.some((p) => valuesAt(options, p).some((v) => v !== undefined && v !== null && v !== ''))
     || secretValues(options, paths).length > 0
     || holdsUnmarkedSecret(options);
 }
@@ -415,20 +416,6 @@ function holdsUnmarkedSecret(options: unknown): boolean {
   } catch {
     return true; // cannot tell: assume secrets
   }
-}
-
-function valuesAtPath(value: unknown, path: SecretPath): unknown[] {
-  let frontier: unknown[] = [value];
-  for (const seg of path) {
-    const next: unknown[] = [];
-    for (const n of frontier) {
-      if (n === null || typeof n !== 'object') continue;
-      if (seg === '*') next.push(...(n instanceof Map || n instanceof Set ? [...n.values()] : Object.values(n)));
-      else next.push(n instanceof Map ? n.get(seg) : (n as any)[seg]);
-    }
-    frontier = next;
-  }
-  return frontier;
 }
 
 /** `create` with an error that never carries secret values, and a provider whose errors never do either. */

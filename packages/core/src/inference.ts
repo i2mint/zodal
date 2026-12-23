@@ -115,7 +115,11 @@ export function isZodReadonly(schema: z.ZodType): boolean {
 /** A string schema's format (`'date'`, `'datetime'`, `'email'`, ...), through wrappers; else `undefined`. */
 export function getStringFormat(schema: z.ZodType): string | undefined {
   const def = (unwrapZodSchema(schema) as any)?._zod?.def;
-  return def?.type === 'string' && typeof def.format === 'string' ? def.format : undefined;
+  if (def?.type !== 'string') return undefined;
+  if (typeof def.format === 'string') return def.format;
+  // `z.string().date()` keeps it in a check; so do `regex` and the like, which name no format of a string.
+  const checks: any[] = (def.checks ?? []).map((check: any) => check?._zod?.def);
+  return checks.find((check) => check?.type === 'string' && typeof check.format === 'string')?.format;
 }
 
 /** Check if a Zod schema has a specific check/validation. */
@@ -700,7 +704,7 @@ function refineByValidations(schema: z.ZodType, defaults: FieldAffordance, isCho
   const refined = { ...defaults };
 
   // An ISO date or time string is a setting, like a z.date(): it carries over (zodal#124).
-  if (def.type === 'string' && typeof def.format === 'string' && ISO_DATE_FORMATS.has(def.format)) {
+  if (ISO_DATE_FORMATS.has(getStringFormat(schema) ?? '')) {
     refined.sticky = true;
   }
 

@@ -63,12 +63,13 @@ function makeRegistry(): ReactRendererRegistry {
 let root: Root | null = null;
 let host: HTMLElement | null = null;
 
-function mount(element: ReturnType<typeof createElement>) {
+function mount(element: ReturnType<typeof createElement>, inShadow = false) {
   host = document.createElement('div');
   document.body.appendChild(host);
-  root = createRoot(host);
+  const el = inShadow ? host.attachShadow({ mode: 'open' }).appendChild(document.createElement('div')) : host;
+  root = createRoot(el);
   act(() => root!.render(element));
-  return host;
+  return el;
 }
 
 afterEach(() => {
@@ -171,18 +172,20 @@ describe('SchemaForm', () => {
 
   describe('a failed submit (#199)', () => {
     type Errors = Partial<Record<string, string>>;
-    type Host = { validate: () => Errors | Promise<Errors>; around?: boolean; sections?: string[][]; initial?: Errors };
+    type Host = { validate: () => Errors | Promise<Errors>; around?: boolean; sections?: string[][]; initial?: Errors; registry?: ReturnType<typeof makeRegistry>; inShadow?: boolean };
     /** A host that validates on submit: `validate` gives the errors, now or later. */
-    function mountHost({ validate, around = false, sections = [['size', 'name', 'count']], initial = {} }: Host) {
+    function mountHost({ validate, around = false, sections = [['size', 'name', 'count']], initial = {}, registry = makeRegistry(), inShadow = false }: Host) {
+      let current: Record<string, unknown> = {};
       let setErrors!: (e: Errors) => void;
       let render!: () => void;
       const Host = () => {
         const [errors, set] = useState<Errors>(initial);
         const [value, setValue] = useState<Record<string, unknown>>({ name: '', size: 'm', count: 1 });
+        current = value;
         setErrors = set;
         render = () => setValue((v) => ({ ...v }));
         const forms = sections.map((fields, key) =>
-          createElement(SchemaForm, { key, collection, value, onChange: setValue, registry: makeRegistry(), fields, errors, fallback: TextInput, as: around ? 'div' : 'form' }),
+          createElement(SchemaForm, { key, collection, value, onChange: setValue, registry, fields, errors, fallback: TextInput, as: around ? 'div' : 'form' }),
         );
         const onSubmit = (e: { preventDefault(): void }) => {
           e.preventDefault();
@@ -192,12 +195,13 @@ describe('SchemaForm', () => {
         };
         return createElement(around ? 'form' : 'div', { onSubmit }, createElement('button', { type: 'button' }), createElement('input', { name: 'own' }), forms);
       };
-      const el = mount(createElement(Host));
+      const el = mount(createElement(Host), inShadow);
       const field = (name: string) => el.querySelector<HTMLElement>(`[name="${name}"]`)!;
       return {
         el,
         field,
         button: el.querySelector('button')!,
+        commits: () => current.name,
         setErrors: (e: Errors) => act(() => setErrors(e)),
         render: () => act(() => render()),
         submit: () =>
@@ -288,6 +292,57 @@ describe('SchemaForm', () => {
       typed.type('name', 'x');
       await typed.answer({ count: 'Too small' });
       expect(document.activeElement).toBe(typed.field('name'));
+    });
+
+    it('what a control commits as it loses the focus does not end the wait; what it changes later does (#237)', async () => {
+      let change = (_value: string): void => {};
+      let isCovered = false;
+      /** Commits when it loses the focus, as to a "Saving..." cover; else it tells of a change by `onChange` alone, as an editor in an iframe does. */
+      const CommitsOnBlur = ({ field, config }: Props) => {
+        if (config.name === 'name') change = field.onChange;
+        return createElement('input', { name: config.name, defaultValue: '', onBlur: () => isCovered && field.onChange('typed before the submit') });
+      };
+      const registry = makeRegistry();
+      registry.register({ name: 'CommitsOnBlur', tester: () => 999, renderer: CommitsOnBlur });
+      const covered = await mountSlow({ registry });
+      isCovered = true;
+      act(() => covered.field('name').blur());
+      expect(covered.commits()).toBe('typed before the submit');
+      await covered.answer({ size: 'Taken' });
+      expect(document.activeElement).toBe(covered.field('size'));
+
+      isCovered = false;
+      const typing = await mountSlow({ registry });
+      isCovered = true;
+      act(() => typing.field('name').blur());
+      await act(async () => new Promise((done) => setTimeout(done)));
+      act(() => change('typed since'));
+      await typing.answer({ size: 'Taken' });
+      expect(document.activeElement).not.toBe(typing.field('size'));
+    });
+
+    it.each([
+      ['a cover takes the focus', false, 'size'],
+      ['a cover takes the focus, all in one shadow root', true, 'size'],
+      ['the person goes to another field, as a screen reader does: no key, no pointer', false, 'count'],
+    ])('a control commits as it loses the focus, and %s (#237)', async (_what, inShadow, focused) => {
+      const CommitsOnBlur = ({ field, config }: Props) =>
+        createElement('input', { name: config.name, defaultValue: '', onBlur: () => config.name === 'name' && field.onChange('typed before the submit') });
+      const registry = makeRegistry();
+      registry.register({ name: 'CommitsOnBlur', tester: () => 999, renderer: CommitsOnBlur });
+      let answer: (e: Errors) => void = () => {};
+      const { field, submit, commits } = mountHost({ registry, inShadow, validate: () => new Promise<Errors>((done) => (answer = done)) });
+      const tree = field('name').getRootNode() as Document | ShadowRoot;
+      act(() => field('name').focus());
+      await submit();
+      const cover = document.createElement('div');
+      cover.tabIndex = -1;
+      (inShadow ? tree : document.body).appendChild(cover);
+      act(() => (focused === 'count' ? field('count') : cover).focus());
+      expect(commits()).toBe('typed before the submit');
+      cover.remove();
+      await act(async () => answer({ size: 'Taken' }));
+      expect(tree.activeElement).toBe(field(focused));
     });
 
     it('a control that loses the focus by being disabled during the wait is not the user moving on', async () => {

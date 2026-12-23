@@ -218,3 +218,20 @@ describe('toPrompt - complex schema', () => {
     expect(prompt).toContain('`generateReport`');
   });
 });
+
+describe('toPrompt: what places an item (#241)', () => {
+  const Event = z.object({ id: z.string(), title: z.string(), status: z.enum(['a', 'b']), startsOn: z.string().date(), endsOn: z.string().date() });
+  it('names the dates of a calendar and the columns of a kanban', () => {
+    const prompt = toPrompt(defineCollection(Event, { affordances: { views: ['list', 'kanban', 'calendar'] } } as never));
+    expect(prompt).toContain('**Calendar dates**: starts `startsOn`, ends `endsOn`');
+    expect(prompt).toContain('**Kanban columns**: the values of `status`');
+    // Also when it is the only view.
+    expect(toPrompt(defineCollection(Event, { affordances: { views: ['calendar'] } } as never))).toContain('**Calendar dates**: starts `startsOn`');
+  });
+  it('says nothing of views that are not offered, or that have no field for it', () => {
+    const none = z.object({ id: z.string(), title: z.string() });
+    for (const collection of [defineCollection(Event, { affordances: { views: ['list', 'grid'] } } as never), defineCollection(none, { affordances: { views: ['list', 'kanban', 'calendar'] } } as never), defineCollection(Event)]) {
+      expect(toPrompt(collection)).not.toMatch(/Calendar dates|Kanban columns/);
+    }
+  });
+});

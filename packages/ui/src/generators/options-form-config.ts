@@ -32,8 +32,8 @@ import {
   getStringFormat,
   isPlainObject,
   secretPaths as schemaSecretPaths,
-  secretValues,
   unwrapZodSchema,
+  valuesAt,
 } from '@zodal/core';
 import type { SecretPath } from '@zodal/core';
 import { defaultOf, fieldOptions, historyProps, numericFieldProps, stringFieldProps, widgetTypeFor } from './form-config.js';
@@ -166,7 +166,8 @@ function fieldOf(key: string, fieldSchema: z.ZodType, path: string[], index: num
   const isList = zodType === 'array' || zodType === 'set';
   // The default of a secret, or one that holds a secret, would be shown in the form: leave it out.
   const given = secret ? undefined : defaultOf(fieldSchema);
-  const showsSecret = given !== undefined && (secretValues(given, ctx.secrets.under(path)).length > 0 || holdsSecretName(given, inspectSecrets(fieldSchema).publicPaths) || holdsSecretPair(fieldSchema, given));
+  // Whatever is there counts, not only text: a boolean and a `Date` too.
+  const showsSecret = given !== undefined && (ctx.secrets.under(path).some((p) => valuesAt(given, p).some((v) => !isBlank(v))) || holdsSecretName(given, inspectSecrets(fieldSchema).publicPaths) || holdsSecretPair(fieldSchema, given));
   const defaultValue = showsSecret ? undefined : given;
 
   // History stores what people typed: refused on a secret (whoever marked it), as defineCollection does.
@@ -222,6 +223,15 @@ function fieldOf(key: string, fieldSchema: z.ZodType, path: string[], index: num
   };
   if (asFieldset) field.fields = fieldsOf(base, path, ctx);
   return field;
+}
+
+/** Is there nothing in it: no value, an empty text or collection, or a collection of such? One that holds itself is not blank. */
+function isBlank(value: unknown, within: readonly unknown[] = []): boolean {
+  if (value === undefined || value === null || value === '') return true;
+  const isCollection = Array.isArray(value) || value instanceof Map || value instanceof Set || isPlainObject(value);
+  if (!isCollection || within.includes(value)) return false;
+  const held = value instanceof Map ? [...value].flat() : value instanceof Set ? [...value] : Object.values(value);
+  return held.every((v) => isBlank(v, [...within, value]));
 }
 
 /** Metadata from every wrapper on the way down, the outermost winning (`.optional().meta(...)` included). */
