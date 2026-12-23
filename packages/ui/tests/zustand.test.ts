@@ -876,6 +876,84 @@ describe('createZustandStoreSlice: the list, its views and the mutations togethe
       if (outcome === 'stored') expect(state().items[2]!.name).toBe('Edited');
     });
 
+    it('a longer page that starts at the same row is the same one', async () => {
+      const { state, shown, answer } = await slowCreate();
+      await state().fetchData!({ pagination: { page: 1, pageSize: 1 } });
+      const create = state().createItem!(NEW);
+      await state().fetchData!({ pagination: { page: 1, pageSize: 2 } });
+      expect([shown(), state().totalCount]).toEqual([['1', '2', '9'], 4]);
+      answer();
+      await create;
+      expect([shown(), state().totalCount]).toEqual([['1', '2', '9'], 4]);
+    });
+
+    it('is judged with the edits of it that are open', async () => {
+      const { state, shown, answer } = await slowCreate();
+      await state().fetchData!({ filter: active });
+      const create = state().createItem!(NEW);
+      const edit = state().updateItem!('9', { status: 'inactive' });
+      await state().fetchData!({ filter: inactive });
+      expect(shown()).toEqual(['2', '9']);
+      answer();
+      await Promise.all([create, edit]);
+      expect(shown()).toEqual(['2', '9']);
+    });
+
+    it('asked again after it was refused, it is still of the view it was made in', async () => {
+      const { provider, state, shown, seen } = await make('optimistic');
+      const { create } = provider;
+      const held = deferred();
+      provider.create = async () => { throw new Error('refused'); };
+      const page = (n: number) => ({ pagination: { page: n, pageSize: 2 } });
+      await state().fetchData!(page(1));
+      await state().createItem!(NEW).catch(() => undefined);
+      await state().fetchData!(page(2));
+      provider.create = async (data) => { await held.held; return create(data); };
+      const again = seen.find((f) => f.kind === 'failed').retry();
+      expect(shown()).toEqual(['3']);
+      await state().fetchData!(page(1));
+      expect(shown()).toEqual(['1', '2', '9']);
+      held.open();
+      await again;
+      expect(shown()).toEqual(['1', '2', '9']);
+    });
+
+    it('one that is deleted before it is stored does not stay when the host puts it back', async () => {
+      const { provider, state, shown } = await make('optimistic');
+      const { create } = provider;
+      const held = deferred();
+      provider.create = async (data) => { await held.held; return create({ ...data, id: '9' }); };
+      const made = state().createItem!({ ...NEW, id: 'tmp' });
+      const kept = state().items;
+      const remove = state().deleteItem!('tmp');
+      state().setItems([...kept], 4);
+      held.open();
+      await Promise.all([made, remove]);
+      expect(shown()).toEqual(['1', '2', '3']);
+    });
+
+    it('of two made under one id, the one that is shown is the one the host puts in another list', async () => {
+      const { provider, state, shown } = await make('optimistic');
+      const { create } = provider;
+      const held = deferred();
+      let calls = 0;
+      provider.create = async (data) => {
+        const isFirst = !calls++;
+        await held.held;
+        if (!isFirst) throw new Error('refused');
+        return create({ ...data, id: '9' });
+      };
+      const page = (n: number) => ({ pagination: { page: n, pageSize: 2 } });
+      await state().fetchData!(page(1));
+      const both = [1, 2].map(() => state().createItem!({ ...NEW, id: 'tmp' }).catch(() => undefined));
+      const first = state().items;
+      await state().fetchData!(page(2));
+      state().setItems([...first, ...state().items], 4);
+      held.open();
+      await Promise.all(both);
+      expect(shown()).toEqual(['1', '2', '9', '3']);
+    });
+
     it('a view has one name however its request is written, and any value may be in it', async () => {
       const { state, shown } = await slowCreate({ evaluate: () => [] });
       const cyclic: Record<string, unknown> = {};

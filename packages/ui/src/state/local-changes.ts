@@ -51,7 +51,7 @@ export interface ReadList<T> {
   belongs: (item: T) => boolean;
   /**
    * Names the view (its query and page): what was made while it was shown stays in it when it is read again, until
-   * it is stored. Without it, only `belongs` decides once a list has been read again.
+   * it is stored. Without it, only `belongs` decides once any list has been read again.
    */
   view?: string;
 }
@@ -203,7 +203,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
       // In the list since it was sent: what the list has is as new, or newer.
       if (isVoid || (known && list.rows.get(known)!.since > target.createSent!)) return stopWaiting(list, target);
       const place = known ?? waiting;
-      if (!place && !isShownIn(into, askedOf, item)) return;
+      if (!place && !isShownIn(into, askedOf, withEdits(target, item))) return;
       if (known) stopWaiting(list, target);
       else list.waiting.delete(target);
       put(list, { item, since: known ? list.rows.get(known)!.since : at }, place);
@@ -235,8 +235,11 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
   /** What the list is of: what was read last. Before that, the host's own list has any item. */
   const unread: ReadList<T> = { belongs: () => true };
   let of = unread;
-  /** The list each create was asked in. */
-  const askedIn = new WeakMap<Change<T>, ReadList<T>>();
+  /** The list each new item was asked for in. */
+  const askedIn = new WeakMap<Target, ReadList<T>>();
+  /** An item with the open edits of it. */
+  const withEdits = (target: Target, item: T): T =>
+    log.reduce((now, { target: other, effect, isLocal }) => (other === target && isLocal && effect.kind === 'update' ? { ...now, ...effect.data } : now), item);
   /** Whether a new item is shown in a list: the one it was asked in, that one read again, or one it belongs in. */
   const isShownIn = (list: ReadList<T>, asked: ReadList<T> | undefined, item: T): boolean =>
     asked === list || (asked?.view !== undefined && asked.view === list.view) || list.belongs(item);
@@ -378,14 +381,15 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     if (now !== id && (ids.has(now) || (other && v.changed.has(other) && !v.changed.get(other)))) return 'gone';
     return [back.place, { ...back.row, item: settled }];
   };
-  /** The row of an open create that the list just read does not show, and the host puts in it (from another page, say). */
+  /** The row of an open create that is not shown in the list, and the host puts in it: from another page, or one it kept. */
   const madeElsewhere = (item: T): readonly [Place, Row<T>] | undefined => {
     const id = idOf(item);
-    const change = log.filter(({ target, effect, isLocal }) => isLocal && effect.kind === 'create' && target.id === id && !base.waiting.has(target)).at(-1);
+    const change = log.find(({ target, effect, isLocal }) => isLocal && effect.kind === 'create' && target.id === id);
     if (change?.effect.kind !== 'create') return undefined;
     const { target, effect } = change;
-    const edits = log.flatMap((other) => (other.target === target && other.isLocal && other.effect.kind === 'update' ? [other.effect.data] : []));
-    return [{}, { item: withoutOpen(item, Object.assign({}, effect.item, ...edits) as T, effect.item), since: 0, made: target }];
+    const waiting = base.waiting.get(target);
+    if (waiting) return [waiting, base.rows.get(waiting)!];
+    return [{}, { item: withoutOpen(item, withEdits(target, effect.item), effect.item), since: 0, made: target }];
   };
   /** The list `items`, which the host made from the one shown, without the open changes. */
   const taken = (items: readonly T[]): List<T> => {
@@ -443,9 +447,9 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     for (const change of log) {
       const { target, effect, isLocal } = change;
       if (!isLocal || effect.kind !== 'create') continue;
-      const asked = askedIn.get(change);
+      const asked = askedIn.get(target);
       // The first list that is read takes the place of the one before it, with what was made there.
-      if ((of === unread && asked === unread) || isShownIn({ ...asRead, view: list.view }, asked, effect.item)) put(next, { item: effect.item, since: 0, made: target });
+      if ((of === unread && asked === unread) || isShownIn({ ...asRead, view: list.view }, asked, withEdits(target, effect.item))) put(next, { item: effect.item, since: 0, made: target });
     }
     const before = base;
     base = next;
@@ -507,8 +511,10 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     add(change) {
       log.push(change);
       const { target, effect } = change;
-      if (effect.kind === 'create' && !askedIn.has(change)) askedIn.set(change, of); // asked again after it failed: still of that list
-      if (change.isLocal && effect.kind === 'create') put(base, { item: effect.item, since: 0, made: target });
+      if (effect.kind === 'create') {
+        if (!askedIn.has(target)) askedIn.set(target, of); // asked again after it failed: still of that list
+        if (change.isLocal && isShownIn(of, askedIn.get(target), effect.item)) put(base, { item: effect.item, since: 0, made: target });
+      }
       showIn(viewNow(), change);
       listed = undefined;
     },
@@ -549,7 +555,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
         noteForCreates(target, from, 'deleted');
         deleted(target);
       }
-      const answer: Answered<T> = { change, item, at: ++clock, from, askedOf: askedIn.get(change), isVoid, isReuse };
+      const answer: Answered<T> = { change, item, at: ++clock, from, askedOf: askedIn.get(target), isVoid, isReuse };
       for (const reading of readings) reading.push(answer);
       applyAnswer(base, answer, of);
       const back = awayOf(target);
