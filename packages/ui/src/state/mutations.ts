@@ -29,7 +29,7 @@
  */
 
 import type { DataProvider } from '@zodal/store';
-import { createLocalChanges, idNow, type Change, type Effect, type Target } from './local-changes.js';
+import { createLocalChanges, idNow, type Change, type Effect, type ReadList, type Target } from './local-changes.js';
 import type { CollectionState } from './store.js';
 
 export type MutationMode = 'pessimistic' | 'optimistic' | 'undoable';
@@ -115,10 +115,10 @@ export interface Mutations<T> {
   /**
    * Call it before reading the list again: gives the function that shows the answer. Like `overlay`, and
    * with what was stored after the reading began, which the answer may not have (a deleted item would be
-   * back). An item created meanwhile is added only where `belongs` says the list should have it. Call
-   * `end` when the reading is over, whatever came of it.
+   * back). A new item, stored meanwhile or not yet, is shown only in the `view` it was made in, and
+   * where `belongs` says the list should have it. Call `end` when the reading is over, whatever came of it.
    */
-  startRead(): { overlay: (items: T[], belongs: (item: T) => boolean) => T[]; end: () => void };
+  startRead(): { overlay: (items: T[], list: ReadList<T>) => T[]; end: () => void };
   /** `items`, a list just read, with every open mutation applied: show this in place of it. */
   overlay(items: readonly T[]): T[];
 }
