@@ -58,7 +58,10 @@ describe('secret fields of a collection', () => {
     expect(isHidden('auth', z.union([z.literal('oauth'), z.literal('none')]))).toBe(false);
     expect(isHidden('auth', z.array(z.enum(['oauth', 'none'])))).toBe(false);
     expect(isHidden('auth', z.union([z.enum(['none']), z.string()]))).toBe(true);
-    expect(isHidden('password', z.enum(['a', 'b']).transform((v) => `${v}!`))).toBe(true);
+    const looked = z.enum(['a', 'b']).transform((v) => `${v}!`);
+    for (const s of [looked, z.array(looked), z.set(looked), z.union([looked, z.literal('c')]), looked.or(z.enum(['c'])).nullable()]) {
+      expect(isHidden('password', s)).toBe(true);
+    }
     expect(isHidden('tokens', z.string())).toBe(true);
     expect(isHidden('pin', z.number())).toBe(true);
     expect(isHidden('pin', secret(z.boolean()))).toBe(true);
@@ -92,6 +95,15 @@ describe('secret fields of a collection', () => {
     later = z.string();
     const row = { id: '1', child: 'a', byName: { b: 'b' }, tree: ['c'] };
     expect(schema.parse(row)).toEqual(row);
+  });
+
+  it('asks a lazy schema once for what it is', () => {
+    let asked = 0;
+    const later = z.lazy(() => { asked++; return z.object({ a: z.string() }); });
+    const schema = z.object({ id: z.string(), child: later, others: z.array(later) });
+    defineCollection(schema);
+    expect(schema.parse({ id: '1', child: { a: 'a' }, others: [] }).child).toEqual({ a: 'a' });
+    expect(asked).toBe(1);
   });
 
   it('says nothing of how to show what is not shown', () => {

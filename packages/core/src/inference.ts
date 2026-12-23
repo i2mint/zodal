@@ -84,6 +84,16 @@ function transformsValue(schema: z.ZodType, depth = 0): boolean {
   return next ? transformsValue(next, depth + 1) : false;
 }
 
+/** Like {@link transformsValue}, or in an item of a list or an option of a union. */
+function transformsWithin(schema: z.ZodType, depth = 0): boolean {
+  if (transformsValue(schema)) return true;
+  const def = (schema as any)?._zod?.def;
+  if (!def || depth >= MAX_UNWRAP_DEPTH) return false;
+  const inner = peelZodWrapper(schema) ?? def.element ?? def.valueType;
+  const parts: z.ZodType[] = def.type === 'union' ? def.options : inner ? [inner] : [];
+  return parts.some((part) => transformsWithin(part, depth + 1));
+}
+
 /** Is this union member only `null` / `undefined` (through wrappers, never resolving a union)? */
 function isEmptyZodMember(schema: z.ZodType): boolean {
   let current: z.ZodType | undefined = schema;
@@ -794,9 +804,9 @@ const SECRET_DEFAULTS = {
 
 /** Can no value of this schema be a secret, whatever the field's name: a yes or no, one of a few known words, a count? */
 function holdsNoSecret(key: string, schema: z.ZodType): boolean {
-  if (transformsValue(schema)) return false; // Nothing says what comes out.
   const type = getZodBaseType(schema);
-  return type === 'boolean' || getVocabularyEntries(schema) !== null || (/^(number|int|bigint)$/.test(type) && COUNTED_TOKENS.test(key));
+  const isClosed = type === 'boolean' || getVocabularyEntries(schema) !== null || (/^(number|int|bigint)$/.test(type) && COUNTED_TOKENS.test(key));
+  return isClosed && !transformsWithin(schema); // Nothing says what comes out of a transform.
 }
 
 /**

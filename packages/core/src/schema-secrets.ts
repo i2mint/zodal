@@ -71,7 +71,8 @@ const MAX_LAZIES = 200;
 /**
  * May a value of this schema be, or be a list or record of, something marked secret: the schema itself, either
  * side of a pipe, an option of a union, an item? An object's own fields are not looked at. Unlike
- * {@link isMarkedSecret} it never throws: a `z.lazy` that cannot be resolved yet has no mark.
+ * {@link isMarkedSecret} it never throws: a `z.lazy` that cannot be resolved yet has no mark,
+ * nor has what lies past {@link MAX_LAZIES} of them.
  */
 export function mayBeMarkedSecret(schema: unknown): boolean {
   const seen = new Set<unknown>();
