@@ -1016,6 +1016,56 @@ describe('what the host took out of the list, or reads itself (#252)', () => {
     expect(h.state.items).toEqual([{ id: '1', name: 'other' }, { id: '3', name: 'edited' }, { id: '4', name: 'item 4' }]);
   });
 
+  it('a new row that was hidden is that row when the host puts it back with other fields', async () => {
+    const h = await setup({ mode: 'undoable' });
+    void h.state.createItem({ id: '9', name: 'new' });
+    const row = h.state.items[4];
+    h.state.replaceItems(h.state.items.slice(0, 4));
+    h.state.replaceItems([...h.state.items, { ...row, name: 'by the host' }]);
+    h.state.updateItem('9', { name: 'edited' }).catch(() => {});
+    h.undo(0);
+    await h.settle();
+    expect([h.ids, h.state.totalCount, h.sent]).toEqual([['1', '2', '3', '4'], 4, []]);
+  });
+
+  it('a row put back, and then changed by the host in another field, has the answer in the others', async () => {
+    const h = await setup();
+    const all = h.state.items;
+    h.state.replaceItems(all.filter((x: Row) => x.id !== '2'));
+    await h.state.updateItem('2', { name: 'edited' });
+    h.state.replaceItems(all);
+    h.state.replaceItems(h.state.items.map((x: Row) => (x.id === '2' ? { ...x, note: 'by the host' } : x)));
+    void h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items[1]).toEqual({ id: '2', name: 'edited', note: 'by the host' });
+  });
+
+  it('a row that is not in the list is left out of a total that counts it', async () => {
+    for (const give of [(s: any, all: Row[]) => { s().setItems(all); s().replaceItems([...all].reverse()); }, (s: any, all: Row[]) => s().replaceItems(all, all.length)]) {
+      const h = await setup({ mode: 'undoable' });
+      void h.state.createItem({ name: 'new' });
+      const all = h.state.items;
+      h.state.replaceItems(all.slice(0, 4));
+      h.undo(0);
+      give(() => h.state, all);
+      void h.state.updateItem('1', { name: 'other' });
+      expect([h.ids.sort(), h.state.totalCount]).toEqual([['1', '2', '3', '4'], 4]);
+    }
+  });
+
+  it('a hidden new row is counted once, also when the total was another since', async () => {
+    for (const isRefused of [false, true]) {
+      const h = await setup();
+      h.isRefused.create = isRefused;
+      h.state.createItem({ name: 'new' }).catch(() => {});
+      await h.inner.create({ id: '5', name: 'by another client' });
+      await h.state.fetchData();
+      expect(h.state.totalCount).toBe(6);
+      h.state.replaceItems(h.state.items.filter((x: Row) => x.id !== 'tmp1'));
+      await h.settle();
+      expect(h.state.totalCount).toBe(isRefused ? 5 : 6);
+    }
+  });
+
   it('a row the host holds from before it was put right is not taken for an edit of its own', async () => {
     const h = await setup();
     const all = h.state.items;

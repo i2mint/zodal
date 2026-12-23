@@ -135,11 +135,11 @@ export function createZustandStoreSlice<T>(
     getCollectionStore: () => store,
 
     setItems(items: T[], total?: number, source?: ItemsSource<T>) {
-      m?.given(items, false);
+      m?.given(items, false, total ?? items.length);
       set((s: CollectionState<T>) => store.actions.setItems(s, items, total, source));
     },
     replaceItems(items: T[], total?: number) {
-      m?.given(items, true);
+      m?.given(items, true, total);
       set((s: CollectionState<T>) => store.actions.replaceItems(s, items, total));
     },
     syncSelection(removedIds?: readonly string[]) {

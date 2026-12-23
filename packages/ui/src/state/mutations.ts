@@ -122,9 +122,9 @@ export interface Mutations<T> {
   /**
    * Call it when the host gives a list itself, before it is shown. `isSame`: it is the list it had, with rows hidden,
    * shown again or changed, so a copy of a row shown before is that row. Else it may be read anew. A list not given
-   * so is taken at the next mutation, as one read anew.
+   * so is taken at the next mutation, as one read anew. `total`: the `totalCount` that is shown with it, when it is set anew.
    */
-  given(items: T[], isSame: boolean): void;
+  given(items: T[], isSame: boolean, total?: number): void;
   /** `items`, a list just read, with every open mutation applied: show this in place of it. */
   overlay(items: readonly T[]): T[];
 }
@@ -576,8 +576,10 @@ export function createMutations<T extends Record<string, any>>(
 
     overlay: (items) => changes.overlay(items),
 
-    given(items, isSame) {
-      if (changes.sync(items, isSame)) recount();
+    given(items, isSame, total) {
+      const isRead = changes.sync(items, isSame, total !== undefined);
+      if (isRead || total !== undefined) recount();
+      lastTotal = total ?? lastTotal;
     },
     startRead() {
       const reading = changes.startRead();
@@ -585,7 +587,9 @@ export function createMutations<T extends Record<string, any>>(
       return {
         overlay: reading.overlay,
         end: () => {
-          if (reading.end(get().items)) recount();
+          if (!reading.end(get().items)) return;
+          recount();
+          lastTotal = get().totalCount;
         },
       };
     },

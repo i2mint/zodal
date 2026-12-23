@@ -66,10 +66,11 @@ export interface LocalChanges<T> {
   /**
    * Take `items` for the list now, when it is not the one these changes gave: the host changed it, or read it anew.
    * `isSameList`: it is the one it had, changed, so a copy of a row that was shown is that row; else a copy may be the
-   * item read anew, and is known only while a change of it is open. Says whether it may be read anew.
+   * item read anew, and is known only while a change of it is open. `isCounted`: the total that comes with it counts
+   * its rows. Says whether it may be read anew, or a list just read was taken with it.
    */
-  sync(items: T[], isSameList?: boolean): boolean;
-  /** How many rows the host put back in the list it had, since `shown`, that are not in it: deleted, or there already. */
+  sync(items: T[], isSameList?: boolean, isCounted?: boolean): boolean;
+  /** How many rows the host put in the list since `shown` that are not in it (deleted, or there already), and that no total counts. */
   dropped(): number;
   /** The list with the open changes in it, and where it has the rows of open creates. */
   current(): { items: T[]; made: ReadonlyMap<Target, number> };
@@ -445,7 +446,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
   const copied = (item: T, isSameList: boolean): Away<T> | undefined => {
     const back = awayById.get(idOf(item));
     if (!back || !(isSameList || (back.target && isOpen(back.target)))) return undefined;
-    return !back.row.made || isRowOf(item, back.row.made, back.row.item, back.shown) ? back : undefined;
+    return isSameList || !back.row.made || isRowOf(item, back.row.made, back.row.item, back.shown) ? back : undefined;
   };
   /** Whether an open delete hides what has this id. */
   const isHidden = (v: View<T>, id: string): boolean => {
@@ -470,7 +471,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
    * The row of a create that is not shown in the list, and the host puts in it: from another page, or one it kept.
    * `kept`: what the list has so far.
    */
-  const madeElsewhere = (item: T, ids: ReadonlySet<string>, v: View<T>, kept: ReadonlyMap<Place, Row<T>>): readonly [Place, Row<T>] | 'gone' | undefined => {
+  const madeElsewhere = (item: T, ids: ReadonlySet<string>, v: View<T>, kept: ReadonlyMap<Place, Row<T>>, isSameList: boolean): readonly [Place, Row<T>] | 'gone' | undefined => {
     const id = idOf(item);
     const settled = shownFor.get(item);
     if (settled && !isBeingMade(settled)) {
@@ -485,14 +486,16 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     if (change?.effect.kind !== 'create') return undefined;
     const { target, effect } = change;
     const shown = withEdits(target, effect.item);
-    if (settled !== target && !isRowOf(item, target, effect.item, shown)) return undefined;
+    if (settled !== target && !isSameList && !isRowOf(item, target, effect.item, shown)) return undefined;
     const waiting = base.waiting.get(target);
     if (waiting) return [waiting, base.rows.get(waiting)!];
     return [{}, { item: withoutOpen(item, shown, effect.item), since: 0, made: target }];
   };
   let notTaken = 0;
+  /** Those of them that a total counts. */
+  let countedAnyway = new Set<T>();
   /** The list `items`, which the host made from the one shown, without the open changes. */
-  const taken = (items: readonly T[], isSameList: boolean): List<T> => {
+  const taken = (items: readonly T[], isSameList: boolean, isCounted: boolean): List<T> => {
     const v = viewNow();
     const kept = new Map<Place, Row<T>>();
     const ids = new Set(items.map(idOf));
@@ -503,13 +506,18 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
       const id = idOf(item);
       const place = withId(v, id);
       const row = place && base.rows.get(place)!;
-      const back = row ? undefined : (putBack(item, ids, v, isSameList) ?? madeElsewhere(item, ids, v, kept));
+      const back = row ? undefined : (putBack(item, ids, v, isSameList) ?? madeElsewhere(item, ids, v, kept, isSameList));
       if (back === 'gone' || (back?.[1].made && isMade.has(id))) { // an item is made once
-        if (isSameList) notTaken += 1;
+        if (isCounted) countedAnyway.add(item);
+        else if (!countedAnyway.has(item)) notTaken += 1;
         continue;
       }
       if (row?.made || back?.[1].made) isMade.add(id);
-      if (row && !kept.has(place!)) kept.set(place!, held.get(place!) === item ? row : { ...row, item: withoutOpen(item, v.changed.get(place!) ?? row.item, row.item) });
+      if (row && !kept.has(place!)) {
+        // What it has of the item the host held is no edit either.
+        const edited = withoutOpen(item, v.changed.get(place!) ?? row.item, row.item);
+        kept.set(place!, { ...row, item: withoutOpen(edited, held.get(place!) ?? row.item, row.item) });
+      }
       else if (back && !kept.has(back[0])) kept.set(...back);
       else {
         kept.set({}, { item, since: row?.since ?? sinceOf.get(item) ?? now });
@@ -604,13 +612,15 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     const [now, had] = [shared(shown), shared(known)];
     return now[0] === had[0] ? now[1] >= had[1] : now[0] > had[0];
   };
-  const sync = (items: T[], isSameList = false): boolean => {
+  const sync = (items: T[], isSameList = false, isCounted = !isSameList): boolean => {
     const last = read;
     read = undefined;
     if (items === known) return false;
     notTaken = 0;
+    if (isCounted) countedAnyway = new Set();
+    const isRead = last !== undefined && isFromRead(items, last.shown);
     if (!isSameList) for (const [id, { target }] of awayById) if (!target || !isOpen(target)) awayById.delete(id);
-    if (last && isFromRead(items, last.shown)) {
+    if (last && isRead) {
       base = last.base;
       if (of === unread) unread.view = last.of.view;
       of = last.of;
@@ -620,11 +630,11 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
       stale();
     }
     if (items !== last?.shown) {
-      base = taken(items, isSameList);
+      base = taken(items, isSameList, isCounted);
       stale();
     }
     known = items;
-    return !isSameList;
+    return !isSameList || isRead;
   };
   /** A change is not open any more. */
   const close = (change: Change<T>): void => {
@@ -647,6 +657,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     shown(items) {
       known = items;
       notTaken = 0;
+      countedAnyway = new Set();
       held.clear();
     },
     newTarget: (id, like) => {
