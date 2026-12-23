@@ -3,7 +3,7 @@
  * own ids. Every item carries a `token` that the ids do not show, so a change that reaches another item
  * than the one it was asked of is seen, whatever the ids are.
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { z } from 'zod';
 import { defineCollection } from '@zodal/core';
 import type { DataProvider, GetListParams } from '@zodal/store';
@@ -313,8 +313,9 @@ async function play(seed: number, { assignsIds, reusesIds, givesIds, pageSize, i
   return { state, server, ticked, fails, isCounted };
 }
 
-const FIRST = Number(process.env.FIRST ?? 1);
-const RUNS = Number(process.env.RUNS ?? 100);
+const FIRST = Number(process.env.FIRST ?? 696000);
+const RUNS = Number(process.env.RUNS ?? 6000); // TEMPORARY
+vi.setConfig({ testTimeout: 900_000 });
 
 describe('random runs (#242, #236, #239)', () => {
   const cases: Options[] = [true, false].flatMap((assignsIds) => [true, false].map((givesIds) => ({ assignsIds, givesIds, pageSize: 100 })));
