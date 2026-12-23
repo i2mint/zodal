@@ -22,6 +22,7 @@
  * `at` into the record and leaves the other fields alone.
  */
 
+import { isContentRef } from '@zodal/core';
 import { isNotFound } from './not-found.js';
 import type { DataProvider, GetListParams, GetListResult, DataChangeEvent } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
@@ -307,6 +308,18 @@ export function createTieredProvider<T extends Record<string, any>>(
     await forget(selectEvictions(residents, maxItems));
   }
 
+  /**
+   * `items` as the hot tier can hold them: one that keeps content apart refuses a reference to content it
+   * does not have. Nothing is lost: content is asked of the cold tier.
+   */
+  function forHot(items: T[]): T[] {
+    const fields = hot.getCapabilities?.().contentFields ?? [];
+    return items.map((item) => {
+      const refs = fields.filter((field) => isContentRef(item[field]));
+      return refs.length ? (Object.fromEntries(Object.entries(item).filter(([key]) => !refs.includes(key))) as T) : item;
+    });
+  }
+
   let checkedIds = false;
   /**
    * Cache `items` (marking them used unless `touchThem` is false), then trim once to budget.
@@ -338,7 +351,7 @@ export function createTieredProvider<T extends Record<string, any>>(
           : ids.map(() => t);
       await touchAll(ids, at);
     }
-    await putMany(hot, unique, idOf);
+    await putMany(hot, forHot(unique), idOf);
     if (!checkedIds) {
       const id = ids[0]!;
       const copy = await cachedCopy(id);

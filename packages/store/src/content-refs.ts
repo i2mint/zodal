@@ -16,27 +16,29 @@ export const isRefTo = (ref: ContentRef, id: string, field: string): boolean =>
 
 export interface ContentToWriteOptions {
   /**
-   * Is `ref` what this provider gives for this field of this item? Default: it names both. For a provider
-   * whose references may name them in another way (a `toContentRef` option).
+   * Is `ref`, which does not name this field of this item, still what the provider gives for it? For a
+   * provider whose references may name them in another way (a `toContentRef` option): make the reference
+   * again and compare, `const own = await toContentRef(id, field); return isRefTo(ref, own.itemId, own.field)`.
    */
   isOwnRef?: (ref: ContentRef, id: string, field: string) => boolean | Promise<boolean>;
 }
 
 /**
  * The content fields to store out of those given in a write to item `id`: without those given as the
- * item's own reference. Rejects for any other reference, and for every reference when there is no `id`
- * (a new item has no content yet). Call it before anything is written; for a bulk write, for every item
+ * item's own reference, and without `undefined` values. Rejects for any other reference, and for every
+ * reference when there is no `id` (a new item has no content yet). Call it before anything is written; for a bulk write, for every item
  * before the first is written.
  */
 export async function contentToWrite(
   content: Record<string, unknown>,
   id?: string,
-  { isOwnRef = isRefTo }: ContentToWriteOptions = {},
+  { isOwnRef }: ContentToWriteOptions = {},
 ): Promise<Record<string, any>> {
   const out: Record<string, any> = {};
   for (const [field, value] of Object.entries(content)) {
+    if (value === undefined) continue;
     if (!isContentRef(value)) out[field] = value;
-    else if (id === undefined || !(await isOwnRef(value, id, field))) {
+    else if (id === undefined || !(isRefTo(value, id, field) || (await isOwnRef?.(value, id, field)))) {
       throw new TypeError(`Field '${field}' was given a reference to the content of item ${value.itemId}, not content. Read it with getContent('${value.itemId}', '${value.field}') first, or leave the field out.`);
     }
   }

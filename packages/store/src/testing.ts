@@ -786,35 +786,54 @@ export async function contentContract(options: ContentContractOptions): Promise<
   });
 
   // ---- A reference in a write ------------------------------------------------
-  // A provider may refuse a reference or leave it out, unless said otherwise: what counts is that no
-  // reference is stored as content, over the content it stands for.
+  // No reference is ever stored as content, over the content it stands for. `update` takes the item's own
+  // (a form writes it back) and leaves the content; `setContent` rejects one to other content. A write
+  // that is refused changes nothing. A store of content alone holds no records: what is said of them is
+  // not asked of it.
 
-  const written = (values: Record<string, unknown>) => ({ [field]: values[field] }) as Partial<ContractRow>;
-  /** Make a write that the provider may refuse. */
-  const attempt = async (write: () => Promise<unknown>) => {
+  const withRef = (ref: unknown) => ({ name: 'Renamed', [field]: ref }) as Partial<ContractRow>;
+  /** The record, or `undefined` when the provider holds none with this id. */
+  const recordOf = async (p: DataProvider<ContractRow>, id: string) => {
+    try {
+      return await p.getOne(id);
+    } catch (error) {
+      if (isNotFound(error)) return undefined;
+      throw error;
+    }
+  };
+  /** Make a write that the provider may refuse: did it? */
+  const isRefused = async (write: () => Promise<unknown>): Promise<boolean> => {
     try {
       await write();
+      return false;
     } catch {
-      /* refused: the content is checked next */
+      return true;
     }
+  };
+  /** Make a write to records `ids` that the provider may refuse. If it does, their names are as they were. */
+  const attempt = async (p: DataProvider<ContractRow>, ids: string[], write: () => Promise<unknown>, what: string) => {
+    const names = async () => Promise.all(ids.map(async (id) => (await recordOf(p, id))?.name));
+    const before = await names();
+    if (await isRefused(write)) equal(await names(), before, `names after a refused ${what} (refuse before anything is written)`);
   };
 
   add('an item read, changed and written back keeps its content', ['setContent', 'getContent'], async (p) => {
     await p.setContent!('1', field, enc('kept'));
-    await p.update('1', { ...(await p.getOne('1')), name: 'Renamed' });
+    const item = await recordOf(p, '1');
+    if (item) await p.update('1', { ...item, name: 'Renamed' });
     await bytesEqual(await p.getContent!('1', field), enc('kept'), 'getContent after the round trip');
   }, 'canUpdate');
 
   add('a reference to its own content, written back, leaves the content', ['setContent', 'getContent'], async (p) => {
     const own = await p.setContent!('1', field, enc('kept'));
-    await p.update('1', written({ [field]: own }));
+    if (await recordOf(p, '1')) await p.update('1', withRef(own));
     await bytesEqual(await p.getContent!('1', field), enc('kept'), 'getContent after update with its own reference');
   }, 'canUpdate');
 
   add('setContent with a reference leaves its own content and refuses other content', ['setContent', 'getContent'], async (p) => {
     const own = await p.setContent!('1', field, enc('one'));
     const other = await p.setContent!('2', field, enc('two'));
-    await attempt(() => p.setContent!('1', field, own));
+    await isRefused(() => p.setContent!('1', field, own)); // either way
     await bytesEqual(await p.getContent!('1', field), enc('one'), 'getContent after setContent with its own reference');
     await rejects(() => p.setContent!('1', field, other), 'setContent with a reference to the content of another item');
     await bytesEqual(await p.getContent!('1', field), enc('one'), 'getContent after setContent with a reference to other content');
@@ -823,7 +842,7 @@ export async function contentContract(options: ContentContractOptions): Promise<
   add('update with a reference to other content keeps the content', ['setContent', 'getContent'], async (p) => {
     await p.setContent!('1', field, enc('one'));
     const other = await p.setContent!('2', field, enc('two'));
-    await attempt(() => p.update('1', written({ [field]: other })));
+    await attempt(p, ['1'], () => p.update('1', withRef(other)), 'update');
     await bytesEqual(await p.getContent!('1', field), enc('one'), 'getContent of the item written to');
     await bytesEqual(await p.getContent!('2', field), enc('two'), 'getContent of the item referred to');
   }, 'canUpdate');
@@ -831,23 +850,30 @@ export async function contentContract(options: ContentContractOptions): Promise<
   add('updateMany with the reference of one item keeps the content of each', ['setContent', 'getContent'], async (p) => {
     const own = await p.setContent!('1', field, enc('one'));
     await p.setContent!('2', field, enc('two'));
-    await attempt(() => p.updateMany(['1', '2'], written({ [field]: own })));
+    await attempt(p, ['1', '2'], () => p.updateMany(['1', '2'], withRef(own)), 'updateMany');
     await bytesEqual(await p.getContent!('1', field), enc('one'), 'getContent of the item whose reference it is');
     await bytesEqual(await p.getContent!('2', field), enc('two'), 'getContent of the other item');
   }, 'canBulkUpdate');
 
   add('create does not store a reference as content', ['setContent', 'getContent'], async (p) => {
     const other = await p.setContent!('1', field, enc('one'));
-    await attempt(() => p.create({ id: 'new', name: 'New', status: 'draft', priority: 0, tags: [], [field]: other } as Partial<ContractRow>));
+    let id = 'new';
+    const refused = await isRefused(async () => {
+      const made = await p.create({ id, name: 'New', status: 'draft', priority: 0, tags: [], [field]: other } as Partial<ContractRow>);
+      id = String(made?.id ?? id); // a store may give ids itself
+    });
+    if (refused) {
+      equal((await p.getList({ filter: { field: 'name', operator: 'eq', value: 'New' } }).catch(() => ({ total: 0 }))).total, 0, 'items made by a refused create');
+    }
     let stored: unknown;
     try {
-      stored = await p.getContent!('new', field);
+      stored = await p.getContent!(id, field);
     } catch {
       return; // no such content
     }
     if (stored === undefined || stored === null) return;
     if (isContentRef(stored) || new TextDecoder().decode(await toBytes(stored)).includes('ContentRef')) {
-      fail(`getContent of an item created with a reference: the reference was stored as its content`);
+      fail('getContent of an item created with a reference: the reference was stored as its content');
     }
   }, 'canCreate');
 

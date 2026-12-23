@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { contentToWrite, createBifurcatedProvider, createInMemoryBlobProvider, createInMemoryProvider, isRefTo } from '../src/index.js';
+import { contentToWrite, createBifurcatedProvider, createInMemoryBlobProvider, createInMemoryProvider, createTieredProvider, isRefTo } from '../src/index.js';
 import { contentContract, ContractViolation, type ContractRow } from '../src/testing.js';
 import type { DataProvider } from '../src/index.js';
 
@@ -8,7 +8,9 @@ const ref = (itemId: string, field = 'body') => ({ _tag: 'ContentRef' as const, 
 describe('contentToWrite', () => {
   it('leaves out the own references of the item, and keeps everything else', async () => {
     const given = { body: ref('1'), cover: 'new', note: null, gone: undefined };
-    expect(await contentToWrite(given, '1')).toEqual({ cover: 'new', note: null, gone: undefined });
+    const kept = await contentToWrite(given, '1');
+    expect(kept).toEqual({ cover: 'new', note: null });
+    expect(Object.keys(kept)).toEqual(['cover', 'note']); // undefined is no content
   });
   it.each([
     ['another item', ref('2'), '1'],
@@ -21,6 +23,7 @@ describe('contentToWrite', () => {
     expect(isRefTo({ ...ref('1'), itemId: 1 as any }, '1', 'body')).toBe(true);
     const isOwnRef = async (r: { itemId: string }, id: string) => r.itemId === `docs/${id}`;
     expect(await contentToWrite({ body: ref('docs/1') }, '1', { isOwnRef })).toEqual({});
+    expect(await contentToWrite({ body: ref('1') }, '1', { isOwnRef })).toEqual({}); // the plain form too
     await expect(contentToWrite({ body: ref('docs/2') }, '1', { isOwnRef })).rejects.toThrow(TypeError);
   });
 });
@@ -35,6 +38,29 @@ const cases = await contentContract({ make: bifurcated });
 describe('bifurcated provider: content contract', () => {
   it('runs every content case', () => expect(cases.filter((c) => c.skip)).toEqual([]));
   for (const c of cases) (c.skip ? it.skip : it)(c.name, c.run);
+});
+
+describe('a store of content alone, which holds no records', async () => {
+  for (const c of await contentContract({ make: () => createInMemoryBlobProvider<ContractRow>([]) })) (c.skip ? it.skip : it)(c.name, c.run);
+});
+
+describe('a tiered cache whose hot tier keeps content apart', () => {
+  it('caches an item that the cold tier gives with references, and serves it offline', async () => {
+    const seed = [{ id: '1', name: 'One' }] as any[];
+    const cold = createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider(seed), contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] });
+    const hot = createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider<any>([]), contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] });
+    const errors: unknown[] = [];
+    let online = true;
+    const p = createTieredProvider<any>({
+      hot,
+      cold: { ...cold, getOne: async (id) => (online ? cold.getOne(id) : Promise.reject(new Error('fetch failed'))) },
+      onCacheError: (error) => errors.push(error),
+    });
+    await p.getOne('1');
+    online = false;
+    expect(await p.getOne('1')).toEqual({ id: '1', name: 'One', body: ref('1') });
+    expect(errors).toEqual([]);
+  });
 });
 
 describe('the content contract catches a provider that stores references', () => {
@@ -90,6 +116,30 @@ describe('the content contract catches a provider that stores references', () =>
       'updateMany with the reference of one item keeps the content of each',
       'create does not store a reference as content',
     ]);
+  });
+  /** The bifurcated provider, but one that writes the other fields before it refuses the reference. */
+  const hasty = (seed: ContractRow[]): DataProvider<ContractRow> => {
+    const p = bifurcated(seed);
+    const others = ({ body, ...rest }: any) => rest;
+    return {
+      ...p,
+      create: async (data) => (await p.create(others(data)), p.create({ ...data, id: 'again' })),
+      update: async (id, data) => (await p.update(id, others(data)), p.update(id, data)),
+      updateMany: async (ids, data) => (await p.updateMany(ids, others(data)), p.updateMany(ids, data)),
+    };
+  };
+  /** One that gives ids itself, and stores references. */
+  const numbering = (seed: ContractRow[]): DataProvider<ContractRow> => {
+    const p = careless(seed);
+    return { ...p, create: (data) => p.create({ ...data, id: 'srv0' }) };
+  };
+  it.each([
+    ['writes before it refuses', hasty, ['update with a reference to other content keeps the content', 'updateMany with the reference of one item keeps the content of each', 'create does not store a reference as content']],
+    ['gives ids itself', numbering, ['create does not store a reference as content']],
+  ] as const)('a provider that %s', async (_, make, expected) => {
+    const failed: string[] = [];
+    for (const c of await contentContract({ make })) if (!c.skip) await c.run().catch(() => failed.push(c.name));
+    expect(failed).toEqual(expect.arrayContaining([...expected]));
   });
   it('skips the cases of a write the provider refuses', async () => {
     const readOnly = await contentContract({

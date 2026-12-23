@@ -213,9 +213,8 @@ export function createBifurcatedProvider<T extends Record<string, any>>(
     return ref;
   }
 
-  /** Is `ref` what a read of this field of this item gives? */
+  /** Is `ref`, which names the content in the generator's own way, what a read of this field of this item gives? */
   async function isOwnRef(ref: ContentRef, id: string, field: string): Promise<boolean> {
-    if (isRefTo(ref, id, field)) return true;
     try {
       const given = await refTo(id, field);
       return isRefTo(ref, given.itemId, given.field);
