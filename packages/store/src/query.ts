@@ -16,7 +16,7 @@ import { compareValues, filterToFunction, matchesSearch } from '@zodal/core';
 export { compareValues, compareBinary, matchesSearch } from '@zodal/core';
 
 export interface ApplyQueryOptions {
-  /** Fields the `search` parameter looks in. Default: every string field. */
+  /** Fields the `search` parameter looks in. Default: those the call gives, else every string field without a secret name. */
   searchFields?: readonly string[];
   /** Fields never searched by default (ignored when `searchFields` is given). */
   excludeFromSearch?: Iterable<string>;
@@ -64,7 +64,7 @@ export function applyQuery<T extends Record<string, any>>(
       : undefined;
     const search = params.search;
     result = result.filter((item) =>
-      matchesSearch(item, search, options.searchFields, exclude),
+      matchesSearch(item, search, options.searchFields ?? params.searchFields, exclude),
     );
   }
 

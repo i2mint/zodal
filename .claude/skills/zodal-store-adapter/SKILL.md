@@ -180,7 +180,7 @@ import { applyQuery } from '@zodal/store';
 async getList(params) {
   const items = await fetchAllItems(); // your backend fetch
   return applyQuery(items, params, {
-    searchFields,                      // optional; default: every string field
+    searchFields,                      // optional; default: params.searchFields, else every string field without a secret name
     // excludeFromSearch: contentFields, // e.g. for a content provider
     // skip: { filter: true },           // steps your backend already did server-side
   });

@@ -71,10 +71,12 @@ const filters = toFilterConfig(projects);
 ## Quick Recipe: Data Provider
 
 ```typescript
-import { createInMemoryProvider } from '@zodal/store';
+import { createInMemoryProvider, withCollectionSearch } from '@zodal/store';
 
 // In-memory for prototyping
-const provider = createInMemoryProvider(data, { idField: 'id' });
+const provider = withCollectionSearch(createInMemoryProvider(data, { idField: 'id' }), projects);
+// withCollectionSearch: text search looks in the collection's searchable fields only (never a secret one).
+// Wrap the store itself, before withTrash or a cache.
 
 // Structured filters
 const { data, total } = await provider.getList({
