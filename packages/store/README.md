@@ -40,6 +40,7 @@ caps.serverSort;  // false (in-memory is client-side)
 - **DataProvider\<T\>** -- 7 required + 1 optional CRUD method + `getCapabilities()` + `subscribe?()`
 - **FilterExpression** -- structured, serializable filters with AND/OR/NOT composition
 - **createInMemoryProvider()** -- full-featured client-side adapter for prototyping/testing
+- **withCollectionSearch(provider, collection)** -- text search looks in the collection's searchable fields only. Without it, and without `searchFields`, it looks in every text field but those with a secret name (`apiKey`, `token`, `songKey`)
 - **wrapProvider()** -- apply encode/decode codecs to any DataProvider
 - **createTieredProvider()** -- a bounded local cache (hot tier, e.g. localStorage) over a remote source of truth (cold tier, e.g. HTTP or S3): fresh cached reads, write-through, LRU eviction past `maxItems`, recency kept in its own `residency` provider, offline reads answered from the cache, best-effort caching (a cache failure never fails a remote success), admission and eviction as policies
 - **createAuthAwareProvider()** -- the device's records while signed out, the account's store once signed in, with the device's new or changed records merged up on each sign-in (union by id, newer `updatedAt` wins, or union only for an append-only log); an optional per-account offline cache

@@ -13,8 +13,10 @@ import { trashOf } from './trash.js';
  * `provider`, whose text search looks in the searchable fields of `collection`. A provider that was given its own
  * `searchFields` keeps them, and one whose server searches decides by itself.
  *
- * Wrap the store itself, before anything else, and use the result everywhere: what "select all matching" acts
- * on is then what the list shows.
+ * Wrap a provider made of others (`createTieredProvider`, `createAuthAwareProvider`, `createBifurcatedProvider`), not
+ * one of its parts: each part searches for itself, a cache when the network is down. `withTrash` goes around it. Use the
+ * result everywhere: what "select all matching" acts on is then what the list shows. A collection with no searchable
+ * field finds nothing. Of a class instance, only its own properties are taken, as `withTrash` does.
  *
  * @example
  * ```ts
@@ -27,7 +29,7 @@ export function withCollectionSearch<T>(
 ): DataProvider<T> {
   if (trashOf(provider)) {
     // Its own operations (`purge` of what a query finds) would go on searching every field.
-    throw new TypeError('withCollectionSearch goes inside withTrash: withTrash(withCollectionSearch(store, collection))');
+    throw new TypeError('withCollectionSearch goes inside withTrash: withTrash(withCollectionSearch(provider, collection))');
   }
   return {
     ...provider,

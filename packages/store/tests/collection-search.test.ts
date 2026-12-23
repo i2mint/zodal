@@ -43,11 +43,18 @@ describe('text search does not find a row by a secret (#268)', () => {
       store(),
       withTrash(store()),
       createBifurcatedProvider<any>({ metadataProvider: store(), contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] }),
-      createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold: store() }),
     ]) {
       expect(await found(provider, 'zebra')).toEqual(['2']);
       expect((await resolveSelectionIds(provider as never, selection as never)).ids).toEqual(['2']);
     }
+    let isOffline = false;
+    const inner = createInMemoryProvider(rows);
+    const cold = { ...inner, getList: async (params: any) => { if (isOffline) throw new Error('offline'); return inner.getList(params); } };
+    const tiered = withCollectionSearch(createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold }), collection);
+    await tiered.getList({});
+    expect(await found(tiered, 'zebra')).toEqual(['2']);
+    isOffline = true;
+    expect(await found(tiered, 'zebra')).toEqual(['2']); // from the cache
     const songs = withTrash(store());
     await songs.moveToTrash(['1', '2']);
     expect(await songs.purge(selection as never)).toEqual(['2']);

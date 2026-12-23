@@ -76,7 +76,7 @@ import { createInMemoryProvider, withCollectionSearch } from '@zodal/store';
 // In-memory for prototyping
 const provider = withCollectionSearch(createInMemoryProvider(data, { idField: 'id' }), projects);
 // withCollectionSearch: text search looks in the collection's searchable fields only (never a secret one).
-// Wrap the store itself, before withTrash or a cache.
+// It goes around a tiered or an account provider (each part searches for itself), and inside withTrash.
 
 // Structured filters
 const { data, total } = await provider.getList({
