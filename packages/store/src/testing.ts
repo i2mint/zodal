@@ -27,6 +27,7 @@
  * or a plain script.
  */
 
+import { isContentRef } from '@zodal/core';
 import { isNotFound } from './not-found.js';
 import type { DataProvider } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
@@ -721,8 +722,10 @@ async function defaultToBytes(content: unknown): Promise<Uint8Array> {
  * The content contract as a list of independent cases: content written with
  * `setContent` reads back byte for byte, `headContent` reports it (and `null`
  * before any write), `init.mimeType` reaches the reference, `init.ifAbsent` keeps
- * the first write, and `getUrl` resolves a string or `null`. Cases for a method
- * the provider lacks are skipped with the reason.
+ * the first write, and `getUrl` resolves a string or `null`. A `ContentRef` in a
+ * write never replaces content: an item read and written back keeps it, and a
+ * reference to other content is not stored. Cases for a method the provider lacks,
+ * or a write its capabilities refuse, are skipped with the reason.
  */
 export async function contentContract(options: ContentContractOptions): Promise<ContractCase[]> {
   const field = options.field ?? 'body';
@@ -730,8 +733,9 @@ export async function contentContract(options: ContentContractOptions): Promise<
   const seedCopy = () => CONTRACT_SEED.map((r) => ({ ...r, tags: [...r.tags] }));
   const enc = (s: string) => new TextEncoder().encode(s);
   type Body = (p: DataProvider<ContractRow>) => Promise<void>;
-  const cases: { name: string; body: Body; needs: (keyof DataProvider<ContractRow>)[] }[] = [];
-  const add = (name: string, needs: (keyof DataProvider<ContractRow>)[], body: Body) => cases.push({ name, body, needs });
+  type Can = 'canCreate' | 'canUpdate' | 'canBulkUpdate';
+  const cases: { name: string; body: Body; needs: (keyof DataProvider<ContractRow>)[]; can?: Can }[] = [];
+  const add = (name: string, needs: (keyof DataProvider<ContractRow>)[], body: Body, can?: Can) => cases.push({ name, body, needs, can });
   const bytesEqual = async (actual: unknown, expected: Uint8Array, what: string) =>
     equal([...(await toBytes(actual))], [...expected], what);
 
@@ -781,15 +785,119 @@ export async function contentContract(options: ContentContractOptions): Promise<
     if (url !== null && typeof url !== 'string') fail(`getUrl: expected a string or null, got ${show(url)}`);
   });
 
+  // ---- A reference in a write ------------------------------------------------
+  // No reference is ever stored as content, over the content it stands for. `update` takes the item's own
+  // (a form writes it back) and leaves the content; `setContent` rejects one to other content. A write
+  // that is refused changes nothing. A store of content alone holds no records: what is said of them is
+  // not asked of it.
+
+  /** The other fields of the write were stored. Not asked of a store that gives no names. */
+  const renamed = async (p: DataProvider<ContractRow>, before: ContractRow, what: string) => {
+    if (before.name !== undefined) equal((await p.getOne('1')).name, 'Renamed', `name after ${what}`);
+  };
+  const withRef = (ref: unknown) => ({ name: 'Renamed', [field]: ref }) as Partial<ContractRow>;
+  /** The record, or `undefined` when the provider holds none with this id. */
+  const recordOf = async (p: DataProvider<ContractRow>, id: string) => {
+    try {
+      return await p.getOne(id);
+    } catch (error) {
+      if (isNotFound(error)) return undefined;
+      throw error;
+    }
+  };
+  /** Make a write that the provider may refuse: did it? */
+  const isRefused = async (write: () => Promise<unknown>): Promise<boolean> => {
+    try {
+      await write();
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  /** Make a write to records `ids` that the provider may refuse. If it does, their names are as they were. */
+  const attempt = async (p: DataProvider<ContractRow>, ids: string[], write: () => Promise<unknown>, what: string) => {
+    const names = async () => Promise.all(ids.map(async (id) => (await recordOf(p, id))?.name));
+    const before = await names();
+    if (await isRefused(write)) equal(await names(), before, `names after a refused ${what} (refuse before anything is written)`);
+  };
+
+  add('an item read, changed and written back keeps its content', ['setContent', 'getContent'], async (p) => {
+    await p.setContent!('1', field, enc('kept'));
+    const item = await recordOf(p, '1');
+    if (item) {
+      await p.update('1', { ...item, name: 'Renamed' });
+      await renamed(p, item, 'the round trip');
+    }
+    await bytesEqual(await p.getContent!('1', field), enc('kept'), 'getContent after the round trip');
+  }, 'canUpdate');
+
+  add('a reference to its own content, written back, leaves the content', ['setContent', 'getContent'], async (p) => {
+    const own = await p.setContent!('1', field, enc('kept'));
+    const item = await recordOf(p, '1');
+    if (item) {
+      await p.update('1', withRef(own));
+      await renamed(p, item, 'update with its own reference');
+    }
+    await bytesEqual(await p.getContent!('1', field), enc('kept'), 'getContent after update with its own reference');
+  }, 'canUpdate');
+
+  add('setContent with a reference leaves its own content and refuses other content', ['setContent', 'getContent'], async (p) => {
+    const own = await p.setContent!('1', field, enc('one'));
+    const other = await p.setContent!('2', field, enc('two'));
+    await isRefused(() => p.setContent!('1', field, own)); // either way
+    await bytesEqual(await p.getContent!('1', field), enc('one'), 'getContent after setContent with its own reference');
+    await rejects(() => p.setContent!('1', field, other), 'setContent with a reference to the content of another item');
+    await bytesEqual(await p.getContent!('1', field), enc('one'), 'getContent after setContent with a reference to other content');
+  });
+
+  add('update with a reference to other content keeps the content', ['setContent', 'getContent'], async (p) => {
+    await p.setContent!('1', field, enc('one'));
+    const other = await p.setContent!('2', field, enc('two'));
+    await attempt(p, ['1'], () => p.update('1', withRef(other)), 'update');
+    await bytesEqual(await p.getContent!('1', field), enc('one'), 'getContent of the item written to');
+    await bytesEqual(await p.getContent!('2', field), enc('two'), 'getContent of the item referred to');
+  }, 'canUpdate');
+
+  add('updateMany with the reference of one item keeps the content of each', ['setContent', 'getContent'], async (p) => {
+    const own = await p.setContent!('1', field, enc('one'));
+    await p.setContent!('2', field, enc('two'));
+    await attempt(p, ['1', '2'], () => p.updateMany(['1', '2'], withRef(own)), 'updateMany');
+    await bytesEqual(await p.getContent!('1', field), enc('one'), 'getContent of the item whose reference it is');
+    await bytesEqual(await p.getContent!('2', field), enc('two'), 'getContent of the other item');
+  }, 'canBulkUpdate');
+
+  add('create does not store a reference as content', ['setContent', 'getContent'], async (p) => {
+    const other = await p.setContent!('1', field, enc('one'));
+    let id = 'new';
+    const refused = await isRefused(async () => {
+      const made = await p.create({ id, name: 'New', status: 'draft', priority: 0, tags: [], [field]: other } as Partial<ContractRow>);
+      id = String(made?.id ?? id); // a store may give ids itself
+    });
+    if (refused) {
+      equal((await p.getList({ filter: { field: 'name', operator: 'eq', value: 'New' } }).catch(() => ({ total: 0 }))).total, 0, 'items made by a refused create');
+    }
+    let stored: unknown;
+    try {
+      stored = await p.getContent!(id, field);
+    } catch {
+      return; // no such content
+    }
+    if (stored === undefined || stored === null) return;
+    if (isContentRef(stored) || new TextDecoder().decode(await toBytes(stored)).includes('ContentRef')) {
+      fail('getContent of an item created with a reference: the reference was stored as its content');
+    }
+  }, 'canCreate');
+
   const probe = await options.make(seedCopy());
-  const ifAbsent = (probe.getCapabilities?.() ?? DEFAULT_CAPABILITIES).contentIfAbsent;
+  const probeCaps = probe.getCapabilities?.() ?? DEFAULT_CAPABILITIES;
+  const ifAbsent = probeCaps.contentIfAbsent;
   const has = new Set((Object.keys(probe) as (keyof DataProvider<ContractRow>)[]).filter((m) => typeof (probe as any)[m] === 'function'));
   // Methods may live on a prototype.
   for (const m of ['setContent', 'getContent', 'getUrl', 'headContent'] as const) if (typeof (probe as any)[m] === 'function') has.add(m);
   await options.dispose?.(probe);
 
   warnUnknownSkips(options.skip, cases);
-  return cases.map(({ name, body, needs }) => {
+  return cases.map(({ name, body, needs, can }) => {
     const missing = needs.filter((m) => !has.has(m));
     const skip =
       options.skip?.[name] ??
@@ -797,7 +905,9 @@ export async function contentContract(options: ContentContractOptions): Promise<
         ? `provider has no ${missing.join(', ')}`
         : name.startsWith('ifAbsent') && !ifAbsent
           ? 'provider does not declare contentIfAbsent (it may predate ContentWriteInit)'
-          : undefined);
+          : can && !probeCaps[can]
+            ? `provider declares ${can}: false`
+            : undefined);
     const out: ContractCase = {
       name,
       run: async () => {

@@ -97,6 +97,10 @@ export type { HistoryEntry, HistoryReason, FieldHistoryStore, CreateFieldHistory
 export { createBifurcatedProvider, splitFields } from './bifurcated-provider.js';
 export type { BifurcatedProviderOptions } from './bifurcated-provider.js';
 
+// Content references in a write: the item's own is "unchanged", any other is refused
+export { contentToWrite, isRefTo } from './content-refs.js';
+export type { ContentToWriteOptions } from './content-refs.js';
+
 // Soft delete with a Trash (zodal#156)
 export { withTrash, trashOf, TRASH_FIELD, TRASH_VIEW_ID } from './trash.js';
 export type { WithTrashOptions, TrashProvider, WithTrashOf } from './trash.js';

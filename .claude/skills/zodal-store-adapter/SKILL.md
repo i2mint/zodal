@@ -100,6 +100,8 @@ memory. `getUrl` is also the seam that survives a storage migration: the same ca
 `/api/app/clips/x.mp4` today and `https://bucket.s3.../x.mp4` after the bytes move, so
 consuming code never changes.
 
+**A reference in a write is not content.** `getOne` gives a `ContentRef` where the content was, so an item that is read, changed in a form and written back carries references. An adapter that stores whatever it is given then replaces the content by the JSON of its own reference, without an error. Pass the content fields of every write (`create`, `update`, `updateMany`, `setContent`) through `contentToWrite(content, id)` of `@zodal/store` (0.3 on) before anything is written: the item's own reference is left out ("unchanged"), any other rejects. For `create`, give no `id`; for `updateMany`, ask it for every item before writing the first. Run `contentContract` of `@zodal/store/testing`, which checks this.
+
 **`toContentRef` may be async.** Pre-signing is a round-trip, so any adapter accepting a
 `toContentRef` option must type it as `(itemId, field) => ContentRef | Promise<ContentRef>`
 and `await` it — including inside `getList`, where refs for a page of items should be built

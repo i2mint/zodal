@@ -15,6 +15,9 @@ import { trashOf, type WithTrashOf } from './trash.js';
  * The codec transforms items between the provider's storage format (TStored)
  * and the application format (TApp).
  *
+ * A codec that changes a content field must pass a `ContentRef` through as it is, both ways: encoded, an
+ * item's own reference is no longer seen as "unchanged" and is stored over the content.
+ *
  * @example
  * ```typescript
  * // Provider stores dates as ISO strings, app uses Date objects
