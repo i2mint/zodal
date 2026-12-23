@@ -296,6 +296,11 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
       else await remote.update(id, whole);
     };
     const failed: MergeFailure[] = [];
+    /** `error`, which stops the merge at this record. */
+    const stop = (error: unknown, id: string): unknown => {
+      if (typeof error === 'object' && error !== null) stoppedAt.set(error, { result, failed: [...failed, { id, error, isRefused: false }] });
+      return error;
+    };
     const todo: { item: T; id: string }[] = [];
     for (const item of records) {
       const id = String(keyOf(item));
@@ -329,12 +334,9 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
         } catch (error) {
           const isRefused = !isDevice && isRefusal(error);
           if (!isDevice) {
-            if (isAboutTheAccount(error)) {
-              if (typeof error === 'object' && error !== null) stoppedAt.set(error, id);
-              throw error;
-            }
+            if (isAboutTheAccount(error)) throw stop(error, id);
             if (!isRefused && !answers) {
-              await remote.getList({ pagination: { page: 1, pageSize: 1 } }).catch(() => { throw error; });
+              await remote.getList({ pagination: { page: 1, pageSize: 1 } }).catch(() => { throw stop(error, id); });
               answers = true;
             }
           }
@@ -360,8 +362,8 @@ const statusOf = (error: unknown): number | undefined => {
   const status = (error as { status?: unknown } | null)?.status;
   return typeof status === 'number' ? status : undefined;
 };
-/** The record at which an error stopped a merge. Beside the error, which is the account's own. */
-const stoppedAt = new WeakMap<object, string>();
+/** What a merge had done when an error stopped it, at the last of the `failed`. Beside the error, which is the account's own. */
+const stoppedAt = new WeakMap<object, Pick<MergeIncomplete, 'result' | 'failed'>>();
 /** Whether an error is about the account as a whole (signed out, too slow, too many requests), whatever the record. */
 const isAboutTheAccount = (error: unknown): boolean => [401, 408, 429].includes(statusOf(error) ?? 0);
 /** Whether the account said no to this record: sending it again as it is would not help. */
@@ -480,20 +482,19 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
     const lastFailure = (item: T) => failedAt.get(stateId(target.key, idOf(item))) ?? 0;
     const dirty = mine.filter((item) => merged.get(idOf(item)) !== stampOf(item)).sort((a, b) => lastFailure(a) - lastFailure(b));
     if (dirty.length === 0) return undefined;
-    let incomplete: MergeIncomplete | undefined;
+    let failure: unknown;
     try {
       await merge(dirty, target.provider, local);
     } catch (error) {
-      if (!isMergeIncomplete(error)) {
-        // It may be about this record after all: it goes last the next time, so that it does not keep the others out.
-        const stopped = typeof error === 'object' && error !== null ? stoppedAt.get(error) : undefined;
-        if (stopped !== undefined) failedAt.set(stateId(target.key, stopped), ++failures);
-        throw error;
-      }
-      incomplete = error;
+      failure = error;
+      if (!isMergeIncomplete(error) && !(typeof error === 'object' && error !== null && stoppedAt.has(error))) throw error;
     }
+    const incomplete = isMergeIncomplete(failure) ? failure : undefined;
+    const stopped = incomplete ?? stoppedAt.get(failure as object);
+    // Those that failed go last the next time. One that stopped the merge may be the cause itself: it does not keep the others out.
+    for (const { id } of stopped?.failed ?? []) failedAt.set(stateId(target.key, id), ++failures);
     // Only what it says was merged: a merge of one's own may know the records under other ids, or have stopped before some.
-    const done = incomplete && new Set([...incomplete.result.written, ...incomplete.result.kept].map(String));
+    const done = stopped && new Set([...stopped.result.written, ...stopped.result.kept].map(String));
     for (const item of dirty) {
       if (done && !done.has(idOf(item))) continue;
       const record: MergeStateRecord = {
@@ -508,8 +509,8 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
         await mergeState.create(record);
       }
     }
+    if (stopped && !incomplete) throw failure;
     if (!incomplete) return undefined;
-    for (const { id } of incomplete.failed) failedAt.set(stateId(target.key, id), ++failures);
     const refused = new Set(incomplete.failed.filter((failure) => failure.isRefused).map(({ id }) => id));
     // One it does not name at all was not refused.
     return { incomplete, isRefused: dirty.every((item) => done!.has(idOf(item)) || refused.has(idOf(item))) };

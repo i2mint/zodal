@@ -585,6 +585,28 @@ describe('what a merge leaves out is merged later, and nothing else is taken for
     }
   });
 
+  it('what was merged before the account stopped the merge is not merged again, nor brought back once deleted there', async () => {
+    const failures: [string, unknown][] = [['a 401', refusal(401)], ['down', refusal()]];
+    for (const [name, failure] of failures) {
+      const base = createInMemoryProvider<any>([]);
+      let isDown = false;
+      let reads = 0;
+      const { account } = signIn(createInMemoryProvider<any>(['bad', 'c', 'd'].map((id) => p(id, id))), {
+        ...base,
+        getList: async (params) => { if (isDown) { isDown = false; throw failure; } return base.getList(params); },
+        getOne: async (id) => { reads += 1; return base.getOne(id); },
+        upsert: async (x: any) => { if (x.id === 'bad') { isDown = failure !== failures[0]![1]; throw failure; } return base.upsert!(x); },
+      });
+      for (let i = 0; i < 2; i++) await account.getList({}).catch(() => {});
+      expect(await ids(base), name).toEqual(['c', 'd']);
+      await base.delete('c');
+      reads = 0;
+      await account.getList({}).catch(() => {});
+      expect(await ids(base), name).toEqual(['d']);
+      expect(reads, name).toBe(1); // the bad one only
+    }
+  });
+
   it('a failure that may pass is tried again after a wait that grows, not on every operation', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: 0 });
     const base = createInMemoryProvider<any>([]);
