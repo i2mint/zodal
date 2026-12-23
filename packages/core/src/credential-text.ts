@@ -35,6 +35,8 @@ const NEXT_URL = /,\s*(?=[a-z][a-z\d+.-]*:\/\/)/i;
 /** The same, with what is between them. */
 const SEPARATED_URLS = new RegExp(`(${NEXT_URL.source})`, 'i');
 const SIGNATURE_NAME = /(?:^sig|signature)$/i;
+/** How many tokens, not which (`?max_tokens=4096`). */
+const COUNT_NAME = /tokens$/i;
 
 export interface CredentialsInOptions {
   /** Does this name a secret? */
@@ -60,8 +62,8 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
   for (const url of text.split(NEXT_URL)) {
     if (looked++ >= MAX_FOUND) break;
     // As a URL class reads it, which escapes the text by its own rules, and as it is written.
-    const parsed = url.includes('@') && /^\s*[a-z][a-z\d+.-]*:/i.test(url) ? parseUrl(url) : undefined;
-    if ((parsed?.password || parsed?.username) && (isSecret || !isPort(decoded(parsed.password)))) {
+    const parsed = parsedLogin(url, isSecret);
+    if (parsed) {
       addUser(parsed.username, parsed.password);
       if (isSecret && parsed.href !== text) found.add(parsed.href);
     }
@@ -69,9 +71,7 @@ export function findCredentials(text: string, { isSecretName, isSecret }: Creden
     if (!start) continue;
     const rest = url.slice(start[0].length);
     for (const { user, password } of userInfos(rest, isSecret)) addUser(user, password);
-    for (const part of rest.split(/[?#&;]/).slice(1)) {
-      const value = credentialOf(part, { namesSecret, isSecret });
-      if (value === undefined) continue;
+    for (const { value } of queryCredentials(rest, { namesSecret, isSecret })) {
       if (looked++ >= MAX_FOUND) break;
       add(value);
     }
@@ -110,21 +110,53 @@ const isPort = (password: string): boolean => /^\d{1,5}\s/.test(password);
 const secretNameRule = (isSecretName: (name: string) => boolean) => (name: string): boolean =>
   name.length <= MAX_NAME && (isSecretName(name) || SIGNATURE_NAME.test(name));
 
-/** The value of `name=value` in the query of a URL, when it is a credential. */
-function credentialOf(part: string, { namesSecret, isSecret }: { namesSecret: (name: string) => boolean; isSecret: boolean }): string | undefined {
-  const at = part.indexOf('=');
-  if (at <= 0) return undefined;
-  const [name, value] = [decoded(part.slice(0, at)), part.slice(at + 1)];
-  // `?key=name` may be a column, or a path; `?key=AIza5...` is a key.
-  const isWord = FLAG_VALUE.test(value) || (!isSecret && value.length < SHORT_VALUE) || (!isSecret && /^key$/i.test(name) && WORD_VALUE.test(value) && value.length < TOKEN_LENGTH);
-  return (namesSecret(name) && !isWord) || (isSecret && value.length >= TOKEN_LENGTH) ? value : undefined;
+interface CredentialRule {
+  namesSecret: (name: string) => boolean;
+  isSecret: boolean;
+}
+
+/**
+ * The credentials among the `name=value` pairs of what follows `scheme://`, and where each starts in it. A `;` or a `?`
+ * parts two pairs, or is a character of the value: such a value is given in both readings, the longer one last.
+ */
+function* queryCredentials(rest: string, rule: CredentialRule): Generator<{ value: string; from: number }> {
+  const query = rest.search(/[?#]/);
+  /** The end of the pair in a query: the next `&` or `#`, looked for once for all that stands before it. */
+  let end = 0;
+  let from = 0;
+  for (const [n, part] of rest.split(/([?#&;])/).entries()) {
+    const at = n >= 2 && n % 2 === 0 ? part.indexOf('=') : -1;
+    if (at > 0) {
+      const start = from + at + 1;
+      const name = decoded(part.slice(0, at));
+      const short = part.slice(at + 1);
+      if (isCredential(name, short, rule)) yield { value: short, from: start };
+      if (!isPlainValue(name, short) && (rule.isSecret || rule.namesSecret(name))) {
+        if (end < start) end = start + rest.slice(start).split(/[&#]/, 1)[0]!.length;
+        // SQL Server quotes a value in braces.
+        const long = query >= 0 && query < from ? rest.slice(start, end) : (/^\{(?:[^}]|\}\})*\}/.exec(rest.slice(start))?.[0] ?? short);
+        if (long.length > short.length && isCredential(name, long, rule)) yield { value: long, from: start };
+      }
+    }
+    from += part.length;
+  }
+}
+
+/** A flag, or the name of a column or a file: `?key=name` may be one, `?key=AIza5...` is a key. */
+const isPlainValue = (name: string, value: string): boolean =>
+  FLAG_VALUE.test(value) || (/^key$/i.test(name) && WORD_VALUE.test(value) && value.length < TOKEN_LENGTH);
+
+function isCredential(name: string, value: string, { namesSecret, isSecret }: CredentialRule): boolean {
+  if (isSecret && value.length >= TOKEN_LENGTH) return true;
+  if (!namesSecret(name) || FLAG_VALUE.test(value)) return false;
+  return isSecret || !(value.length < SHORT_VALUE || isPlainValue(name, value) || (COUNT_NAME.test(name) && /^\d+$/.test(value)));
 }
 
 /**
  * `text`, which nothing says is secret, with each credential that {@link findCredentials} finds in it replaced by
  * `marker` where it stands: the host, the user name and the rest stay readable, also when the password is a
- * word of them. Replaced whole when a credential cannot be placed, or when it is not clear where the host is
- * (`me:pass@host/@scope/package`).
+ * word of them. Replaced whole when one cannot be placed (`https:me:pass@host`), when one that is no word stands
+ * elsewhere too, or when it is not clear where the host is (`me:pass@host/@scope/package`).
  */
 export function hideCredentials(text: string, { isSecretName, marker }: { isSecretName: (name: string) => boolean; marker: string }): string {
   const found = findCredentials(text, { isSecretName, isSecret: false }).filter((v) => decoded(v) !== marker);
@@ -132,46 +164,41 @@ export function hideCredentials(text: string, { isSecretName, marker }: { isSecr
   const namesSecret = secretNameRule(isSecretName);
   /** Where a credential stands, from and up to; they may overlap (`;password=p@ss` after a port). */
   const spans: [number, number][] = [];
-  const texts: string[] = [];
   let offset = 0;
   for (const [i, url] of text.split(SEPARATED_URLS).entries()) {
-    const start = i % 2 ? undefined : URL_START.exec(url)?.[0];
+    const start = URL_START.exec(url)?.[0];
+    const rest = start === undefined ? '' : url.slice(start.length);
+    const logins = userInfos(rest, false).filter(({ user, password }) => password || isToken(user));
+    const parsed = i % 2 ? undefined : parsedLogin(url, false);
+    const isPlaced = (part: 'user' | 'password', value: string): boolean => logins.some((login) => decoded(login[part]) === decoded(value));
+    if (parsed && ((parsed.password && !isPlaced('password', parsed.password)) || (isToken(parsed.username) && !isPlaced('user', parsed.username)))) return marker;
     if (start !== undefined) {
       const at = offset + start.length;
-      const rest = url.slice(start.length);
-      const logins = userInfos(rest, false).filter(({ user, password }) => password || isToken(user));
       if (new Set(logins.map(({ end }) => end)).size > 1) return marker;
-      for (const { user, password, end } of logins) {
-        const span: [number, number] = [isToken(user) ? at : at + user.length + 1, at + end];
-        spans.push(span);
-        texts.push(user, password);
+      for (const { user, end } of logins) {
+        spans.push([isToken(user) ? at : at + user.length + 1, at + end]);
       }
-      let from = at;
-      for (const [n, part] of rest.split(/([?#&;])/).entries()) {
-        const value = n >= 2 && n % 2 === 0 ? credentialOf(part, { namesSecret, isSecret: false }) : undefined;
-        if (value !== undefined) {
-          spans.push([from + part.length - value.length, from + part.length]);
-          texts.push(value);
-        }
-        from += part.length;
-      }
+      for (const { value, from } of queryCredentials(rest, { namesSecret, isSecret: false })) spans.push([at + from, at + from + value.length]);
     }
     offset += url.length;
   }
-  const placed = new Set(texts.flatMap((written) => [decoded(written), decoded(written.replaceAll('+', ' '))]));
-  if (!found.every((v) => placed.has(decoded(v)))) return marker;
   let hidden = '';
   let done = 0;
   for (const [from, to] of spans.sort((a, b) => a[0] - b[0] || a[1] - b[1])) {
     if (from >= done) hidden += text.slice(done, from) + marker;
     done = Math.max(done, to);
   }
-  return hidden + text.slice(done);
+  hidden += text.slice(done);
+  // Again elsewhere (`?backup=`)? A word may well be the host's or the user's.
+  return found.some((v) => v.length >= SHORT_VALUE && !WORD_VALUE.test(v) && hidden.includes(v)) ? marker : hidden;
 }
 
-function parseUrl(text: string): URL | undefined {
+/** A URL that has a login as a URL class reads it: also one without `//`, or with more slashes. */
+function parsedLogin(text: string, isSecret: boolean): URL | undefined {
+  if (!text.includes('@') || !/^\s*[a-z][a-z\d+.-]*:/i.test(text)) return undefined;
   try {
-    return new URL(text);
+    const url = new URL(text);
+    return (url.password || url.username) && (isSecret || !isPort(decoded(url.password))) ? url : undefined;
   } catch {
     return undefined; // no URL, several hosts, or a runtime without the class
   }

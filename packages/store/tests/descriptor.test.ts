@@ -717,6 +717,13 @@ describe('displays of a URL with a password that nothing marks (#254)', () => {
     expect(splitOptions(descriptor, { endpoint: 'https://host/x' }).secretPaths).toEqual([['token']]);
   });
 
+  it('one object used twice has two paths, also when it leads to itself', () => {
+    const mirror: Record<string, unknown> = { url: 'https://me:hunter2pw@host/x' };
+    mirror.self = mirror;
+    const { secretPaths } = splitOptions(descriptor, { endpoint: 'https://a/x', mirrors: [mirror, mirror] } as never);
+    expect(secretPaths).toEqual([['token'], ['mirrors', 0, 'url'], ['mirrors', 1, 'url']]);
+  });
+
   it('a live option, which the app gives in code, is not among the secrets', () => {
     const live = withOptions('live', z.object({ client: z.custom<unknown>() }));
     const { live: paths, secretPaths, data } = splitOptions(live, { client: 'https://me:hunter2pw@host/x' });

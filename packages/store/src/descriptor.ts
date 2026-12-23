@@ -271,8 +271,11 @@ export function splitOptions<O extends Record<string, unknown>>(
 ): { data: Partial<O>; secretPaths: SecretPath[]; live: SecretPath[] } {
   const live = liveOptionPaths(descriptor);
   const marked = secretOptionPaths(descriptor, options);
-  let data: unknown = redact(options, marked, inspectSecrets(descriptor.options).publicPaths);
-  const secretPaths = [...marked, ...credentialPaths(options, data).filter((path) => ![...marked, ...live].some((known) => isWithin(path, known)))];
+  const { publicPaths } = inspectSecrets(descriptor.options);
+  let data: unknown = redact(options, marked, publicPaths);
+  const isKnown = (path: SecretPath): boolean =>
+    [...marked, ...live].some((known) => isWithin(path, known)) || publicPaths.some((p) => p.length === path.length && isWithin(path, p));
+  const secretPaths = [...marked, ...credentialPaths(options, data).filter((path) => !isKnown(path))];
   for (const path of live) data = replaceAt(data, path, undefined);
   data = dropUndefined(data);
   return { data: data as Partial<O>, secretPaths, live };
@@ -282,11 +285,14 @@ const isWithin = (path: SecretPath, known: SecretPath): boolean =>
   known.length <= path.length && known.every((k, i) => k === '*' || String(k) === String(path[i]));
 
 /** Where a text with a credential in it (a URL with a password) was changed in `shown`, the redacted copy of `value`. */
-function credentialPaths(value: unknown, shown: unknown, path: SecretPath = []): SecretPath[] {
+function credentialPaths(value: unknown, shown: unknown, path: SecretPath = [], above: readonly object[] = []): SecretPath[] {
   if (typeof value === 'string') return value !== shown && !unmarkedSecrets(value).next().done ? [path] : [];
-  if (!value || typeof value !== 'object' || !shown || typeof shown !== 'object') return [];
+  if (!value || typeof value !== 'object' || !shown || above.includes(value)) return [];
+  // An object that is in the options twice is shown once, and hidden whole the second time.
+  const parts = typeof shown === 'object' ? shown : redact(value, []);
+  if (typeof parts !== 'object') return []; // no plain data
   const isList = Array.isArray(value);
-  return Object.entries(shown).flatMap(([k, v]) => credentialPaths((value as Record<string, unknown>)[k], v, [...path, isList ? Number(k) : k]));
+  return Object.entries(parts).flatMap(([k, v]) => credentialPaths((value as Record<string, unknown>)[k], v, [...path, isList ? Number(k) : k], [...above, value]));
 }
 
 function dropUndefined(value: unknown): unknown {
