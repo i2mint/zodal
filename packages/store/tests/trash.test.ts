@@ -347,6 +347,39 @@ describe('withTrash: what is deleted for good (#243)', () => {
     expect(ids((await purged.base.getList({})).data)).toEqual(['s2', 's3', 's4']);
   });
 
+  it('an item restored elsewhere is not purged from a list that still shows its mark (#251)', async () => {
+    const OLD = '2020-01-01T00:00:00.000Z';
+    /** Lists as they were when `s1`, `s2` and `s3` were in the Trash; `s1` was restored since, `s3` restored and trashed again. */
+    const lagging = async () => {
+      const base = createInMemoryProvider<Song>(seed());
+      const before = createInMemoryProvider<Song>(seed());
+      await before.updateMany(['s1', 's2', 's3'], { deletedAt: OLD } as Partial<Song>);
+      await base.updateMany(['s2'], { deletedAt: OLD } as Partial<Song>);
+      await base.updateMany(['s3'], { deletedAt: new Date().toISOString() } as Partial<Song>);
+      const read: string[] = [];
+      const songs = withTrash<Song>({ ...base, getList: before.getList, getOne: (id) => (read.push(id), base.getOne(id)) }, { retentionDays: 30 });
+      return { base, songs, read, left: async () => ids((await base.getList({})).data) };
+    };
+    const emptied = await lagging();
+    expect(await emptied.songs.emptyTrash()).toBe(2);
+    expect(await emptied.left()).toEqual(['s1', 's4']);
+    expect(emptied.read.sort()).toEqual(['s1', 's2', 's3']); // the live one the list shows as live is not read
+
+    const purged = await lagging();
+    expect(await purged.songs.purge({ kind: 'query', query: {} })).toEqual(['s2', 's3']);
+    expect(await purged.left()).toEqual(['s1', 's4']);
+
+    const expired = await lagging();
+    expect(await expired.songs.purgeExpired()).toBe(1);
+    expect(await expired.left()).toEqual(['s1', 's3', 's4']);
+
+    // One that cannot be read is not taken for trashed: nothing goes.
+    const down = await lagging();
+    const songs = withTrash<Song>({ ...down.songs.trashed, getOne: async (id) => { if (id === 's2') throw new Error('503'); return down.base.getOne(id); } }, { retentionDays: 30 });
+    for (const call of [() => songs.emptyTrash(), () => songs.purgeExpired(), () => songs.purge({ kind: 'query', query: {} })]) await expect(call()).rejects.toThrow('503');
+    expect(await down.left()).toEqual(['s1', 's2', 's3', 's4']);
+  });
+
   it('a store that lists its rows without the mark can be emptied', async () => {
     const base = createInMemoryProvider<Song>(seed());
     const songs = withTrash<Song>({
