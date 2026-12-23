@@ -253,7 +253,7 @@ export function createZustandStoreSlice<T>(
           };
           set((s: CollectionState<T>) => {
             // Unsettled mutations stay visible over the fresh list, and so do those stored since it was asked for.
-            const shown = thisReading ? (thisReading.overlay(data as any[], belongs) as T[]) : data;
+            const shown = thisReading ? (thisReading.overlay(data as any[], { belongs, view: nameOf([ran, request.pagination]) }) as T[]) : data;
             // Record what the provider answered, and which rows it sent (not the local overlays).
             let next = store.actions.setItems(s, shown, total + (shown.length - data.length), { query: ran, rows: data, total });
             next = store.actions.setLoading(next, false);
@@ -274,4 +274,20 @@ export function createZustandStoreSlice<T>(
     } : {}),
   };
   };
+}
+
+/** The same text for the same request, whatever the order of its fields; none when it cannot be written down. */
+function nameOf(request: unknown): string | undefined {
+  const plain = (value: unknown): unknown => {
+    if (typeof value === 'bigint') return { bigint: String(value) };
+    if (typeof value !== 'object' || value === null || value instanceof Date) return value;
+    if (value instanceof Set || value instanceof Map) return { [value instanceof Set ? 'set' : 'map']: [...value].map(plain) };
+    if (Array.isArray(value)) return value.map(plain);
+    return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, v]) => [key, plain(v)]));
+  };
+  try {
+    return JSON.stringify(plain(request));
+  } catch {
+    return undefined; // a value that holds itself
+  }
 }

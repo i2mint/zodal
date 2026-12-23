@@ -156,6 +156,7 @@ export type {
   MutationCallOptions,
   Mutations,
 } from './state/mutations.js';
+export type { ReadList } from './state/local-changes.js';
 export type { BoundCollectionActions, ZustandCollectionState } from './state/zustand.js';
 
 // State slices

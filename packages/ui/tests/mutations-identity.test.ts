@@ -695,12 +695,41 @@ describe('what the host and the server do meanwhile', () => {
     it('may change what it is given of a list just read', () => {
       const h = direct();
       const reading = h.m.startRead();
-      h.items = reading.overlay(rows('1', '2'), () => true).map((x) => ({ ...x, name: x.name.toUpperCase() }));
+      h.items = reading.overlay(rows('1', '2'), { belongs: () => true }).map((x) => ({ ...x, name: x.name.toUpperCase() }));
       reading.end();
       void h.m.update('1', { name: 'edited' });
       expect(h.items).toEqual([{ id: '1', name: 'edited' }, { id: '2', name: 'ITEM 2' }]);
       h.undo();
       expect(h.items[0].name).toBe('ITEM 1');
+    });
+
+    it('need not name its views: what is made in a list stays in it when it is stored', async () => {
+      let state: any = { items: [], totalCount: 0, pending: {} };
+      const m = createMutations<any>(createInMemoryProvider<Row>(rows('1', '2')), () => state, (fn) => { state = { ...state, ...fn(state) }; }, { mode: 'pessimistic' });
+      const reading = m.startRead();
+      state = { ...state, items: reading.overlay(rows('1', '2'), { belongs: () => false }) };
+      reading.end();
+      await m.create(rows('9')[0]!);
+      expect(state.items.map((x: Row) => x.id)).toEqual(['1', '2', '9']);
+    });
+
+    it('may have something made before its first list is read: it stays when that arrives', async () => {
+      let state: any = { items: [], totalCount: 0, pending: {} };
+      let answer = () => {};
+      const held = new Promise<void>((resolve) => { answer = resolve; });
+      const provider = createInMemoryProvider<Row>(rows('1', '2'));
+      const { create } = provider;
+      provider.create = async (data) => { await held; return create(data); };
+      const m = createMutations<any>(provider, () => state, (fn) => { state = { ...state, ...fn(state) }; }, { mode: 'optimistic' });
+      const reading = m.startRead();
+      const made = m.create(rows('9')[0]!);
+      state = { ...state, items: reading.overlay(rows('1', '2'), { belongs: () => false, view: 'page 1' }) };
+      reading.end();
+      const ids = () => state.items.map((x: Row) => x.id);
+      expect(ids()).toEqual(['1', '2', '9']);
+      answer();
+      await made;
+      expect(ids()).toEqual(['1', '2', '9']);
     });
 
     it('may leave a list it read unused', () => {
