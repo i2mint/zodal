@@ -28,13 +28,13 @@ export function withCollectionSearch<T>(
   provider: DataProvider<T>,
   collection: { getSearchableFields(): string[] },
 ): DataProvider<T> {
-  if ((provider as Partial<TrashProvider<T>>).purge) {
+  const trash = trashOf(provider);
+  if (trash && (provider as Partial<TrashProvider<T>>).purge) {
     // The operations of `withTrash` itself (`purge` of what a query finds) would go on searching every field.
     throw new TypeError('withCollectionSearch goes inside withTrash: withTrash(withCollectionSearch(provider, collection))');
   }
   const searching = (from: DataProvider<T>): DataProvider<T>['getList'] => (params) =>
     from.getList(params?.search && !params.searchFields ? { ...params, searchFields: collection.getSearchableFields() } : params);
-  const trash = trashOf(provider);
   return {
     ...provider,
     getList: searching(provider),

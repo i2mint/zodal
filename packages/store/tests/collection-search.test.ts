@@ -61,6 +61,11 @@ describe('text search does not find a row by a secret (#268)', () => {
     expect(() => withCollectionSearch(songs, collection)).toThrow(/inside withTrash/);
   });
 
+  it('takes a provider whose own `purge` is not that of a Trash', async () => {
+    const cached = { ...createInMemoryProvider(rows), purge: () => {} };
+    expect(await found(withCollectionSearch(cached, collection), 'kudu')).toEqual([]);
+  });
+
   it('around a bifurcated, an account and a tiered provider, also of a server with a Trash', async () => {
     const memory = () => createInMemoryProvider<any>(rows);
     const bifurcated = createBifurcatedProvider<any>({ metadataProvider: memory(), contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] });
