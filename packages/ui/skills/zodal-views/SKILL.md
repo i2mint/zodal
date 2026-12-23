@@ -31,6 +31,8 @@ Do not write your own saved-view record, selection map, select-all logic or soft
 | A smart playlist ("the 25 most played jazz tracks") | `membership: { rule, limit: 25 }` and `ordering: { kind: 'sort', keys }`; extras and exceptions in `pinned` / `excluded`; `resolveMembership`, `resolveView` | `@zodal/core` |
 | Delete (Move to Trash), Restore, Delete permanently, Empty Trash | `withTrash(provider)`: `moveToTrash`, `restore`, `purge`, `emptyTrash`, `trashed`; declare it with `affordances: { trash: true }` (`resolveTrashAffordance`); draw it with `TrashView` | `@zodal/store`, `@zodal/core`, `@zodal/ui-shadcn` |
 | Switch between views (chips, menu, sidebar) | `ViewSwitcher` (`pickPresentation`: chips up to `CHIPS_MAX` = 5, a menu up to `MENU_MAX` = 15, a list beyond 15 or whenever views nest) | `@zodal/ui-shadcn` |
+| A stored view asks for a mode the collection does not offer | draw `offeredView(collection, draft.presentation.mode)`; the stored mode stays as it is | `@zodal/ui` |
+| A saved view rests on one that is gone | `unreadable[id].missingBase` names it: show what the view holds itself, ask, then `makeWhole(id)` | `@zodal/ui` |
 | A view names a field the schema no longer has | `missingFieldClauses(view, fields)`: show them, never drop them (a dropped clause widens a view) | `@zodal/core` |
 | Combine two views or mappings | not yet: zodal-dials `combine` (i2mint/zodal-dials#52). Until it ships, `applyViewOverlay(A, viewOverlay(defaultViewShape(collection), B))` layers B over A part by part: B's filter replaces A's, it does not narrow it. To intersect two filters, build one membership with `rule.filter: { and: [filterA, filterB] }` | `@zodal/core`, `@zodal/ui` |
 

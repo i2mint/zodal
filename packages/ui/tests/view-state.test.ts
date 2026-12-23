@@ -166,3 +166,49 @@ describe('createViewStateStore', () => {
     expect(view.get().viewMode).toBe('grid');
   });
 });
+
+describe('a stored view mode the collection does not offer (#244)', () => {
+  const stored = { id: 'k', viewMode: 'calendar', sorting: [], globalFilter: '', columnFilters: [], collapsedGroups: [], savedViews: [] };
+
+  it('shows the default, and stays in the record until the person picks another', async () => {
+    const p = memory({ k: stored });
+    const view = createViewStateStore(grouped(), p, { key: 'k' });
+    await view.hydrate();
+    expect(view.get().viewMode).toBe('list');
+    view.set({ globalFilter: 'x' });
+    await flush();
+    expect(p.rows.get('k')).toMatchObject({ viewMode: 'calendar', globalFilter: 'x' });
+    expect(view.get().viewMode).toBe('list');
+    view.set({ viewMode: 'grid' });
+    await flush();
+    expect(p.rows.get('k')).toMatchObject({ viewMode: 'grid' });
+  });
+
+  it('a mode picked before the record was read replaces it', async () => {
+    const p = memory({ k: stored });
+    const view = createViewStateStore(grouped(), p, { key: 'k' });
+    view.set({ viewMode: 'grid' });
+    await view.hydrate();
+    await flush();
+    expect(p.rows.get('k')).toMatchObject({ viewMode: 'grid' });
+  });
+
+  it('a saved view made meanwhile holds what was shown', async () => {
+    const p = memory({ k: stored });
+    const view = createViewStateStore(grouped(), p, { key: 'k' });
+    await view.hydrate();
+    expect(view.saveView('Mine').viewMode).toBe('list');
+    await flush();
+    expect(p.rows.get('k')).toMatchObject({ viewMode: 'list', activeSavedView: 'mine' });
+  });
+
+  it('a saved view in such a mode keeps it when it is applied', async () => {
+    const p = memory({ k: { ...stored, viewMode: 'grid', savedViews: [{ ...stored, id: 'cal', name: 'Cal' }] } });
+    const view = createViewStateStore(grouped(), p, { key: 'k' });
+    await view.hydrate();
+    view.applySavedView('cal');
+    await flush();
+    expect(view.get().viewMode).toBe('list');
+    expect(p.rows.get('k')).toMatchObject({ viewMode: 'calendar', activeSavedView: 'cal', savedViews: [{ viewMode: 'calendar' }] });
+  });
+});

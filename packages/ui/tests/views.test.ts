@@ -1993,3 +1993,337 @@ describe('saved-view store: edge cases (#221)', () => {
     for (let seed = 1; seed <= SEEDS; seed++) await play(seed, how);
   });
 });
+
+describe('a base that changes, or goes, elsewhere (#233, #234, #238)', () => {
+  const genre = (value: string) => ({ rule: { filter: { field: 'genre', operator: 'eq' as const, value } } });
+  const over = (value: string) => ({ values: { 'membership.rule.filter': genre(value).rule.filter }, unset: [] });
+  const team = { id: 'team', name: 'Team', scope: 'shared', version: 1, overlay: over('jazz') } as unknown as StoredView;
+  const mine = { id: 'mine', name: 'Mine', scope: 'personal', version: 1, base: 'team', overlay: over('rock') } as unknown as StoredView;
+  /** A filter from a version of zodal that is newer than this one. */
+  const newer = { field: 'genre', operator: 'soundsLike', value: 'x' };
+  const open = async (records: StoredView[], id = 'mine') => {
+    const p = memory(records);
+    const invalid: string[] = [];
+    const views = createViewStore(songs, plain(p), { onInvalid: (_raw, e) => invalid.push((e as Error).message) });
+    await views.hydrate();
+    if (id) views.select(id);
+    /** What someone else's app shows of it. */
+    const elsewhere = async (view = 'mine') => { const other = createViewStore(songs, plain(p), { onInvalid: () => {} }); await other.hydrate(); return other.get().views.find((v) => v.id === view); };
+    return { p, views, elsewhere, invalid };
+  };
+
+  describe('save (#234)', () => {
+    it('keeps a part set to what the base held when it was read', async () => {
+      const { p, views, elsewhere } = await open([team, mine]);
+      await p.update('team', { overlay: over('pop') as never, version: 2 });
+      views.edit({ membership: genre('jazz') });
+      const saved = await views.save();
+      expect(saved.membership).toEqual(genre('jazz'));
+      expect(views.get().modified).toBe(false);
+      await views.refresh();
+      expect(views.get().draft.membership).toEqual(genre('jazz'));
+      expect((await elsewhere())!.membership).toEqual(genre('jazz'));
+    });
+
+    it('leaves what was not changed to the base, and what still equals it', async () => {
+      const { p, views, elsewhere } = await open([team, { ...mine, overlay: { values: {}, unset: [] } }]);
+      await p.update('team', { overlay: over('pop') as never, version: 2 });
+      views.edit({ ordering: byPlays });
+      await views.save();
+      expect(Object.keys((await p.getOne('mine')).overlay.values)).toEqual(['ordering']);
+      expect((await elsewhere())!.membership).toEqual(genre('pop'));
+      await views.refresh();
+      views.edit({ membership: genre('rock') });
+      await views.save();
+      views.edit({ membership: genre('pop') });
+      await views.save();
+      expect(Object.keys((await p.getOne('mine')).overlay.values)).toEqual(['ordering']);
+    });
+
+    it('a filter cleared where the base held none, which it does now', async () => {
+      const { p, views, elsewhere } = await open([{ ...team, overlay: { values: {}, unset: [] } }, mine]);
+      await p.update('team', { overlay: over('pop') as never, version: 2 });
+      views.edit((draft) => ({ ...draft, membership: {} }));
+      await views.save();
+      expect((await elsewhere())!.membership).toEqual({});
+    });
+
+    it('while the base is being saved here, and over a base of the base', async () => {
+      const top = { ...team, id: 'top', name: 'Top' };
+      const { p, views, elsewhere } = await open([top, { ...team, base: 'top', overlay: { values: {}, unset: [] } } as StoredView, mine], 'top');
+      const { update } = p;
+      let go = () => {};
+      const held = new Promise<void>((resolve) => { go = resolve; });
+      p.update = (async (id: string, patch: never) => { if (id === 'top') await held; return update(id, patch); }) as never;
+      views.edit({ membership: genre('pop') });
+      const first = views.save();
+      views.select('mine');
+      views.edit({ membership: genre('jazz') });
+      const second = views.save();
+      go();
+      await Promise.all([first, second]);
+      expect((await elsewhere('top'))!.membership).toEqual(genre('pop'));
+      expect((await elsewhere())!.membership).toEqual(genre('jazz'));
+    });
+
+    it('a part that was not changed follows a base that is still being saved here', async () => {
+      const { p, views, elsewhere } = await open([team, { ...mine, overlay: { values: {}, unset: [] } } as StoredView], 'team');
+      views.edit({ membership: genre('pop') });
+      const first = views.save();
+      views.select('mine');
+      views.edit({ ordering: byPlays });
+      await Promise.all([first, views.save()]);
+      expect(Object.keys((await p.getOne('mine')).overlay.values)).toEqual(['ordering']);
+      expect((await elsewhere())!.membership).toEqual(genre('pop'));
+    });
+
+    it('waiting for the base does not undo what someone else saved meanwhile', async () => {
+      const { p, views, elsewhere } = await open([{ ...team, base: undefined } as StoredView, mine], 'team');
+      const { update } = p;
+      let go = () => {};
+      const held = new Promise<void>((resolve) => { go = resolve; });
+      p.update = (async (id: string, patch: never) => { if (id === 'team') await held; return update(id, patch); }) as never;
+      views.edit({ presentation: { density: 'compact' } });
+      const first = views.save();
+      views.select('mine');
+      views.edit({ ordering: byPlays });
+      const second = views.save();
+      await update('mine', { overlay: over('blues') as never, version: 2 });
+      await views.refresh();
+      go();
+      await Promise.all([first, second]);
+      expect(await elsewhere()).toMatchObject({ membership: genre('blues'), ordering: byPlays });
+    });
+
+    it('over a base that is gone, itself or below, stores all that is shown', async () => {
+      for (const chain of [[{ ...mine, overlay: { values: {}, unset: [] } }], [{ ...mine, id: 'between' }, { ...mine, base: 'between', overlay: { values: {}, unset: [] } }]] as StoredView[][]) {
+        const { p, views, elsewhere } = await open([team, ...chain]);
+        const shown = views.get().draft.membership;
+        await p.delete('team');
+        views.edit({ ordering: byPlays });
+        expect(await views.save()).toMatchObject({ membership: shown, ordering: byPlays });
+        expect(await elsewhere()).toMatchObject({ membership: shown, ordering: byPlays });
+        await views.refresh();
+        expect(views.get().unreadable.mine).toBeUndefined();
+      }
+    });
+
+    it('a part set back while the save that changed it runs is stored as set back', async () => {
+      const { views, elsewhere } = await open([{ ...mine, base: null, overlay: over('jazz') } as unknown as StoredView]);
+      views.edit({ membership: genre('pop') });
+      const first = views.save();
+      views.edit({ membership: genre('jazz') });
+      views.edit({ ordering: byPlays });
+      await Promise.all([first, views.save()]);
+      expect(await elsewhere()).toMatchObject({ membership: genre('jazz'), ordering: byPlays });
+      expect(views.get()).toMatchObject({ modified: false, draft: { membership: genre('jazz') } });
+    });
+
+    it('a base that goes, and is known to be gone, while the save waits its turn, or reads it', async () => {
+      for (const when of ['waits', 'reads']) {
+        const { p, views, elsewhere } = await open([team, { ...mine, overlay: { values: {}, unset: [] } } as StoredView]);
+        const { update, getOne } = p;
+        let go = () => {};
+        const held = new Promise<void>((resolve) => { go = resolve; });
+        let isHeld = true;
+        if (when === 'waits') p.update = (async (id: string, patch: never) => { if (isHeld) await held; return update(id, patch); }) as never;
+        else p.getOne = (async (id: string) => { if (id === 'team' && isHeld) { isHeld = false; await held; } return getOne(id); }) as never;
+        const renamed = when === 'waits' ? views.rename('mine', 'My own') : undefined;
+        views.edit({ ordering: byPlays });
+        const saved = views.save();
+        await new Promise((r) => setTimeout(r, 0));
+        await p.delete('team');
+        await views.refresh();
+        isHeld = false;
+        go();
+        await Promise.all([renamed, saved]);
+        expect(await elsewhere(), when).toMatchObject({ membership: genre('jazz'), ordering: byPlays });
+      }
+    });
+
+    it('a filter cleared where the base now holds one this version cannot read stays cleared', async () => {
+      const { p, views } = await open([{ ...team, overlay: { values: {}, unset: [] } }, mine]);
+      await p.update('team', { overlay: { values: { 'membership.rule.filter': newer }, unset: [] } as never, version: 2 });
+      views.edit((draft) => ({ ...draft, membership: {} }));
+      await views.save();
+      await views.refresh();
+      expect(views.get().unreadable.mine).toBeUndefined();
+      expect(views.get().draft.membership).toEqual({});
+    });
+
+    it('a base that cannot be read stops only a save that depends on it', async () => {
+      const { p, views } = await open([team, mine]);
+      const { getOne } = p;
+      p.getOne = (async (id: string) => { if (id === 'team') throw new Error('forbidden'); return getOne(id); }) as never;
+      views.edit({ ordering: byPlays });
+      expect((await views.save()).ordering).toEqual(byPlays);
+      views.edit({ membership: genre('jazz') });
+      await expect(views.save()).rejects.toThrow('forbidden');
+      expect(views.get()).toMatchObject({ modified: true, draft: { membership: genre('jazz') } });
+    });
+
+    it('two saves of one view are written in the order they were asked, and a base that is gone holds nothing', async () => {
+      const { p, views } = await open([team, mine]);
+      await p.delete('team');
+      views.edit({ membership: genre('jazz') });
+      const first = views.save();
+      views.edit({ membership: genre('blues') });
+      await Promise.all([first, views.save()]);
+      expect((await p.getOne('mine')).overlay.values).toEqual(over('blues').values);
+      views.edit({ membership: genre('jazz') });
+      await views.save();
+      expect((await p.getOne('mine')).overlay.values).toEqual(over('jazz').values);
+    });
+
+    it('a base that cannot be read refuses the save, and keeps the changes', async () => {
+      const { p, views } = await open([team, mine]);
+      const { getOne } = p;
+      p.getOne = (async (id: string) => { if (id === 'team') throw new Error('offline'); return getOne(id); }) as never;
+      views.edit({ membership: genre('jazz') });
+      await expect(views.save()).rejects.toThrow('offline');
+      expect([views.get().modified, views.get().draft.membership]).toEqual([true, genre('jazz')]);
+    });
+  });
+
+  describe('saveAs (#238)', () => {
+    /** `saveAs('Copy')` of `mine`, with an ordering not saved, while `mine` is deleted elsewhere. */
+    const copyWhileDeleted = async (meanwhile: (views: Awaited<ReturnType<typeof open>>['views']) => void = () => {}, change: Parameters<Awaited<ReturnType<typeof open>>['views']['edit']>[0] = { ordering: byPlays }, before: typeof meanwhile = () => {}) => {
+      const { p, views, elsewhere } = await open([{ ...mine, base: null }]);
+      const { create } = p;
+      let go = () => {};
+      const held = new Promise<void>((resolve) => { go = resolve; });
+      p.create = (async (item: never) => { await held; return create(item); }) as never;
+      views.edit(change);
+      const copy = views.saveAs('Copy');
+      before(views);
+      await p.delete('mine');
+      await views.refresh();
+      expect(views.get().activeId).toBe(ALL_VIEW_ID);
+      meanwhile(views);
+      go();
+      return { made: await copy, views, elsewhere };
+    };
+
+    it('shows the new view as it was saved when its origin was deleted meanwhile', async () => {
+      const { views, elsewhere } = await copyWhileDeleted();
+      expect(views.get()).toMatchObject({ activeId: 'copy', modified: false });
+      expect(views.get().draft).toMatchObject({ membership: genre('rock'), ordering: byPlays });
+      expect((await elsewhere('copy'))!.membership).toEqual(genre('rock'));
+    });
+
+    it('also when what was changed is what "All" shows', async () => {
+      const { views } = await copyWhileDeleted(undefined, { presentation: { mode: 'table' } as never });
+      expect(views.get()).toMatchObject({ activeId: 'copy', modified: false });
+      expect(views.get().draft.membership).toEqual(genre('rock'));
+    });
+
+    it('also when something was changed before the deletion: only that is unsaved', async () => {
+      const { views } = await copyWhileDeleted(undefined, undefined, (v) => v.edit({ presentation: { density: 'compact' } }));
+      expect(views.get()).toMatchObject({ activeId: 'copy', modified: true, draft: { membership: genre('rock'), ordering: byPlays, presentation: { density: 'compact' } } });
+      await views.save();
+      expect(views.get().draft.membership).toEqual(genre('rock'));
+    });
+
+    it('also when a part was cleared, or set back, before the deletion', async () => {
+      const cleared = await copyWhileDeleted(undefined, undefined, (v) => v.edit((draft) => ({ ...draft, membership: {} })));
+      expect(cleared.views.get()).toMatchObject({ activeId: 'copy', modified: true, draft: { ordering: byPlays } });
+      expect(cleared.views.get().draft.membership).toEqual({});
+      const reverted = await copyWhileDeleted(undefined, undefined, (v) => v.revert());
+      expect(reverted.views.get()).toMatchObject({ activeId: 'copy', modified: true, draft: { membership: genre('rock') } });
+      expect(reverted.views.get().draft.ordering).not.toEqual(byPlays);
+      expect((await cleared.elsewhere('copy'))!.membership).toEqual(genre('rock'));
+    });
+
+    it('also when its origin is there again by then', async () => {
+      const { p, views } = await open([{ ...mine, base: null }]);
+      const { create } = p;
+      let go = () => {};
+      const held = new Promise<void>((resolve) => { go = resolve; });
+      p.create = (async (item: never) => { await held; return create(item); }) as never;
+      const copy = views.saveAs('Copy');
+      await p.delete('mine');
+      await views.refresh();
+      await create({ ...mine, base: null } as never);
+      await views.refresh();
+      go();
+      await copy;
+      expect(views.get()).toMatchObject({ activeId: 'copy', modified: false, draft: { membership: genre('rock') } });
+    });
+
+    it('what the person changed after the deletion stays theirs, unsaved', async () => {
+      const { views } = await copyWhileDeleted((v) => v.edit({ membership: genre('blues') }));
+      expect(views.get()).toMatchObject({ activeId: 'copy', modified: true });
+      expect(views.get().draft.membership).toEqual(genre('blues'));
+    });
+  });
+
+  describe('makeWhole (#233)', () => {
+    const tweak = { ...mine, overlay: { values: { ordering: byPlays }, unset: [] } } as unknown as StoredView;
+
+    it('stores the view over the default one, with what it holds itself', async () => {
+      const { p, views, elsewhere } = await open([tweak], '');
+      expect(views.get().unreadable.mine).toMatchObject({ showable: false, missingBase: 'team' });
+      expect(() => views.select('mine')).toThrow();
+      expect(await views.makeWhole('mine')).toMatchObject({ id: 'mine', name: 'Mine', membership: {}, ordering: byPlays });
+      expect(views.get().unreadable.mine).toBeUndefined();
+      views.select('mine');
+      expect((await p.getOne('mine')).base ?? null).toBe(null);
+      expect((await elsewhere())!.ordering).toEqual(byPlays);
+    });
+
+    it('takes along what the views between hold, and leaves those as they are', async () => {
+      const between = { ...mine, id: 'between', name: 'Between' } as StoredView;
+      const { p, views } = await open([between, { ...tweak, base: 'between' }], '');
+      expect(views.get().unreadable.mine).toMatchObject({ missingBase: 'team' });
+      expect(await views.makeWhole('mine')).toMatchObject({ membership: genre('rock'), ordering: byPlays });
+      expect((await p.getOne('between')).base).toBe('team');
+    });
+
+    it('leaves a view whose base is there, or is there again', async () => {
+      const { p, views } = await open([tweak], '');
+      await p.create(team);
+      expect((await views.makeWhole('mine')).membership).toEqual(genre('jazz'));
+      expect(await p.getOne('mine')).toMatchObject({ base: 'team', version: 1 });
+    });
+
+    it('keeps what the view itself holds in a form only a newer version reads, and can be asked again', async () => {
+      const between = { ...mine, id: 'between', name: 'Between' } as StoredView;
+      const own = { ...mine, base: 'between', overlay: { values: { 'membership.rule.filter': newer, ordering: byPlays }, unset: [] } } as never;
+      const { p, views } = await open([between, own], '');
+      for (let i = 0; i < 2; i++) {
+        await views.makeWhole('mine');
+        expect(await p.getOne('mine')).toMatchObject({ base: null, version: 2, overlay: { values: { 'membership.rule.filter': newer, ordering: byPlays } } });
+      }
+      expect(views.get().unreadable.mine).toMatchObject({ showable: false });
+    });
+
+    it('is refused when the base is made again, in a form only a newer version reads, while it waits its turn', async () => {
+      const { p, views } = await open([tweak], '');
+      const { update } = p;
+      let go = () => {};
+      const held = new Promise<void>((resolve) => { go = resolve; });
+      p.update = (async (id: string, patch: never) => { await held; return update(id, patch); }) as never;
+      const renamed = views.rename('mine', 'My own');
+      const whole = views.makeWhole('mine').catch((e: Error) => e.message);
+      await new Promise((r) => setTimeout(r, 0));
+      await p.create({ ...team, overlay: { values: { 'membership.rule.filter': newer }, unset: [] } } as never);
+      await views.refresh();
+      go();
+      await renamed;
+      expect(await whole).toMatch(/'mine'/);
+      expect((await p.getOne('mine')).base).toBe('team');
+    });
+
+    it('is refused when it cannot tell that the base is gone, or would lose what a view between holds', async () => {
+      const { p, views } = await open([tweak], '');
+      const { getOne } = p;
+      p.getOne = (async (id: string) => { if (id === 'team') throw new Error('offline'); return getOne(id); }) as never;
+      await expect(views.makeWhole('mine')).rejects.toThrow('offline');
+      await expect(views.makeWhole('all')).rejects.toThrow(/system view/);
+      const between = { ...mine, id: 'between', overlay: { values: { 'membership.rule.filter': { field: 'genre', operator: 'soundsLike', value: 'x' } }, unset: [] } } as never;
+      const other = await open([between, { ...tweak, base: 'between' }], '');
+      await expect(other.views.makeWhole('mine')).rejects.toThrow(/'between' too, with parts this version cannot read/);
+      expect(await other.p.getOne('mine')).toMatchObject({ base: 'between', version: 1 });
+    });
+  });
+});

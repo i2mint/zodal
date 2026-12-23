@@ -30,7 +30,7 @@
 
 import { z } from 'zod';
 import type { CollectionDefinition, GroupByConfig } from '@zodal/core';
-import { availableViews, initialView } from '../generators/view-config.js';
+import { initialView, offeredView } from '../generators/view-config.js';
 import { isNotFound } from './not-found.js';
 
 /** The fields of a view: what the working state holds, and what a saved view keeps. */
@@ -120,7 +120,8 @@ export interface ViewStateStore {
    * stay in memory, unwritten, and the next `hydrate` reads again.
    */
   hydrate(options?: HydrateOptions): Promise<ViewState>;
-  /** Change some fields, and write the record through (once hydrated). */
+  /** Change some fields, and write the record through (once hydrated). Pass only what changed: a `viewMode`
+   *  given here replaces a stored one that this collection does not offer. */
   set(patch: Partial<ViewFields>): void;
   /** Collapse an expanded group, or expand a collapsed one (a group in neither list follows
    *  the collection's `groupBy.defaultState`). */
@@ -203,6 +204,8 @@ export function createViewStateStore(
   const touched = new Set<FieldName>();
   /** A change made before hydration is written once the stored record has been read. */
   let writeAfterHydrate = false;
+  /** The stored view mode, when the collection does not offer it: kept in the record until another is chosen. */
+  let unoffered: string | undefined;
   const listeners = new Set<(s: ViewState) => void>();
   const declaredGroupBy = collection.affordances.groupBy as boolean | GroupByConfig | undefined;
   const collapsedByDefault = typeof declaredGroupBy === 'object' && declaredGroupBy.defaultState === 'collapsed';
@@ -215,7 +218,7 @@ export function createViewStateStore(
       writeAfterHydrate = true;
       return;
     }
-    const record = ViewStateSchema.parse(state);
+    const record = ViewStateSchema.parse({ ...state, ...(unoffered === undefined ? {} : { viewMode: unoffered }) });
     const done = provider.upsert
       ? provider.upsert(record)
       : provider.getOne(key).then(
@@ -229,13 +232,12 @@ export function createViewStateStore(
   };
 
   /** A stored view the collection no longer offers opens on its default instead. */
-  const views: readonly string[] = availableViews(collection);
-  const offeredMode = (mode: string | undefined) =>
-    mode !== undefined && !views.includes(mode) ? initialView(collection) : mode;
-  const offered = <S extends { viewMode?: string }>(s: S): S => ({ ...s, viewMode: offeredMode(s.viewMode) });
+  const offered = <S extends { viewMode?: string }>(s: S): S => ({ ...s, viewMode: s.viewMode === undefined ? undefined : offeredView(collection, s.viewMode) });
 
-  const commit = (patch: Partial<ViewStateFields>): void => {
+  /** `stored`: the mode to keep in the record, where the one shown stands in for it. */
+  const commit = (patch: Partial<ViewStateFields>, stored?: string): void => {
     for (const f of Object.keys(patch) as FieldName[]) touched.add(f);
+    if ('viewMode' in patch) unoffered = stored;
     state = ViewStateSchema.parse({ ...state, ...patch, id: key });
     emit();
     write();
@@ -271,7 +273,10 @@ export function createViewStateStore(
         .then(
           (raw) => {
             try {
-              return offered(parseStored(migrate(raw), defaultViewState(collection, { key, groups })));
+              const found = parseStored(migrate(raw), defaultViewState(collection, { key, groups }));
+              const shown = offered(found);
+              if (shown.viewMode !== found.viewMode && !touched.has('viewMode')) unoffered = found.viewMode;
+              return shown;
             } catch {
               return defaultViewState(collection, { key, groups });
             }
@@ -329,15 +334,16 @@ export function createViewStateStore(
       if (!viewId.trim()) throw new Error('saveView: the id must not be empty');
       if (state.savedViews.some((v) => v.id === viewId)) throw new Error(`saveView: a saved view '${viewId}' already exists`);
       const view = SavedViewSchema.parse({ ...pickViewFields(state), id: viewId, name });
-      commit({ savedViews: [...state.savedViews, view], activeSavedView: viewId });
+      commit({ viewMode: state.viewMode, savedViews: [...state.savedViews, view], activeSavedView: viewId });
       return view;
     },
     applySavedView(id) {
-      const { id: _id, name: _name, ...fields } = offered(savedView(id));
+      const saved = savedView(id);
+      const { id: _id, name: _name, ...fields } = offered(saved);
       // Every view field: one the saved view leaves unset goes back to the collection's default.
       const defaults = pickViewFields(defaultViewState(collection, { key }));
       const reset = Object.fromEntries(VIEW_FIELDS.map((f) => [f, defaults[f]]));
-      commit({ ...reset, ...pickViewFields(fields), activeSavedView: id });
+      commit({ ...reset, ...pickViewFields(fields), activeSavedView: id }, fields.viewMode === saved.viewMode ? undefined : saved.viewMode);
     },
     leaveSavedView() {
       if (state.activeSavedView !== undefined) commit({ activeSavedView: undefined });

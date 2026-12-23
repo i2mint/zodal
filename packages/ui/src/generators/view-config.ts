@@ -328,6 +328,14 @@ export function initialView(collection: CollectionDefinition<any>): ViewMode {
   return declared && offered.includes(declared) ? declared : offered[0];
 }
 
+/**
+ * The view to show for one that was stored or came with a link: that one when the collection offers it,
+ * else the one it opens on. Keep the stored value as it is: another version of the app may offer it.
+ */
+export function offeredView(collection: CollectionDefinition<any>, mode: string | null | undefined): ViewMode {
+  return availableViews(collection).find((view) => view === mode) ?? initialView(collection);
+}
+
 // ============================================================================
 // rankViews: which views this schema can offer, and why not
 // ============================================================================
@@ -384,7 +392,19 @@ const tableTester: ViewTester = () => ({
   gaps: [],
 });
 
+/** Why a grouped view (list, grid, kanban) cannot be drawn with the declared `groupBy`: it names no field, say. */
+const groupFieldGap = (collection: CollectionDefinition<any>): ReturnType<ViewTester> | null => {
+  try {
+    toViewConfig(collection, 'list');
+    return null;
+  } catch (error) {
+    return { score: VIEW_FIT.none, reasons: [], gaps: [{ code: 'groupField', reason: (error as Error).message, blocking: true }] };
+  }
+};
+
 const listTester: ViewTester = (collection) => {
+  const groupGap = groupFieldGap(collection);
+  if (groupGap) return groupGap;
   const { label } = toViewConfig(collection, 'list', { groupBy: null }).fields;
   return label
     ? { score: VIEW_FIT.good, reasons: [`each row is named by '${label.name}'`], gaps: [] }
@@ -396,6 +416,8 @@ const listTester: ViewTester = (collection) => {
 };
 
 const gridTester: ViewTester = (collection) => {
+  const groupGap = groupFieldGap(collection);
+  if (groupGap) return groupGap;
   const { image } = toViewConfig(collection, 'grid', { groupBy: null }).fields;
   return image
     ? { score: VIEW_FIT.strong, reasons: [`'${image.name}' gives each card a picture`], gaps: [] }
@@ -416,12 +438,9 @@ const kanbanTester: ViewTester = (collection) => {
     blocking: false,
   });
   if (collection.affordances.groupBy) {
-    let field: string | null;
-    try {
-      field = toViewConfig(collection, 'list').group?.field ?? null;
-    } catch (error) {
-      return { score: VIEW_FIT.none, reasons: [], gaps: [{ code: 'groupField', reason: (error as Error).message, blocking: true }] };
-    }
+    const groupGap = groupFieldGap(collection);
+    if (groupGap) return groupGap;
+    const field = toViewConfig(collection, 'list').group?.field ?? null;
     if (field !== null) {
       const gaps = closed(field) ? [] : [openGap(field)];
       if (!fa[field].groupable) gaps.push({ code: 'groupable', reason: `'${field}' is not marked groupable`, blocking: false });

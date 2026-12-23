@@ -40,6 +40,7 @@ export {
   moveToGroup,
   availableViews,
   initialView,
+  offeredView,
   isItemViewMode,
   groupId,
   ITEM_VIEW_MODES,
