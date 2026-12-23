@@ -674,7 +674,7 @@ describe('createZustandStoreSlice: the list, its views and the mutations togethe
     const held = new Promise<void>((done) => (open = done));
     return { held, open };
   };
-  const make = async (mode: 'optimistic' | 'undoable' | 'pessimistic' = 'optimistic', options: { evaluate?: (items: readonly TestItem[]) => readonly TestItem[] } = {}) => {
+  const make = async (mode: 'optimistic' | 'undoable' | 'pessimistic' = 'optimistic', options: { evaluate?: (items: readonly TestItem[]) => readonly TestItem[]; newId?: () => string } = {}) => {
     const provider = createInMemoryProvider(sampleData.map((x) => ({ ...x })), { idField: 'id' });
     const seen: any[] = [];
     let state: any;
@@ -769,6 +769,79 @@ describe('createZustandStoreSlice: the list, its views and the mutations togethe
       expect(shown()).toEqual(expected);
       expect(state().totalCount).toBe(total);
     }
+  });
+
+  describe('an item edited while a view is read (#248)', () => {
+    /** Read `params`, and answer it with what the provider had before `meanwhile`. */
+    const readDuring = async (params: object, meanwhile: (state: any) => Promise<unknown>, mode: 'optimistic' | 'pessimistic' = 'pessimistic') => {
+      const { provider, state, shown } = await make(mode);
+      const { getList } = provider;
+      const slow = deferred();
+      provider.getList = async (p) => { const answer = await getList(p); await slow.held; return answer; };
+      const fetched = state().fetchData!(params as never);
+      await meanwhile(state());
+      slow.open();
+      await fetched;
+      return [shown(), state().totalCount];
+    };
+
+    it('leaves a view it does not match any more, and enters one it matches now', async () => {
+      for (const mode of ['optimistic', 'pessimistic'] as const) {
+        const toInactive = (s: any) => s.updateItem('1', { status: 'inactive' });
+        expect(await readDuring({ filter: active }, toInactive, mode)).toEqual([['3'], 1]);
+        expect(await readDuring({ filter: inactive }, toInactive, mode)).toEqual([['2', '1'], 2]);
+        expect(await readDuring({}, toInactive, mode)).toEqual([['1', '2', '3'], 3]);
+      }
+    });
+
+    it('is judged as it is in the end', async () => {
+      const andBack = async (s: any) => { await s.updateItem('1', { status: 'inactive' }); await s.updateItem('1', { status: 'active' }); };
+      expect(await readDuring({ filter: active }, andBack)).toEqual([['1', '3'], 2]);
+      expect(await readDuring({ filter: inactive }, andBack)).toEqual([['2'], 1]);
+      const andGone = async (s: any) => { await s.updateItem('1', { status: 'inactive' }); await s.deleteItem('1'); };
+      expect(await readDuring({ filter: inactive }, andGone)).toEqual([['2'], 1]);
+    });
+
+    it('stays where it is while a later edit of it is open: that one may take it back', async () => {
+      for (const mode of ['optimistic', 'pessimistic'] as const) for (const filter of [active, inactive]) {
+        const { provider, state, shown } = await make(mode);
+        const { getList, update } = provider;
+        const [slow, late] = [deferred(), deferred()];
+        provider.getList = async (p) => { const answer = await getList(p); await slow.held; return answer; };
+        const fetched = state().fetchData!({ filter } as never);
+        await state().updateItem!('1', { status: 'inactive' });
+        provider.update = async (...args) => { await late.held; return update(...args); };
+        const back = state().updateItem!('1', { status: 'active' });
+        slow.open();
+        await fetched;
+        late.open();
+        await back;
+        expect(shown()).toEqual(filter === active ? ['1', '3'] : ['2']);
+      }
+    });
+
+    it('stays where a search is the provider\'s own', async () => {
+      expect(await readDuring({ search: 'Alpha' }, (s) => s.updateItem('1', { name: 'Älpha' }))).toEqual([['1'], 1]);
+      expect(await readDuring({ search: 'Beta' }, (s) => s.updateItem('1', { name: 'Beta too' }))).toEqual([['2'], 1]);
+    });
+
+    it('leaves a page too, and enters none: its place there is not known', async () => {
+      const toInactive = (s: any) => s.updateItem('1', { status: 'inactive' });
+      expect(await readDuring({ filter: active, pagination: { page: 1, pageSize: 1 } }, toInactive)).toEqual([[], 1]);
+      expect(await readDuring({ filter: inactive, pagination: { page: 2, pageSize: 1 } }, toInactive)).toEqual([[], 1]);
+    });
+
+    it('stays where only the provider can tell', async () => {
+      const { provider, state, shown } = await make('pessimistic');
+      const { getList } = provider;
+      const slow = deferred();
+      provider.getList = async () => { const answer = await getList({}); await slow.held; return answer; };
+      const fetched = state().fetchData!({ filter: { field: 'name', operator: 'soundsLike', value: 'x' } } as never);
+      await state().updateItem!('1', { name: 'Other' });
+      slow.open();
+      await fetched;
+      expect(shown()).toEqual(['1', '2', '3']);
+    });
   });
 
   describe('a new item is shown in the view it was made in, and where it matches (#248)', () => {
@@ -916,6 +989,114 @@ describe('createZustandStoreSlice: the list, its views and the mutations togethe
       held.open();
       await again;
       expect(shown()).toEqual(['1', '2', '9']);
+    });
+
+    it('asked again twice, both are of the view the first was made in', async () => {
+      const { provider, state, shown, seen } = await make('optimistic');
+      const { create } = provider;
+      const held = deferred();
+      let n = 0;
+      provider.create = async () => { throw new Error('refused'); };
+      const page = (n: number) => ({ pagination: { page: n, pageSize: 2 } });
+      await state().fetchData!(page(1));
+      await state().createItem!(NEW).catch(() => undefined);
+      await state().fetchData!(page(2));
+      provider.create = async (data) => { await held.held; return create({ ...data, id: `new${++n}` }); };
+      const { retry } = seen.find((f) => f.kind === 'failed');
+      const again = [retry(), retry()];
+      expect(shown()).toEqual(['3']);
+      held.open();
+      await Promise.all(again);
+      expect([shown(), state().totalCount]).toEqual([['3'], 3]);
+    });
+
+    it('a row the host kept of one that was stored since is that item, once', async () => {
+      const page = (n: number) => ({ pagination: { page: n, pageSize: 2 } });
+      for (const outcome of ['stored', 'edited', 'deleted', 'refused']) {
+        const { provider, state, shown } = await make('optimistic');
+        const held = deferred();
+        const { create } = provider;
+        provider.create = async (data) => {
+          await held.held;
+          if (outcome === 'refused') throw new Error('refused');
+          return create({ ...data, id: '9' });
+        };
+        await state().fetchData!(page(1));
+        const made = state().createItem!({ ...NEW, id: 'tmp' }).catch(() => undefined);
+        const first = state().items;
+        await state().fetchData!(page(2));
+        held.open();
+        await made;
+        if (outcome === 'edited') await state().updateItem!('9', { name: 'Edited' });
+        if (outcome === 'deleted') await state().deleteItem!('9');
+        state().setItems([...first, ...state().items], 4);
+        await state().updateItem!('3', { name: 'Third' }); // anything that shows the list again
+        expect(shown(), outcome).toEqual(outcome === 'stored' || outcome === 'edited' ? ['1', '2', '9', '3'] : ['1', '2', '3']);
+        if (outcome === 'edited') expect(state().items[2]!.name).toBe('Edited');
+      }
+    });
+
+    it('a copy the host kept of one that is open is its row, with what the host added to it', async () => {
+      const page = (n: number) => ({ pagination: { page: n, pageSize: 2 } });
+      for (const isRefused of [false, true]) for (const isEdited of [false, true]) {
+        const { provider, state, shown } = await make('optimistic', { newId: () => 'tmp' });
+        const held = deferred();
+        const { create } = provider;
+        provider.create = async (data) => { await held.held; if (isRefused) throw new Error('refused'); return create({ ...data, id: '9' }); };
+        await state().fetchData!(page(1));
+        const { id: _, ...data } = NEW;
+        const made = state().createItem!(data).catch(() => undefined);
+        const kept = state().items.map((x) => ({ ...x, isOpen: false }));
+        const editing = isEdited ? state().updateItem!('tmp', { name: 'Edited' }).catch(() => undefined) : undefined;
+        await state().fetchData!(page(2));
+        state().setItems([...kept, ...state().items], 4);
+        held.open();
+        await Promise.all([made, editing]);
+        expect(shown()).toEqual(isRefused ? ['1', '2', '3'] : ['1', '2', '9', '3']);
+        if (isEdited && !isRefused) expect(state().items[2]!.name).toBe('Edited');
+      }
+    });
+
+    it('rows the host kept of one item are one row, and none while its delete is open', async () => {
+      const page = (n: number) => ({ pagination: { page: n, pageSize: 2 } });
+      const { provider, state, shown, seen } = await make('optimistic');
+      const held = deferred();
+      const { create } = provider;
+      provider.create = async (data) => { await held.held; return create({ ...data, id: '9' }); };
+      await state().fetchData!(page(2));
+      const made = state().createItem!({ ...NEW, id: 'tmp' });
+      const before = state().items.at(-1)!;
+      const editing = state().updateItem!('tmp', { name: 'Edited' });
+      const after = state().items.at(-1)!;
+      await state().fetchData!(page(1));
+      held.open();
+      await Promise.all([made, editing]);
+      state().setItems([...state().items, before, after], 4);
+      await state().updateItem!('1', { name: 'First' });
+      expect(shown()).toEqual(['1', '2', '9']);
+      void state().deleteItem!('9', { mode: 'undoable' });
+      state().setItems([...state().items, before], 3);
+      await state().updateItem!('2', { name: 'Second' });
+      expect(shown()).toEqual(['1', '2']);
+      seen.filter((f) => f.kind === 'scheduled').at(-1).undo();
+      expect(shown()).toEqual(['1', '2', '9']);
+    });
+
+    it('an item of the host\'s own with the id of a create is not taken for its row', async () => {
+      const { provider, state, shown } = await make('optimistic');
+      const held = deferred();
+      provider.create = async () => { await held.held; throw new Error('exists'); };
+      const page = (n: number) => ({ pagination: { page: n, pageSize: 1 } });
+      await state().fetchData!(page(3));
+      const made = state().createItem!({ ...NEW, id: '1' }).catch(() => undefined);
+      await state().fetchData!(page(1));
+      const [stored] = (await provider.getList({})).data;
+      await state().fetchData!(page(2));
+      state().setItems([stored!, ...state().items], 3);
+      held.open();
+      await made;
+      expect(shown()).toContain('1');
+      expect(state().items.find((x) => x.id === '1')).toMatchObject({ name: stored!.name });
     });
 
     it('one that is deleted before it is stored does not stay when the host puts it back', async () => {

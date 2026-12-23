@@ -817,3 +817,357 @@ describe('undone in any order (#248)', () => {
     expect(h.state.items).toEqual([{ id: 'x', name: 'host' }, { id: '1', name: 'host' }, ...rows('2', '3', '4')]);
   });
 });
+
+describe('what the host took out of the list, or reads itself (#252)', () => {
+  const edited = { id: '2', name: 'edited' };
+
+  it('a new row the host hides is counted once, whatever becomes of its create', async () => {
+    for (const isRefused of [false, true]) {
+      const h = await setup({ assigns: 'c1' });
+      h.isRefused.create = isRefused;
+      h.state.createItem({ name: 'new' }).catch(() => {});
+      expect(h.state.totalCount).toBe(5);
+      h.state.replaceItems(h.state.items.slice(0, 4));
+      await h.settle();
+      expect(h.state.totalCount).toBe(isRefused ? 4 : 5);
+    }
+    const h = await setup({ mode: 'undoable' });
+    void h.state.createItem({ name: 'new' });
+    h.state.replaceItems(h.state.items.slice(0, 4));
+    h.undo(0);
+    expect(h.state.totalCount).toBe(4);
+  });
+
+  it('a new row the host hides and shows again, or that is read again, is counted once', async () => {
+    const h = await setup({ assigns: 'c1' });
+    void h.state.createItem({ name: 'new' });
+    const all = h.state.items;
+    h.state.replaceItems(all.slice(0, 4));
+    h.state.replaceItems(all);
+    await h.settle();
+    expect([h.ids.length, h.state.totalCount]).toEqual([5, 5]);
+    const again = await setup({ assigns: 'c1' });
+    void again.state.createItem({ name: 'new' });
+    again.state.replaceItems(again.state.items.slice(0, 4));
+    await again.state.fetchData();
+    const { totalCount, items } = again.state;
+    expect(totalCount).toBe(items.length);
+    await again.settle();
+    expect(again.state.totalCount).toBe(again.state.items.length);
+  });
+
+  it('an undo that a listener interrupts is still an undo', async () => {
+    const h = await setup({ mode: 'undoable' });
+    void h.state.updateItem('2', { name: 'edited' });
+    h.faults.onSet = 1;
+    expect(() => h.undo(0)).toThrow('listener');
+    expect(h.state.pending).toEqual({});
+    expect(h.seen.at(-1)!.kind).toBe('undone');
+    await h.settle();
+    expect(h.sent).toEqual([]);
+  });
+
+  it.each([true, false])('a hidden row put back after its change was undone is as it was (a copy: %s)', async (isCopy) => {
+    const h = await setup({ mode: 'undoable' });
+    void h.state.updateItem('2', { name: 'edited' });
+    const all: Row[] = h.state.items;
+    expect(all[1]).toEqual(edited);
+    h.state.replaceItems(all.filter((x) => x.id !== '2'));
+    h.undo(0);
+    h.state.replaceItems(isCopy ? all.map((x) => ({ ...x })) : all);
+    void h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items[1]).toEqual({ id: '2', name: 'item 2' });
+  });
+
+  it.each([true, false])('a hidden new row put back after it was stored has its id, and can be changed (a copy: %s)', async (isCopy) => {
+    const h = await setup({ assigns: 'c1' });
+    void h.state.createItem({ name: 'new' });
+    const all: Row[] = h.state.items;
+    // The host keeps the row out of the list when it comes with the answer.
+    h.state.replaceItems(all.slice(0, 4));
+    await h.settle();
+    h.state.replaceItems(all.slice(0, 4));
+    h.state.replaceItems(isCopy ? all.map((x) => ({ ...x })) : all);
+    await h.state.updateItem('c1', { name: 'edited' });
+    expect(h.state.items.at(-1)).toEqual({ id: 'c1', name: 'edited' });
+    expect(h.ids).toEqual(['1', '2', '3', '4', 'c1']);
+  });
+
+  it('a hidden row that is changed or deleted by its id, and put back as it was', async () => {
+    const h = await setup();
+    const all: Row[] = h.state.items;
+    h.state.replaceItems(all.slice(0, 1));
+    await h.state.updateItem('2', { name: 'edited' });
+    await h.settle();
+    await h.state.deleteItem('3');
+    h.state.replaceItems(all);
+    await h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items).toEqual([{ id: '1', name: 'other' }, edited, { id: '4', name: 'item 4' }]);
+  });
+
+  it('what the host changed itself in a row it puts back stays', async () => {
+    const h = await setup();
+    const all: Row[] = h.state.items;
+    h.state.replaceItems(all.slice(0, 1));
+    h.state.replaceItems([all[0], { id: '2', name: 'by the host' }]);
+    await h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items[1]).toEqual({ id: '2', name: 'by the host' });
+  });
+
+  it('an older item with the id of a new one is not taken for it when the host lists it', async () => {
+    const h = await setup({ items: rows('1', '2', '3'), pageSize: 2 });
+    h.state.setItems(rows('3'), 3);
+    h.state.createItem({ id: '2', name: 'new' }).catch(() => {});
+    h.state.updateItem('2', { name: 'edited' }).catch(() => {});
+    h.state.setItems(rows('3'), 3);
+    h.state.setItems(rows('1', '2'), 3);
+    void h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items).toEqual([{ id: '1', name: 'other' }, { id: '2', name: 'item 2' }]);
+    await h.settle();
+    expect(h.state.items).toEqual([{ id: '1', name: 'other' }, { id: '2', name: 'item 2' }]);
+  });
+
+  it('nor once that one is stored under another id', async () => {
+    const h = await setup({ items: rows('1', '2', '3'), assigns: 'c1' });
+    h.state.setItems(rows('3'), 3);
+    void h.state.createItem({ id: '2', name: 'new' });
+    h.state.setItems(rows('1'), 3);
+    await h.settle();
+    h.state.setItems(rows('1', '2'), 4);
+    await h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items).toEqual([{ id: '1', name: 'other' }, { id: '2', name: 'item 2' }]);
+    await h.state.updateItem('2', edited);
+    expect(h.sent.at(-1)).toBe('update 2');
+  });
+
+  it.each(['undone', 'refused'])('the row of a new item whose create was %s is not counted when the host puts it back', async (how) => {
+    for (const isCopy of [false, true]) {
+      const h = await setup({ mode: how === 'undone' ? 'undoable' : 'optimistic' });
+      h.isRefused.create = true;
+      h.state.createItem({ name: 'new' }).catch(() => {});
+      const all = h.state.items.map((x: Row) => (isCopy ? { ...x } : x));
+      h.state.replaceItems(h.state.items.slice(0, 4));
+      if (how === 'undone') h.undo(0);
+      else await h.settle();
+      h.state.replaceItems(all);
+      await h.state.updateItem('1', { name: 'other' }, { mode: 'optimistic' });
+      expect([h.ids, h.state.totalCount]).toEqual([['1', '2', '3', '4'], 4]);
+    }
+  });
+
+  it('nor is one that is in the list already, under the id it was stored with', async () => {
+    const h = await setup({ assigns: 'c1' });
+    void h.state.createItem({ name: 'new' });
+    const kept = h.state.items[4];
+    h.state.replaceItems(h.state.items.slice(0, 4));
+    await h.settle();
+    h.state.replaceItems([...h.state.items, kept]);
+    await h.state.updateItem('1', { name: 'other' }, { mode: 'optimistic' });
+    expect([h.ids, h.state.totalCount]).toEqual([['1', '2', '3', '4', 'c1'], 5]);
+  });
+
+  it('a fetch that fails does not count a hidden new row again', async () => {
+    const h = await setup({ assigns: 'c1' });
+    void h.state.createItem({ name: 'new' });
+    h.state.replaceItems(h.state.items.slice(0, 4));
+    h.provider.getList = () => Promise.reject(new Error('offline'));
+    await h.state.fetchData();
+    await h.settle();
+    expect([h.ids, h.state.totalCount]).toEqual([['1', '2', '3', '4', 'c1'], 5]);
+  });
+
+  it('a new row whose fields the host sets is that row, in a list read anew too', async () => {
+    for (const give of ['setItems', 'replaceItems']) {
+      const h = await setup({ mode: 'undoable' });
+      void h.state.createItem({ id: '9', name: 'new' });
+      h.state[give](h.state.items.map((x: Row, n: number) => ({ ...x, name: `row ${n}` })), 5);
+      h.state.updateItem('9', { name: 'edited' }).catch(() => {});
+      h.undo(0);
+      await h.settle();
+      expect([h.ids, h.state.totalCount, h.sent]).toEqual([['1', '2', '3', '4'], 4, []]);
+    }
+  });
+
+  it('a row put back has what was answered while it was hidden, and nothing from before', async () => {
+    const h = await setup();
+    const { update } = h.provider;
+    h.provider.update = async (id: string, data: Partial<Row>) => void (await update(id, data)) as unknown as Row; // answers without the item
+    await h.state.updateItem('2', { name: 'edited' });
+    await h.inner.update('2', { name: 'by another client' });
+    await h.state.fetchData();
+    void h.state.updateItem('2', { note: 'later' });
+    const all = h.state.items;
+    h.state.replaceItems(h.state.items.filter((x: Row) => x.id !== '2'));
+    await h.settle();
+    h.state.replaceItems(all);
+    await h.state.updateItem('1', { name: 'other' }, { mode: 'optimistic' });
+    expect(h.state.items[1]).toEqual({ id: '2', name: 'by another client', note: 'later' });
+  });
+
+  it('rows of a list the host read, hidden at once and put back after a delete, are as they are now', async () => {
+    const h = await setup();
+    const read = rows('1', '2', '3', '4');
+    h.state.setItems(read, 4);
+    h.state.replaceItems(read.slice(0, 1));
+    await h.state.updateItem('3', { name: 'edited' });
+    await h.state.deleteItem('2');
+    h.state.replaceItems(read);
+    await h.state.updateItem('1', { name: 'other' }, { mode: 'optimistic' });
+    expect(h.state.items).toEqual([{ id: '1', name: 'other' }, { id: '3', name: 'edited' }, { id: '4', name: 'item 4' }]);
+  });
+
+  it('a new row that was hidden is that row when the host puts it back with other fields', async () => {
+    const h = await setup({ mode: 'undoable' });
+    void h.state.createItem({ id: '9', name: 'new' });
+    const row = h.state.items[4];
+    h.state.replaceItems(h.state.items.slice(0, 4));
+    h.state.replaceItems([...h.state.items, { ...row, name: 'by the host' }]);
+    h.state.updateItem('9', { name: 'edited' }).catch(() => {});
+    h.undo(0);
+    await h.settle();
+    expect([h.ids, h.state.totalCount, h.sent]).toEqual([['1', '2', '3', '4'], 4, []]);
+  });
+
+  it('a row put back, and then changed by the host in another field, has the answer in the others', async () => {
+    const h = await setup();
+    const all = h.state.items;
+    h.state.replaceItems(all.filter((x: Row) => x.id !== '2'));
+    await h.state.updateItem('2', { name: 'edited' });
+    h.state.replaceItems(all);
+    h.state.replaceItems(h.state.items.map((x: Row) => (x.id === '2' ? { ...x, note: 'by the host' } : x)));
+    void h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items[1]).toEqual({ id: '2', name: 'edited', note: 'by the host' });
+  });
+
+  it('a row that is not in the list is left out of a total that counts it', async () => {
+    for (const give of [(s: any, all: Row[]) => { s().setItems(all); s().replaceItems([...all].reverse()); }, (s: any, all: Row[]) => s().replaceItems(all, all.length)]) {
+      const h = await setup({ mode: 'undoable' });
+      void h.state.createItem({ name: 'new' });
+      const all = h.state.items;
+      h.state.replaceItems(all.slice(0, 4));
+      h.undo(0);
+      give(() => h.state, all);
+      void h.state.updateItem('1', { name: 'other' });
+      expect([h.ids.sort(), h.state.totalCount]).toEqual([['1', '2', '3', '4'], 4]);
+    }
+  });
+
+  it('a hidden new row is counted once, also when the total was another since', async () => {
+    for (const isRefused of [false, true]) {
+      const h = await setup();
+      h.isRefused.create = isRefused;
+      h.state.createItem({ name: 'new' }).catch(() => {});
+      await h.inner.create({ id: '5', name: 'by another client' });
+      await h.state.fetchData();
+      expect(h.state.totalCount).toBe(6);
+      h.state.replaceItems(h.state.items.filter((x: Row) => x.id !== 'tmp1'));
+      await h.settle();
+      expect(h.state.totalCount).toBe(isRefused ? 5 : 6);
+    }
+  });
+
+  it('a row the host holds from before it was put right is not taken for an edit of its own', async () => {
+    const h = await setup();
+    const all = h.state.items;
+    h.state.replaceItems(all.filter((x: Row) => x.id !== '2'));
+    await h.state.updateItem('2', { name: 'edited' });
+    h.state.replaceItems(all);
+    h.state.replaceItems([...all].reverse()); // the same rows again, before the list is shown anew
+    void h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items[2]).toEqual({ id: '2', name: 'edited' });
+    // A list it read while an edit was open, hidden at once.
+    void h.state.updateItem('3', { name: 'first' });
+    const read = rows('1', '2', '3', '4');
+    h.state.setItems(read, 4);
+    h.state.replaceItems([]);
+    await h.settle();
+    h.state.replaceItems(read);
+    await h.state.updateItem('1', { name: 'last' });
+    expect(h.state.items[2]).toEqual({ id: '3', name: 'first' });
+  });
+
+  it('a row put back in any state it was shown in is as it is now', async () => {
+    const h = await setup();
+    const without = () => h.state.replaceItems(h.state.items.filter((x: Row) => x.id !== '2'));
+    void h.state.updateItem('2', { name: 'a' });
+    const first: Row[] = h.state.items;
+    without();
+    void h.state.updateItem('2', { name: 'b' });
+    h.state.replaceItems(first);
+    void h.state.updateItem('1', { name: 'other' });
+    without();
+    await h.settle();
+    h.state.replaceItems(first);
+    await h.state.updateItem('1', { name: 'last' });
+    expect(h.state.items[1]).toEqual({ id: '2', name: 'b' });
+  });
+
+  it('so is a new one that was stored, and changed, while it was hidden', async () => {
+    const h = await setup({ assigns: 'c1' });
+    void h.state.createItem({ name: 'new' });
+    const first: Row[] = h.state.items;
+    h.state.replaceItems(first.slice(0, 4));
+    await h.settle();
+    h.state.replaceItems(first);
+    void h.state.updateItem('c1', { name: 'edited' });
+    h.state.replaceItems(h.state.items.slice(0, 4));
+    await h.settle();
+    h.state.replaceItems(first);
+    await h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items.at(-1)).toEqual({ id: 'c1', name: 'edited' });
+  });
+
+  it('a list the host reads itself is as it was read, also where it has the value of a change that was undone', async () => {
+    const h = await setup({ mode: 'undoable' });
+    void h.state.updateItem('2', { name: 'done' });
+    h.state.setItems(rows('3', '4'), 4);
+    h.undo(0);
+    h.state.setItems([{ id: '1', name: 'item 1' }, { id: '2', name: 'done' }], 4); // another client did it
+    void h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items[1]).toEqual({ id: '2', name: 'done' });
+  });
+
+  it('a count the host gives is of its list, also when it is the count there was', async () => {
+    for (const isUndone of [false, true]) {
+      const h = await setup({ mode: isUndone ? 'undoable' : 'optimistic', assigns: 'c1' });
+      void h.state.createItem({ name: 'new' });
+      h.state.setItems(rows('1', '2', '3', '4', '5'), 5);
+      if (isUndone) h.undo(0);
+      else await h.settle();
+      expect(h.state.totalCount).toBe(h.state.items.length);
+    }
+  });
+
+  it('a refused create that the provider stored after all is shown when the host lists it, though it is the very object', async () => {
+    const h = await setup();
+    const kept: Row[] = [];
+    Object.assign(h.provider, { create: async (item: Row) => { kept.push(item); throw new Error('timeout'); } });
+    h.state.createItem({ id: '9', name: 'new' }).catch(() => {});
+    h.state.replaceItems(h.state.items.slice(0, 4));
+    await h.settle();
+    h.state.setItems([...h.state.items, ...kept]);
+    await h.state.updateItem('1', { name: 'other' });
+    expect(h.ids).toEqual(['1', '2', '3', '4', '9']);
+  });
+
+  it('a new item with the id of a deleted one keeps its place when the list was read in between', async () => {
+    const h = await setup({ items: rows('1', '2', '3'), assigns: '2' });
+    h.isHeld.create = false;
+    let answer = () => {};
+    const { create } = h.provider;
+    Object.assign(h.provider, { create: async (data: Row) => { const stored = await create(data); await new Promise<void>((go) => (answer = go)); return stored; } });
+    const deleting = h.inner.delete('2'); // on the server, by the delete below
+    await deleting;
+    Object.assign(h.provider, { delete: async () => {} });
+    void h.state.createItem({ name: 'new' });
+    await h.state.deleteItem('2');
+    await tick();
+    await h.state.fetchData();
+    const before = h.ids.indexOf('2');
+    void h.state.createItem({ id: '7', name: 'after' }, { mode: 'undoable' });
+    answer();
+    await tick();
+    expect(before).toBeGreaterThan(-1);
+    expect(h.ids.indexOf('2')).toBe(before);
+  });
+});
