@@ -7,7 +7,7 @@
 
 import { z } from 'zod';
 import type { ChoiceData, CollectionDefinition, FieldAffordance, FieldChoice, NumericBounds, ResolvedFieldHistory, WidgetOptions } from '@zodal/core';
-import { getDateBounds, getFieldChoices, getStringFormat, getNumericBounds, getNumericStep, getStringLength, holdsSecretName, holdsSecretPair, inferSticky, inspectSecrets, isMarkedPublic, isMarkedSecret, isSecretName, resolveFieldHistory } from '@zodal/core';
+import { getDateBounds, getFieldChoices, getStringFormat, getNumericBounds, getNumericStep, getStringLength, holdsSecretName, holdsSecretPair, inferSticky, inspectSecrets, isMarkedPublic, isMarkedSecret, isSecretName, peelZodWrapper, resolveFieldHistory, unwrapZodSchema, zodPipeKind } from '@zodal/core';
 import type { ChoiceArity } from '@zodal/core';
 
 export interface FormFieldConfig {
@@ -31,8 +31,14 @@ export interface FormFieldConfig {
   defaultValue?: unknown;
   /** Options for select/multiselect fields, and the allowed values of a closed tag vocabulary. */
   options?: VocabularyOption[];
-  /** For a `'tags'` field: may the user add values not in `options`? (False when the vocabulary is closed.) */
+  /** For a `'tags'` field: may the user add values not in `options`? (False when the vocabulary is closed, or when no text is one of its elements: see `elementType`.) */
   allowCreate?: boolean;
+  /**
+   * Of an array or set: the Zod type that a typed element has to be (`'number'`, `'date'`, `'object'`, ...); `'string'`
+   * where the element makes itself from text (`z.coerce.date()`). Pass it to `resolveDraft` and `resolveChoice`, which
+   * read text by it, and show the field read-only where `isReadOnlyList(config)`.
+   */
+  elementType?: string;
   /** Display order. */
   order: number;
   /** Zod type for the underlying schema. */
@@ -103,6 +109,52 @@ export function numericFieldProps(
  */
 export function stringFieldProps(schema: z.ZodType, widget: string): Pick<FormFieldConfig, 'minLength' | 'maxLength'> {
   return widget === 'json' ? {} : getStringLength(schema);
+}
+
+/** The Zod types of an element that text can be typed for, besides those with a closed vocabulary (see `resolveDraft`). */
+const TYPED_ELEMENTS: ReadonlySet<string> = new Set([
+  ...NUMERIC_TYPES, 'string', 'bigint', 'boolean', 'enum', 'literal', 'template_literal',
+  'union', 'any', 'unknown', 'custom', // which of its types a text is cannot be told: it stays text
+]);
+
+/** Can an element of this type be typed as text? Not a date, an object, a list. Unknown (`undefined`): yes. */
+export function isTypedElement(elementType: string | undefined): boolean {
+  return elementType === undefined || TYPED_ELEMENTS.has(elementType);
+}
+
+/** Is this the field of a list that a tag input cannot edit: no text is one of its elements, and there is nothing to choose? */
+export function isReadOnlyList(config: Pick<FormFieldConfig, 'options' | 'elementType'>): boolean {
+  return !config.options && !isTypedElement(config.elementType);
+}
+
+/** Layers of wrappers and unions in an element that are looked through (a schema may lead to itself). */
+const MAX_ELEMENT_DEPTH = 12;
+
+/** The type a value has to be to go in: what `z.coerce.date()` or `z.string().pipe(...)` takes is text. A codec's is its output side, which a form edits. */
+function inputTypeOf(schema: z.ZodType, depth = 0): string {
+  const def = (schema as any)?._zod?.def;
+  if (!def || depth > MAX_ELEMENT_DEPTH) return 'unknown';
+  if (def.coerce && def.type === 'date') return 'string';
+  if (def.type === 'transform') return 'unknown'; // `z.preprocess`: a function takes it, which says nothing of its type
+  if (zodPipeKind(schema) === 'plain') return inputTypeOf(def.in, depth + 1);
+  if (def.type === 'intersection' || def.type === 'union') {
+    const types = [...new Set<string>((def.options ?? [def.left, def.right]).map((s: z.ZodType) => inputTypeOf(s, depth + 1)))].filter((type) => type !== 'null' && type !== 'undefined');
+    const typed = types.filter(isTypedElement);
+    if (def.type === 'intersection') return typed.length === types.length ? typed[0]! : 'intersection';
+    if (!typed.length) return types[0] ?? 'unknown';
+    if (typed.every((type) => NUMERIC_TYPES.has(type) || type === 'bigint')) return typed.find((type) => type !== 'bigint') ?? 'bigint';
+    return typed.length === 1 ? typed[0]! : 'union';
+  }
+  const inner = peelZodWrapper(schema);
+  return inner ? inputTypeOf(inner, depth + 1) : def.type;
+}
+
+/** An array or set field's `elementType` and `allowCreate`, as a spread; none for any other type. */
+export function listFieldProps(schema: z.ZodType, options: readonly unknown[] | undefined): Pick<FormFieldConfig, 'elementType' | 'allowCreate'> {
+  const def = (unwrapZodSchema(schema) as any)._zod?.def;
+  if (def?.type !== 'array' && def?.type !== 'set') return {};
+  const elementType = inputTypeOf(def.element ?? def.valueType);
+  return { elementType, allowCreate: !options && isTypedElement(elementType) };
 }
 
 /** A field's resolved `history`, as a spread: none when the field has no history. */
@@ -243,7 +295,7 @@ export function toFormConfig<T extends z.ZodObject<any>>(
       helpText: fa.editHelp ?? fa.description,
       ...(fa.editWidgetOptions ? { editWidgetOptions: { ...fa.editWidgetOptions } } : {}),
       options,
-      ...(zodType === 'array' || zodType === 'set' ? { allowCreate: !options } : {}),
+      ...listFieldProps(fieldSchema, options),
       order: fa.order ?? orderCounter++,
       zodType,
       ...numericFieldProps(zodType, fieldSchema, fa.step),
