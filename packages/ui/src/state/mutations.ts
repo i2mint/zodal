@@ -379,7 +379,7 @@ export function createMutations<T extends Record<string, any>>(
           settle(id);
           // Tried again already: this one makes another item.
           const isTaken = kind === 'create' && (target.storedId !== undefined || changes.open().some((other) => other.target === target && other.effect.kind === 'create'));
-          const again = isTaken ? { ...spec, target: changes.newTarget(target.id) } : spec;
+          const again = isTaken ? { ...spec, target: changes.newTarget(target.id, target) } : spec;
           await run(again, mode === 'undoable' ? 'optimistic' : mode);
         },
       });

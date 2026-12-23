@@ -245,17 +245,17 @@ export function createZustandStoreSlice<T>(
           // A page that starts at the same row is the same one, only longer ("load more").
           const firstRow = request.pagination && (request.pagination.page - 1) * request.pagination.pageSize;
           // A new item is added to a list that is whole and that it matches; on a page, its place is unknown.
-          const belongs = (item: T): boolean => {
-            if (data.length < total) return false;
+          const matches = (item: T): boolean | undefined => {
             try {
               return (evaluate ?? evaluateQuery)([item], ran).length > 0;
             } catch {
-              return false; // an operator only the provider knows
+              return undefined; // an operator only the provider knows
             }
           };
+          const belongs = (item: T): boolean => data.length >= total && matches(item) === true;
           set((s: CollectionState<T>) => {
             // Unsettled mutations stay visible over the fresh list, and so do those stored since it was asked for.
-            const shown = thisReading ? (thisReading.overlay(data as any[], { belongs, view: nameOf([ran, firstRow]) }) as T[]) : data;
+            const shown = thisReading ? (thisReading.overlay(data as any[], { belongs, matches, view: nameOf([ran, firstRow]) }) as T[]) : data;
             // Record what the provider answered, and which rows it sent (not the local overlays).
             let next = store.actions.setItems(s, shown, total + (shown.length - data.length), { query: ran, rows: data, total });
             next = store.actions.setLoading(next, false);
