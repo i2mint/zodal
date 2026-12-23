@@ -419,11 +419,15 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     const [now, before, after] = [item, made, shown] as Record<string, unknown>[];
     return target.isNamedHere === true || Object.keys(before!).every((field) => isSame(now![field], before![field]) || isSame(now![field], after![field]));
   };
+  /** The item the host gave for each row of its last list: it may hold that one, older than the row, until the list is shown anew. */
+  let held = new Map<Place, T>();
   /** The host took out a row that was shown so. */
   const takeAway = (place: Place, row: Row<T>, shown: T, isChanged: boolean): void => {
-    sinceOf.set(shown, row.since);
     const back: Away<T> = { target: row.made ?? targets.get(idOf(row.item))?.[0], place, row, shown, at: ++clock };
-    away.set(shown, back);
+    for (const item of [shown, held.get(place) ?? shown]) {
+      sinceOf.set(item, row.since);
+      away.set(item, back);
+    }
     if (isChanged) awayById.set(idOf(shown), back);
     else awayById.delete(idOf(shown));
   };
@@ -494,6 +498,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     const ids = new Set(items.map(idOf));
     const isMade = new Set<string>();
     const now = isSameList ? 0 : ++clock;
+    const given = new Map<Place, T>();
     for (const item of items) {
       const id = idOf(item);
       const place = withId(v, id);
@@ -504,9 +509,13 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
         continue;
       }
       if (row?.made || back?.[1].made) isMade.add(id);
-      if (row && !kept.has(place!)) kept.set(place!, { ...row, item: withoutOpen(item, v.changed.get(place!) ?? row.item, row.item) });
+      if (row && !kept.has(place!)) kept.set(place!, held.get(place!) === item ? row : { ...row, item: withoutOpen(item, v.changed.get(place!) ?? row.item, row.item) });
       else if (back && !kept.has(back[0])) kept.set(...back);
-      else kept.set({}, { item, since: row?.since ?? sinceOf.get(item) ?? now });
+      else {
+        kept.set({}, { item, since: row?.since ?? sinceOf.get(item) ?? now });
+        continue;
+      }
+      given.set(row ? place! : back![0], item);
     }
     // What is not shown (an open delete hides it) stays after what came before it. What was shown, the host took out.
     const hidden = new Map<Place | undefined, [Place, Row<T>][]>();
@@ -527,6 +536,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
       if (!row.made && ids.has(id) && !isMade.has(id)) continue;
       hidden.set(before, [...(hidden.get(before) ?? []), [place, row]]);
     }
+    held = given;
     if (!hidden.size) return listOf(kept);
     const rows = [...(hidden.get(undefined) ?? [])];
     for (const entry of kept) rows.push(entry, ...(hidden.get(entry[0]) ?? []));
@@ -637,6 +647,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     shown(items) {
       known = items;
       notTaken = 0;
+      held.clear();
     },
     newTarget: (id, like) => {
       const target: Target = { id, since: ++clock, ...(like?.isNamedHere && { isNamedHere: true }) };

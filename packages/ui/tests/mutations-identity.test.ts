@@ -1016,6 +1016,26 @@ describe('what the host took out of the list, or reads itself (#252)', () => {
     expect(h.state.items).toEqual([{ id: '1', name: 'other' }, { id: '3', name: 'edited' }, { id: '4', name: 'item 4' }]);
   });
 
+  it('a row the host holds from before it was put right is not taken for an edit of its own', async () => {
+    const h = await setup();
+    const all = h.state.items;
+    h.state.replaceItems(all.filter((x: Row) => x.id !== '2'));
+    await h.state.updateItem('2', { name: 'edited' });
+    h.state.replaceItems(all);
+    h.state.replaceItems([...all].reverse()); // the same rows again, before the list is shown anew
+    void h.state.updateItem('1', { name: 'other' });
+    expect(h.state.items[2]).toEqual({ id: '2', name: 'edited' });
+    // A list it read while an edit was open, hidden at once.
+    void h.state.updateItem('3', { name: 'first' });
+    const read = rows('1', '2', '3', '4');
+    h.state.setItems(read, 4);
+    h.state.replaceItems([]);
+    await h.settle();
+    h.state.replaceItems(read);
+    await h.state.updateItem('1', { name: 'last' });
+    expect(h.state.items[2]).toEqual({ id: '3', name: 'first' });
+  });
+
   it('a row put back in any state it was shown in is as it is now', async () => {
     const h = await setup();
     const without = () => h.state.replaceItems(h.state.items.filter((x: Row) => x.id !== '2'));
