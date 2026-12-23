@@ -368,6 +368,8 @@ export function SchemaForm<T extends Record<string, unknown>>({
 interface SubmitFocus {
   /** There was a submit, and the user did nothing since: errors that arrive are its own. */
   awaiting: boolean;
+  /** A control is losing the focus: what it commits now was typed before. */
+  leaving: boolean;
   /** The focus was to be moved and could not be (something outside the form has it, or no control takes it): look again when that changes. */
   held: boolean;
   /** Each `SchemaForm` the form has now, by its element's ref: its errors, and its fields edited since those last changed (their error may be an old one). */
@@ -437,7 +439,7 @@ function useFocusOnFailedSubmit(errors: Errors, as: string) {
   const formOf = useCallback((): { form: HTMLElement; state: SubmitFocus } | undefined => {
     const form = rootRef.current?.closest('form');
     if (!form) return undefined;
-    const state = submitFocus.get(form) ?? { awaiting: false, held: false, sections: new Map(), from: null, submitted: { by: null, at: 0 }, control: null, placed: null, placing: false };
+    const state = submitFocus.get(form) ?? { awaiting: false, leaving: false, held: false, sections: new Map(), from: null, submitted: { by: null, at: 0 }, control: null, placed: null, placing: false };
     submitFocus.set(form, state);
     if (!state.sections.has(rootRef)) state.sections.set(rootRef, { errors: latest.current, edited: new Set() });
     return { form, state };
@@ -513,8 +515,16 @@ function useFocusOnFailedSubmit(errors: Errors, as: string) {
       if (repeat || MODIFIERS.has(key) || isSamePress(state.submitted, event)) return;
       state.awaiting = false;
     };
+    const onBlur = (event: Event): void => {
+      const to = (event as FocusEvent).relatedTarget as Element | null;
+      if (!state.placing && to?.closest('[data-field]') && isWithin(form, to)) return; // the user went to another field
+      state.leaving = true;
+      setTimeout(() => (state.leaving = false));
+    };
     const doc = form.ownerDocument;
     doc.addEventListener('focusin', onFocus);
+    const tree = form.getRootNode(); // a blur within a shadow root is not seen outside it
+    tree.addEventListener('blur', onBlur, true);
     for (const type of USER_ACTS) doc.addEventListener(type, onAct, true);
     form.addEventListener('submit', onSubmit);
     form.addEventListener('input', onInput);
@@ -523,6 +533,7 @@ function useFocusOnFailedSubmit(errors: Errors, as: string) {
       state.sections.delete(rootRef);
       if (state.sections.size === 0) state.awaiting = false; // what comes next is another form's
       doc.removeEventListener('focusin', onFocus);
+      tree.removeEventListener('blur', onBlur, true);
       for (const type of USER_ACTS) doc.removeEventListener(type, onAct, true);
       form.removeEventListener('submit', onSubmit);
       form.removeEventListener('input', onInput);
@@ -532,7 +543,7 @@ function useFocusOnFailedSubmit(errors: Errors, as: string) {
   const onEdit = (name: string): void => {
     const state = formOf()?.state;
     if (!state) return;
-    state.awaiting = false;
+    if (!state.leaving) state.awaiting = false;
     state.sections.get(rootRef)!.edited.add(name);
   };
   return { rootRef, onEdit };

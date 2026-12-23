@@ -172,3 +172,29 @@ describe('a default that is one [name, value] pair (#243)', () => {
     expect(field(pair.default(['Authorization', 'Bearer x']))).toEqual(other);
   });
 });
+
+describe('the default of a group (#228)', () => {
+  const shown = (field: z.ZodType) => 'defaultValue' in toOptionsFormConfig(z.object({ group: field }))[0]!;
+  const secret = { sensitivity: 'secret' } as never;
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+
+  it.each<[string, z.ZodType]>([
+    ['a boolean marked secret', z.object({ on: z.boolean().meta(secret).optional() }).default({ on: true })],
+    ['a Date marked secret', z.object({ on: z.date().meta(secret).optional() }).default({ on: new Date(0) })],
+    ['a text beside the items of a list', z.object({ on: z.any().meta(secret) }).default({ on: Object.assign([''], { extra: 'invented' }) })],
+    ['a value that holds itself', z.object({ on: z.any().meta(secret) }).default({ on: cyclic })],
+    ['a URL with a password', z.object({ databaseUrl: z.instanceof(URL).optional() }).default({ databaseUrl: new URL('https://u:invented@h/x') })],
+    ['a secret inside a group with a secret name', z.object({ credentials: z.object({ region: z.string(), secretAccessKey: z.string().optional() }) }).default({ credentials: { region: 'eu', secretAccessKey: 'invented' } })],
+    ['a group with a secret name that is not marked: it may hold one under any name', z.object({ credentials: z.object({ region: z.string(), secretAccessKey: z.string().optional() }) }).default({ credentials: { region: 'eu' } })],
+    ['a secret in a group with a secret name that is marked public', z.object({ credentials: z.object({ region: z.string(), secretAccessKey: z.string().optional() }).meta({ sensitivity: 'public' } as never) }).default({ credentials: { region: 'eu', secretAccessKey: 'invented' } })],
+    ['a record with a secret name', z.object({ credentials: z.record(z.string(), z.string()) }).default({ credentials: { region: 'eu' } })],
+  ])('is left out with %s', (_what, field) => expect(shown(field)).toBe(false));
+
+  it.each<[string, z.ZodType]>([
+    ['no value at a secret field', z.object({ bucket: z.string(), on: z.boolean().meta(secret).optional(), key: z.string().optional() }).default({ bucket: 'b' })],
+    ['nothing in the lists and groups there', z.object({ bucket: z.string(), apiKeys: z.array(z.string()), auth: z.object({ token: z.string() }) }).default({ bucket: 'b', apiKeys: [], auth: { token: '' } })],
+    ['an empty Set and Map there', z.object({ bucket: z.string(), apiKeys: z.set(z.string()), tokens: z.map(z.string(), z.string()) }).default({ bucket: 'b', apiKeys: new Set(), tokens: new Map() })],
+    ['a group with a secret name that is marked public', z.object({ bucket: z.string(), credentials: z.object({ region: z.string(), secretAccessKey: z.string().optional() }).meta({ sensitivity: 'public' } as never) }).default({ bucket: 'b', credentials: { region: 'eu' } })],
+  ])('is shown with %s', (_what, field) => expect(shown(field)).toBe(true));
+});

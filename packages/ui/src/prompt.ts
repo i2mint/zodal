@@ -8,6 +8,20 @@
  */
 
 import type { CollectionDefinition, FieldAffordance } from '@zodal/core';
+import { rankViews, toViewConfig } from './generators/view-config.js';
+
+/** What places an item in a kanban and on a calendar, where the collection offers them and has the fields. */
+function placingFields(collection: CollectionDefinition<any>): string[] {
+  const offered = rankViews(collection).filter(({ declared, applicable }) => declared && applicable);
+  const lines: string[] = [];
+  for (const { view, options } of offered) {
+    if (view === 'kanban') lines.push(`**Kanban columns**: the values of \`${toViewConfig(collection, view, options).group!.field}\``);
+    if (view !== 'calendar') continue;
+    const { start, end, approximate } = toViewConfig(collection, view, options).dates;
+    lines.push(`**Calendar dates**: starts \`${start}\`${end ? `, ends \`${end}\`` : ''}${approximate ? `, approximate when \`${approximate}\`` : ''}`);
+  }
+  return lines;
+}
 
 /**
  * Generate an AI-consumable prompt describing a collection's affordances.
@@ -122,6 +136,8 @@ export function toPrompt(collection: CollectionDefinition<any>): string {
     sections.push(`**Default view**: ${aff.defaultView ?? 'table'}`);
     sections.push('');
   }
+  const placing = placingFields(collection);
+  if (placing.length) sections.push(...placing, '');
 
   // UI Generation hints
   sections.push('## UI Generation Hints');

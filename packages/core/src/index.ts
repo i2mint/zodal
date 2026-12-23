@@ -166,6 +166,7 @@ export type {
 
 // Sensitivity: where secrets are in a schema, and how to keep them out of output
 export { isSecretName, holdsSecretName, redact, secretValues, unmarkedSecrets, scrubSecrets, REDACTED } from './sensitivity.js';
+export { valuesAt } from './value-paths.js';
 export type { SecretPath } from './sensitivity.js';
 export {
   isMarkedSecret,
