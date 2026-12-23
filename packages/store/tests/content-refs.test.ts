@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { isContentRef } from '@zodal/core';
 import { contentToWrite, createBifurcatedProvider, createInMemoryBlobProvider, createInMemoryProvider, createTieredProvider, isRefTo } from '../src/index.js';
 import { contentContract, ContractViolation, type ContractRow } from '../src/testing.js';
 import type { DataProvider } from '../src/index.js';
@@ -47,7 +48,8 @@ describe('a store of content alone, which holds no records', async () => {
 describe('a tiered cache whose hot tier keeps content apart', () => {
   it('caches an item that the cold tier gives with references, and serves it offline', async () => {
     const seed = [{ id: '1', name: 'One' }] as any[];
-    const cold = createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider(seed), contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] });
+    const full = { ...ref('1'), url: 'https://cdn.example/1' };
+    const cold = createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider(seed), contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'], toContentRef: () => full as any });
     const hot = createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider<any>([]), contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] });
     const errors: unknown[] = [];
     let online = true;
@@ -57,6 +59,7 @@ describe('a tiered cache whose hot tier keeps content apart', () => {
       onCacheError: (error) => errors.push(error),
     });
     await p.getOne('1');
+    expect((await p.getOne('1')).body).toEqual(full); // online, a second read says as much as the first
     online = false;
     expect(await p.getOne('1')).toEqual({ id: '1', name: 'One', body: ref('1') });
     expect(errors).toEqual([]);
@@ -128,6 +131,11 @@ describe('the content contract catches a provider that stores references', () =>
       updateMany: async (ids, data) => (await p.updateMany(ids, others(data)), p.updateMany(ids, data)),
     };
   };
+  /** One that passes over, without a word, a write that holds a reference. */
+  const silent = (seed: ContractRow[]): DataProvider<ContractRow> => {
+    const p = bifurcated(seed);
+    return { ...p, update: async (id, data) => (Object.values(data).some(isContentRef) ? p.getOne(id) : p.update(id, data)) };
+  };
   /** One that gives ids itself, and stores references. */
   const numbering = (seed: ContractRow[]): DataProvider<ContractRow> => {
     const p = careless(seed);
@@ -135,6 +143,7 @@ describe('the content contract catches a provider that stores references', () =>
   };
   it.each([
     ['writes before it refuses', hasty, ['update with a reference to other content keeps the content', 'updateMany with the reference of one item keeps the content of each', 'create does not store a reference as content']],
+    ['ignores a write with a reference', silent, ['an item read, changed and written back keeps its content', 'a reference to its own content, written back, leaves the content']],
     ['gives ids itself', numbering, ['create does not store a reference as content']],
   ] as const)('a provider that %s', async (_, make, expected) => {
     const failed: string[] = [];

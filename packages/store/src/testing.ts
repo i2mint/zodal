@@ -791,6 +791,10 @@ export async function contentContract(options: ContentContractOptions): Promise<
   // that is refused changes nothing. A store of content alone holds no records: what is said of them is
   // not asked of it.
 
+  /** The other fields of the write were stored. Not asked of a store that gives no names. */
+  const renamed = async (p: DataProvider<ContractRow>, before: ContractRow, what: string) => {
+    if (before.name !== undefined) equal((await p.getOne('1')).name, 'Renamed', `name after ${what}`);
+  };
   const withRef = (ref: unknown) => ({ name: 'Renamed', [field]: ref }) as Partial<ContractRow>;
   /** The record, or `undefined` when the provider holds none with this id. */
   const recordOf = async (p: DataProvider<ContractRow>, id: string) => {
@@ -820,13 +824,20 @@ export async function contentContract(options: ContentContractOptions): Promise<
   add('an item read, changed and written back keeps its content', ['setContent', 'getContent'], async (p) => {
     await p.setContent!('1', field, enc('kept'));
     const item = await recordOf(p, '1');
-    if (item) await p.update('1', { ...item, name: 'Renamed' });
+    if (item) {
+      await p.update('1', { ...item, name: 'Renamed' });
+      await renamed(p, item, 'the round trip');
+    }
     await bytesEqual(await p.getContent!('1', field), enc('kept'), 'getContent after the round trip');
   }, 'canUpdate');
 
   add('a reference to its own content, written back, leaves the content', ['setContent', 'getContent'], async (p) => {
     const own = await p.setContent!('1', field, enc('kept'));
-    if (await recordOf(p, '1')) await p.update('1', withRef(own));
+    const item = await recordOf(p, '1');
+    if (item) {
+      await p.update('1', withRef(own));
+      await renamed(p, item, 'update with its own reference');
+    }
     await bytesEqual(await p.getContent!('1', field), enc('kept'), 'getContent after update with its own reference');
   }, 'canUpdate');
 

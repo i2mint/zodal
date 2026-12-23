@@ -309,11 +309,16 @@ export function createTieredProvider<T extends Record<string, any>>(
   }
 
   /**
-   * `items` as the hot tier can hold them: one that keeps content apart refuses a reference to content it
-   * does not have. Nothing is lost: content is asked of the cold tier.
+   * The fields whose content the hot tier keeps apart. It refuses a reference to content it does not have,
+   * and answers with references of its own, without the `url` or size of the cold tier's. So its copies
+   * are not what the cold tier gives: they are served only when that cannot be reached.
    */
+  const heldApart = () => hot.getCapabilities?.().contentFields ?? [];
+
+  /** `items` without the references that the hot tier would refuse. Content it already has of such a field stays as it was. */
   function forHot(items: T[]): T[] {
-    const fields = hot.getCapabilities?.().contentFields ?? [];
+    const fields = heldApart();
+    if (!fields.length) return items;
     return items.map((item) => {
       const refs = fields.filter((field) => isContentRef(item[field]));
       return refs.length ? (Object.fromEntries(Object.entries(item).filter(([key]) => !refs.includes(key))) as T) : item;
@@ -417,7 +422,7 @@ export function createTieredProvider<T extends Record<string, any>>(
       const cachedItem = copy === 'unknown' ? undefined : copy.item;
       const mark = doubtful.get(String(id));
       const isSettled = !writing.has(String(id));
-      if (cachedItem !== undefined && !mark && isFresh(cachedItem)) {
+      if (cachedItem !== undefined && !mark && !heldApart().length && isFresh(cachedItem)) {
         await cacheJob(() => touch(id));
         return cachedItem;
       }
