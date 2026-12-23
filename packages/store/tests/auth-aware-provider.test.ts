@@ -568,6 +568,23 @@ describe('what a merge leaves out is merged later, and nothing else is taken for
     expect(await ids(base)).toEqual(['a', 'b']);
   });
 
+  it('a record that always gets a 401, 408 or 429 does not keep the others out (#258)', async () => {
+    for (const status of [401, 408, 429]) {
+      const base = createInMemoryProvider<any>([]);
+      const bad = new Set(['a', 'b']);
+      const { errors, account } = signIn(createInMemoryProvider<any>(['a', 'b', 'c', 'd'].map((id) => p(id, id))), {
+        ...base,
+        upsert: async (x: any) => { if (bad.has(x.id)) throw refusal(status); return base.upsert!(x); },
+      });
+      for (let i = 0; i < 3; i++) await account.getList({});
+      expect(await ids(base), String(status)).toEqual(['c', 'd']);
+      expect(errors.every((error) => error.status === status && !isMergeIncomplete(error))).toBe(true); // the account's own error, as it is
+      bad.clear();
+      await account.getList({});
+      expect(await ids(base)).toEqual(['a', 'b', 'c', 'd']);
+    }
+  });
+
   it('a failure that may pass is tried again after a wait that grows, not on every operation', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: 0 });
     const base = createInMemoryProvider<any>([]);

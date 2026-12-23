@@ -208,7 +208,8 @@ const retryDelay = (tries: number): number => (tries <= 1 ? 0 : Math.min(1000 * 
  * stopped half-way. An account that stamps `updatedAt` itself defeats that.
  *
  * A record that fails does not stop the others: the merge then rejects with {@link MergeIncomplete},
- * which says what was done. An account that is signed out, busy or down stops it. A record without an
+ * which says what was done. An account that is signed out, busy or down stops it (`createAuthAwareProvider`
+ * then begins the next merge with the other records). A record without an
  * id is not merged: it could not be told from a copy sent before.
  */
 export function mergeByUpdatedAt<T extends Record<string, any>>({
@@ -328,7 +329,10 @@ export function mergeByUpdatedAt<T extends Record<string, any>>({
         } catch (error) {
           const isRefused = !isDevice && isRefusal(error);
           if (!isDevice) {
-            if (isAboutTheAccount(error)) throw error;
+            if (isAboutTheAccount(error)) {
+              if (typeof error === 'object' && error !== null) stoppedAt.set(error, id);
+              throw error;
+            }
             if (!isRefused && !answers) {
               await remote.getList({ pagination: { page: 1, pageSize: 1 } }).catch(() => { throw error; });
               answers = true;
@@ -356,6 +360,8 @@ const statusOf = (error: unknown): number | undefined => {
   const status = (error as { status?: unknown } | null)?.status;
   return typeof status === 'number' ? status : undefined;
 };
+/** The record at which an error stopped a merge. Beside the error, which is the account's own. */
+const stoppedAt = new WeakMap<object, string>();
 /** Whether an error is about the account as a whole (signed out, too slow, too many requests), whatever the record. */
 const isAboutTheAccount = (error: unknown): boolean => [401, 408, 429].includes(statusOf(error) ?? 0);
 /** Whether the account said no to this record: sending it again as it is would not help. */
@@ -478,7 +484,12 @@ export function createAuthAwareProvider<T extends Record<string, any>>(
     try {
       await merge(dirty, target.provider, local);
     } catch (error) {
-      if (!isMergeIncomplete(error)) throw error;
+      if (!isMergeIncomplete(error)) {
+        // It may be about this record after all: it goes last the next time, so that it does not keep the others out.
+        const stopped = typeof error === 'object' && error !== null ? stoppedAt.get(error) : undefined;
+        if (stopped !== undefined) failedAt.set(stateId(target.key, stopped), ++failures);
+        throw error;
+      }
       incomplete = error;
     }
     // Only what it says was merged: a merge of one's own may know the records under other ids, or have stopped before some.
