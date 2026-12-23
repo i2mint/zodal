@@ -40,3 +40,13 @@ describe('a form default and a secret-sounding name', () => {
     expect(fields.map((f) => [f.name, f.defaultValue])).toEqual([['headers', undefined], ['auth', undefined], ['retry', { attempts: 3 }], ['s3', { region: 'us-east-1' }], ['named', undefined]]);
   });
 });
+
+describe('a default that is one [name, value] pair (#243)', () => {
+  const pair = z.tuple([z.string(), z.string()]);
+  const field = (schema: z.ZodType) => toFormConfig(defineCollection(z.object({ id: z.string(), h: schema }))).find((x) => x.name === 'h')!;
+  it('is left out when its name is a secret one, and the field stays as it is', () => {
+    const { defaultValue, ...other } = field(pair.default(['Accept', 'text/html']));
+    expect(defaultValue).toEqual(['Accept', 'text/html']);
+    expect(field(pair.default(['Authorization', 'Bearer x']))).toEqual(other);
+  });
+});

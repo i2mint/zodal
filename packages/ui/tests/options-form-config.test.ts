@@ -161,3 +161,14 @@ describe('sticky in options forms (zodal#124)', () => {
     expect(by).toEqual({ since: true, file: false, note: false });
   });
 });
+
+describe('a default that is one [name, value] pair (#243)', () => {
+  const pair = z.tuple([z.string(), z.string()]);
+  const field = (schema: z.ZodType) => toOptionsFormConfig(z.object({ h: schema })).find((x) => x.name === 'h')!;
+  it('is left out when its name is a secret one, and the field stays as it is', () => {
+    expect('defaultValue' in field(pair.default(['Authorization', 'Bearer x']))).toBe(false);
+    expect(field(pair.default(['Accept', 'text/html'])).defaultValue).toEqual(['Accept', 'text/html']);
+    const { defaultValue: _, ...other } = field(pair.default(['Accept', 'text/html']));
+    expect(field(pair.default(['Authorization', 'Bearer x']))).toEqual(other);
+  });
+});

@@ -65,6 +65,8 @@ const SECRET_ENDING = new RegExp(
     ].join('|') +
     ')$',
 );
+/** More words than any alternative of {@link SECRET_ENDING} has. */
+const ENDING_WORDS = 8;
 const SECRET_WHATEVER_FOLLOWS =
   /(?:^| )(?:private ?keys?|conn(?:ection)? ?strings)(?! (?:format|algorithm|type|size|bits|length|encoding|count|enabled|label|title|description|help|hint|placeholder|tooltip|timeout)$)(?: |$)/;
 const SECRET_WHOLE = /^(?:pwd|key|pin|sas)$/;
@@ -87,7 +89,7 @@ const CONNECTION_STRING_SEGMENT = new RegExp(`(conn(?:ection)?[ _-]?string)(?=${
 function normalizeKey(key: string): string {
   return key
     .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
-    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([A-Z])(?=[A-Z][a-z])/g, '$1 ')
     .replace(/[._\-/:]+/g, ' ')
     .toLowerCase();
 }
@@ -99,23 +101,24 @@ function normalizeKey(key: string): string {
  * `publicKey`, `isPrivate` do not.
  */
 export function isSecretName(key: string): boolean {
-  let words = normalizeKey(key.replace(CONNECTION_STRING_SEGMENT, (m) => m + (m === m.toUpperCase() ? 'S' : 's'))).trim().split(' ').filter(Boolean);
+  const words = normalizeKey(key.replace(CONNECTION_STRING_SEGMENT, (m) => m + (m === m.toUpperCase() ? 'S' : 's'))).trim().split(' ').filter(Boolean);
   if (words.length === 0) return false;
   if (words.length > 1 && FLAG_PREFIX.has(words[0]) && !isPath(key)) return false;
-  let k = words.join(' ');
-  if (SECRET_WHATEVER_FOLLOWS.test(k)) return true;
+  if (SECRET_WHATEVER_FOLLOWS.test(words.join(' '))) return true;
+  // The last words are all an ending needs: joining every word at each step takes the square of a long name.
+  const ending = () => words.slice(-ENDING_WORDS).join(' ');
   while (words.length > 1 && FORMAT_SUFFIX.has(words[words.length - 1])) {
-    if (SECRET_ENDING.test(k)) return true;
-    words = words.slice(0, -1);
-    k = words.join(' ');
+    if (SECRET_ENDING.test(ending())) return true;
+    words.pop();
   }
+  const k = words.join(' ');
   if (SECRET_WHOLE.test(k)) return true;
   if (TOKEN_COUNTS.test(k)) return false;
   const last = words[words.length - 1];
   const before = words[words.length - 2];
   if (last === 'key' || last === 'keys') return !(before && NON_SECRET_KEY_QUALIFIER.has(before));
   if (last === 'token' || last === 'tokens') return !(before && NON_SECRET_TOKEN_QUALIFIER.has(before));
-  return SECRET_ENDING.test(k);
+  return SECRET_ENDING.test(ending());
 }
 
 /** The redaction marker written in place of a secret value. */

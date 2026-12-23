@@ -25,6 +25,7 @@ import {
   getChoiceArity,
   getZodMeta,
   holdsSecretName,
+  holdsSecretPair,
   humanizeFieldName,
   inferSticky,
   inspectSecrets,
@@ -165,7 +166,7 @@ function fieldOf(key: string, fieldSchema: z.ZodType, path: string[], index: num
   const isList = zodType === 'array' || zodType === 'set';
   // The default of a secret, or one that holds a secret, would be shown in the form: leave it out.
   const given = secret ? undefined : defaultOf(fieldSchema);
-  const showsSecret = given !== undefined && (secretValues(given, ctx.secrets.under(path)).length > 0 || holdsSecretName(given, inspectSecrets(fieldSchema).publicPaths));
+  const showsSecret = given !== undefined && (secretValues(given, ctx.secrets.under(path)).length > 0 || holdsSecretName(given, inspectSecrets(fieldSchema).publicPaths) || holdsSecretPair(fieldSchema, given));
   const defaultValue = showsSecret ? undefined : given;
 
   // History stores what people typed: refused on a secret (whoever marked it), as defineCollection does.
