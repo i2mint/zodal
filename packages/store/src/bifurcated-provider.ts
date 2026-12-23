@@ -8,7 +8,10 @@
  * The two stores share no transaction, and a failure of either is never passed over. `create` takes
  * back what it wrote. `update` writes the metadata first, since content that was replaced is gone:
  * when the content then fails, the error says that the other fields are written, and repeating the
- * call completes it. `delete` reads the item, then deletes the content first: when that fails the item stays.
+ * call completes it. `delete` reads the item (none, or a failed read: nothing is deleted), then deletes the
+ * content before the item: when that fails the item stays. So a cache goes outside, as a Trash does,
+ * `createTieredProvider({ cold: createBifurcatedProvider(...), ... })`: under it, a cached row answers for a
+ * store that is down, or no longer has the item, and the content is deleted.
  *
  * What `getOne` gives for a content field is a `ContentRef`. Written back to the same item, it means
  * "unchanged". Any other `ContentRef` in a write is refused: a reference is not content. The answer to

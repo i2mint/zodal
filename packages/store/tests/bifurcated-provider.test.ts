@@ -796,6 +796,23 @@ describe('a delete the metadata store refuses', () => {
     expect(await contentProvider.getOne('1')).toEqual({ id: '1', body: 'text' });
   });
 
+  it('leaves the content when a cache outside still has an item that the store no longer has, or cannot read (#265)', async () => {
+    const rows = createInMemoryProvider<any>([{ id: '1', title: 'A' }]);
+    const contentProvider = createInMemoryProvider<any>([{ id: '1', body: 'text' }]);
+    const { getOne } = rows;
+    const cold = createBifurcatedProvider<any>({ metadataProvider: rows, contentProvider, contentFields: ['body'] });
+    const docs = createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold });
+    await docs.getOne('1'); // now cached
+    for (const error of [Object.assign(new Error('503 slow down'), { status: 503 }), new NotFound('1')]) {
+      rows.getOne = () => Promise.reject(error);
+      await expect(docs.delete('1')).rejects.toBe(error);
+      expect(await contentProvider.getOne('1')).toEqual({ id: '1', body: 'text' });
+    }
+    rows.getOne = getOne;
+    await docs.delete('1');
+    expect([(await rows.getList({})).total, (await contentProvider.getList({})).total]).toEqual([0, 0]);
+  });
+
   it('is not begun when the metadata store keeps its items: a Trash that came with a sign-in, a read-only store', async () => {
     const make = () => ({
       metadataProvider: createInMemoryProvider<any>([{ id: '1', title: 'A' }]),
