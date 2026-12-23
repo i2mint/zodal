@@ -2141,6 +2141,53 @@ describe('a base that changes, or goes, elsewhere (#233, #234, #238)', () => {
       }
     });
 
+    /** Holds the calls of `method` for `id` until `go`. */
+    const hold = (p: any, method: 'update' | 'delete', id: string) => {
+      const run = p[method];
+      let go = () => {};
+      const held = new Promise<void>((resolve) => { go = resolve; });
+      p[method] = async (of: string, ...rest: unknown[]) => { if (of === id) await held; return run(of, ...rest); };
+      return () => go();
+    };
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+
+    it('two saves of one view are written in the order they were asked for', async () => {
+      const { p, views, elsewhere } = await open([team, { ...mine, id: 'between', name: 'Between', overlay: { values: {}, unset: [] } } as StoredView, { ...mine, base: 'between', overlay: { values: {}, unset: [] } } as StoredView]);
+      const go = hold(p, 'delete', 'team');
+      const removed = views.remove('team');
+      for (let n = 0; n < 4; n++) await Promise.resolve(); // under way
+      views.edit({ membership: genre('pop') });
+      const first = views.save(); // waits for the removal
+      await tick();
+      views.edit({ membership: genre('rock') });
+      const second = views.save(); // what it waits for may be done sooner
+      await tick();
+      go();
+      await Promise.all([removed, first, second]);
+      expect((await elsewhere())!.membership).toEqual(genre('rock'));
+      expect(views.get()).toMatchObject({ modified: false, draft: { membership: genre('rock') } });
+    });
+
+    it.each([
+      ['is kept', { ordering: byPlays }, { membership: genre('pop'), ordering: byPlays }],
+      ['gives way to what was set here, also in a form only a newer version reads', { 'membership.rule.filter': newer }, { membership: genre('pop') }],
+    ])('a base that goes while the save waits: what changed elsewhere in the view itself %s', async (_what, rewrite, expected) => {
+      const { p, views, elsewhere } = await open([team, { ...mine, overlay: { values: {}, unset: [] } } as StoredView]);
+      const { update } = p;
+      const go = hold(p, 'update', 'team');
+      const renamed = views.rename('team', 'Our team');
+      views.edit({ membership: genre('pop') });
+      const saved = views.save(); // waits for the rename
+      await tick();
+      await update('mine', { version: 2, overlay: { values: rewrite, unset: [] } } as never);
+      await p.delete('team');
+      await views.refresh();
+      go();
+      await renamed.catch(() => undefined);
+      await saved;
+      expect(await elsewhere()).toMatchObject(expected);
+    });
+
     it('a filter cleared where the base now holds one this version cannot read stays cleared', async () => {
       const { p, views } = await open([{ ...team, overlay: { values: {}, unset: [] } }, mine]);
       await p.update('team', { overlay: { values: { 'membership.rule.filter': newer }, unset: [] } as never, version: 2 });

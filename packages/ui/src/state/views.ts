@@ -1028,48 +1028,56 @@ export function createViewStore(
     return hydrating;
   }
 
-  /** Save the draft as a new view, and show it (see `ViewStore.saveAs`). */
-  const saveNow = async (id: string, set: ViewOverlay, parts: readonly string[]): Promise<View> => {
-    const asked = { draft: state.draft, chosen: chosenIn(id, set) };
+  /** Store what the person set in a view: `parts` of it, as `set`. */
+  const saveNow = (id: string, set: ViewOverlay, parts: readonly string[]): Promise<View> => {
     /** Whether all that a view shows over `base` is known, so that it can be stored without it. */
     const isKnown = (base: string | null | undefined, chosen: ReadonlySet<string>) => base != null && unreadableIn(base, id).every((part) => chosen.has(part));
-    const wasKnown = isKnown(stored.get(id)?.base, asked.chosen);
-    // What is being written to the views below it counts as theirs.
-    const below = layersOf(id).layers.flatMap(({ source }) => (source === id ? [] : queues.get(source) ?? []));
-    if (below.length) await Promise.all(below);
-    const next = await write(id, async ({ base }) => {
-      // The changes over the views as they are now: what was not changed is not taken for a change.
-      const look = applyViewOverlay(viewOrThrow(id), set);
-      const chosen = chosenIn(id, set);
-      const overlay = overlayOver(base, look, chosen, id);
-      if (base == null || systemById.has(base)) return { overlay };
-      const unsaid = parts.filter((part) => !touches(overlay, part));
-      // A base that is gone: this store still has what it held, or had it when the save was asked for, and nobody else will.
-      const whole = isKnown(base, chosen) ? wholeOverlay(id, look, chosen) : wasKnown ? wholeOverlay(id, asked.draft, asked.chosen) : undefined;
-      let read: Awaited<ReturnType<typeof readBelow>>;
-      try {
-        read = await readBelow(base);
-        if (!read && whole && (await restsOnNothing(base))) return { base: null, overlay: whole };
-      } catch (error) {
-        if (unsaid.length) throw error;
-        return { overlay }; // it changes nothing here
+    // What the view rested on when the save was asked for, where all of it was known.
+    const askedBase = stored.get(id)?.base;
+    const askedChosen = chosenIn(id, set);
+    const askedUnder = askedBase != null && isKnown(askedBase, askedChosen) ? resolve(askedBase, id).view : undefined;
+    // The saves of one view, in the order they were asked for: one may wait longer than the next for the views below.
+    return serial(`\u0000save\u0000${id}`, async () => {
+      // What is being written to the views below it counts as theirs.
+      const below = layersOf(id).layers.flatMap(({ source }) => (source === id ? [] : queues.get(source) ?? []));
+      if (below.length) await Promise.all(below);
+      const next = await write(id, async ({ base }) => {
+        // The changes over the views as they are now: what was not changed is not taken for a change.
+        const look = applyViewOverlay(viewOrThrow(id), set);
+        const chosen = chosenIn(id, set);
+        const overlay = overlayOver(base, look, chosen, id);
+        if (base == null || systemById.has(base)) return { overlay };
+        const unsaid = parts.filter((part) => !touches(overlay, part));
+        // A base that is gone: this store still has what it held, or had it when the save was asked for, and nobody else will.
+        const own = stored.get(id)!.overlay;
+        const whole = isKnown(base, chosen)
+          ? wholeOverlay(id, look, chosen)
+          : askedUnder && wholeOverlay(id, applyViewOverlay(applyViewOverlay(askedUnder, own), set), new Set([...askedChosen, ...chosen]));
+        let read: Awaited<ReturnType<typeof readBelow>>;
+        try {
+          read = await readBelow(base);
+          if (!read && whole && (await restsOnNothing(base))) return { base: null, overlay: whole };
+        } catch (error) {
+          if (unsaid.length) throw error;
+          return { overlay }; // it changes nothing here
+        }
+        // A part that was set to what the view below was last known to hold, and holds no more (or in a form
+        // only a newer version reads), is said outright. One that was not set stays the other view's.
+        const [under, blind] = read ? asIfRead(read, () => [viewParts(resolve(base, id).view) as Record<string, unknown>, unreadableIn(base, id)] as const) : [undefined, []];
+        const held = viewParts(look) as Record<string, unknown>;
+        for (const part of unsaid) {
+          if (!under || blind.includes(part) || !jsonEqual(under[part], held[part])) writeExplicitly(overlay, look, part);
+        }
+        return { overlay };
+      });
+      if (activeId === id) {
+        const shown = state.draft;
+        changes = changesFor(id, shown, changes); // edits made while saving stay unsaved
+        keepShownIfUnreadable(shown);
       }
-      // A part that was set to what the view below was last known to hold, and holds no more (or in a form
-      // only a newer version reads), is said outright. One that was not set stays the other view's.
-      const [under, blind] = read ? asIfRead(read, () => [viewParts(resolve(base, id).view) as Record<string, unknown>, unreadableIn(base, id)] as const) : [undefined, []];
-      const held = viewParts(look) as Record<string, unknown>;
-      for (const part of unsaid) {
-        if (!under || blind.includes(part) || !jsonEqual(under[part], held[part])) writeExplicitly(overlay, look, part);
-      }
-      return { overlay };
+      emit();
+      return viewOrThrow(next.id);
     });
-    if (activeId === id) {
-      const shown = state.draft;
-      changes = changesFor(id, shown, changes); // edits made while saving stay unsaved
-      keepShownIfUnreadable(shown);
-    }
-    emit();
-    return viewOrThrow(next.id);
   };
   /** An edit was made of what was shown as `before`. */
   const noteEdit = (before: ViewShape): void => {
@@ -1077,6 +1085,7 @@ export function createViewStore(
     const edit = viewOverlay(before, draft);
     for (const since of editedSince) for (const part of [...Object.keys(edit.values), ...edit.unset]) writeExplicitly(since, draft, part);
   };
+  /** Save the draft as a new view, and show it (see `ViewStore.saveAs`). */
   const saveAsNow = async (
     name: string,
     { scope = 'personal', id, base, kind = 'view' }: SaveAsOptions,
