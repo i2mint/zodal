@@ -794,8 +794,9 @@ const SECRET_DEFAULTS = {
 
 /** Can no value of this schema be a secret, whatever the field's name: a yes or no, one of a few known words, a count? */
 function holdsNoSecret(key: string, schema: z.ZodType): boolean {
+  if (transformsValue(schema)) return false; // Nothing says what comes out.
   const type = getZodBaseType(schema);
-  return type === 'boolean' || type === 'enum' || (/^(number|int|bigint)$/.test(type) && COUNTED_TOKENS.test(key));
+  return type === 'boolean' || getVocabularyEntries(schema) !== null || (/^(number|int|bigint)$/.test(type) && COUNTED_TOKENS.test(key));
 }
 
 /**

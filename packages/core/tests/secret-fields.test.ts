@@ -8,6 +8,9 @@ const HIDDEN = { readable: false, visible: false, searchable: false, sortable: f
 const secret = (s: z.ZodType) => s.meta({ sensitivity: 'secret' });
 const open = (s: z.ZodType) => s.meta({ sensitivity: 'public' });
 
+/** A schema that makes a new one each time it is looked into. */
+const endless = (): z.ZodType => z.lazy(() => z.union([z.string(), z.array(endless())]));
+
 describe('secret fields of a collection', () => {
   it.each([
     'password', 'secret', 'token', 'apiKey', 'api_key', 'accessKey', 'privateKey', 'hash', 'salt',
@@ -52,6 +55,10 @@ describe('secret fields of a collection', () => {
     expect(isHidden('newTokens', z.int().optional())).toBe(false);
     expect(isHidden('pin', z.boolean())).toBe(false);
     expect(isHidden('auth', z.enum(['oauth', 'none']))).toBe(false);
+    expect(isHidden('auth', z.union([z.literal('oauth'), z.literal('none')]))).toBe(false);
+    expect(isHidden('auth', z.array(z.enum(['oauth', 'none'])))).toBe(false);
+    expect(isHidden('auth', z.union([z.enum(['none']), z.string()]))).toBe(true);
+    expect(isHidden('password', z.enum(['a', 'b']).transform((v) => `${v}!`))).toBe(true);
     expect(isHidden('tokens', z.string())).toBe(true);
     expect(isHidden('pin', z.number())).toBe(true);
     expect(isHidden('pin', secret(z.boolean()))).toBe(true);
@@ -67,6 +74,8 @@ describe('secret fields of a collection', () => {
       values: z.record(z.string(), marked),
       tuple: z.tuple([z.number(), marked]),
       lazy: z.lazy(() => marked),
+      'after many': z.union([...Array.from({ length: 1200 }, () => z.number()), marked]),
+      'after one without end': z.union([endless(), marked]),
     })) {
       expect(inferFieldAffordances('note', s), where).toMatchObject(HIDDEN);
     }
@@ -76,11 +85,13 @@ describe('secret fields of a collection', () => {
   it('takes a schema that cannot be read yet, or that has no end', () => {
     let later: z.ZodType | undefined;
     const notYet = z.lazy(() => { if (!later) throw new ReferenceError('not yet'); return later; });
-    const endless = (): z.ZodType => z.lazy(() => z.union([z.string(), z.array(endless())]));
-    const c = defineCollection(z.object({ id: z.string(), child: notYet, tree: endless() }));
+    const schema = z.object({ id: z.string(), child: notYet, byName: z.record(z.string(), notYet), tree: endless() });
+    const c = defineCollection(schema);
     expect(c.fieldAffordances.child.readable).not.toBe(false);
     expect(c.fieldAffordances.tree.readable).not.toBe(false);
     later = z.string();
+    const row = { id: '1', child: 'a', byName: { b: 'b' }, tree: ['c'] };
+    expect(schema.parse(row)).toEqual(row);
   });
 
   it('says nothing of how to show what is not shown', () => {

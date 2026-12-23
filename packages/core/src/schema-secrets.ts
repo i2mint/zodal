@@ -65,8 +65,8 @@ export function isMarkedSecret(schema: unknown): boolean {
   return false;
 }
 
-/** How many schemas {@link mayBeMarkedSecret} looks at: a `z.lazy` may make new ones without end. */
-const MAX_VALUE_SCHEMAS = 1000;
+/** How many `z.lazy` {@link mayBeMarkedSecret} follows: one may make new schemas without end. */
+const MAX_LAZIES = 200;
 
 /**
  * May a value of this schema be, or be a list or record of, something marked secret: the schema itself, either
@@ -75,11 +75,13 @@ const MAX_VALUE_SCHEMAS = 1000;
  */
 export function mayBeMarkedSecret(schema: unknown): boolean {
   const seen = new Set<unknown>();
+  let lazies = 0;
   const visit = (s: any): boolean => {
     const def = s?._zod?.def;
-    if (!def || seen.has(s) || seen.size >= MAX_VALUE_SCHEMAS) return false;
+    if (!def || seen.has(s)) return false;
     seen.add(s);
     if (markedHere(s)) return true;
+    if (def.type === 'lazy' && ++lazies > MAX_LAZIES) return false;
     const inside =
       def.type === 'pipe' ? [def.in, def.out]
       : def.type === 'union' ? def.options

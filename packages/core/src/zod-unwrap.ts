@@ -70,10 +70,15 @@ export function peelZodWrapper(
     return zodPipeKind(schema) === 'transform' ? def.in : def.out;
   }
   if (def.type === 'lazy' && lazy !== 'keep') {
-    // Zod caches the resolved schema on `_zod.innerType`.
-    if (lazy === 'strict') return zod.innerType ?? def.getter();
+    // Zod caches the resolved schema on `_zod.innerType`, and a getter that throws in there leaves it
+    // `undefined` for good, so that the schema never parses again: the getter goes first, by itself.
+    const resolved = () => {
+      const inner = def.getter();
+      return zod.innerType ?? inner;
+    };
+    if (lazy === 'strict') return resolved();
     try {
-      return zod.innerType ?? def.getter();
+      return resolved();
     } catch {
       return undefined;
     }
