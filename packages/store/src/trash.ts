@@ -19,8 +19,10 @@
  * - `trashed` is the Trash itself as a provider: its `getList` lists only marked items, its delete
  *   purges. `trashView` is the matching system view (`deletedAt isNotNull`).
  * - `emptyTrash()` and `purgeExpired()` delete for real; retention is off unless `retentionDays`.
- *   What a query finds is deleted for good only when the store shows its mark: a store that skips
- *   an operator it does not know also gives live items.
+ *   What a query finds is deleted for good only when the store shows its mark: a store that skips an
+ *   operator it does not know also gives live items. Each is read again by itself first (`getOne`, a
+ *   hundred at a time), since a list may lag, or come from a cache: one without the mark was restored
+ *   elsewhere, and stays. Give it the store itself, not a cache of it: a cached item answers that read too.
  *
  * The mark lives in the wrapped provider's own storage, as an ordinary field, so a server-side
  * adapter keeps it in its database. **Remove** (from a playlist, a tag) is membership, not this.
@@ -43,6 +45,8 @@ export const TRASH_FIELD = 'deletedAt';
 export const TRASH_VIEW_ID = 'trash';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** How many items are read again, and then purged, at a time. */
+const PURGE_CHUNK = 100;
 
 export interface WithTrashOptions<T> {
   /** The field holding the deletion mark: absent or `null` = live. Default {@link TRASH_FIELD}. */
@@ -74,7 +78,7 @@ export interface TrashProvider<T> extends DataProvider<T> {
   moveToTrash(target: readonly ItemId[] | Selection): Promise<ItemId[]>;
   /** Clear the mark: the items are live again. Returns the ids restored. A selection is resolved in the Trash. */
   restore(target: readonly ItemId[] | Selection): Promise<ItemId[]>;
-  /** Delete permanently: ids that are named, trashed or not; of what a query finds, only what is in the Trash. Returns the ids purged. */
+  /** Delete permanently: ids that are named, trashed or not; of what a query finds, only what is in the Trash (each is read again first). Returns the ids purged. */
   purge(target: readonly ItemId[] | Selection): Promise<ItemId[]>;
   /** Delete everything in the Trash permanently; returns how many. An item whose mark says "no" (`false`, `''`) is listed there and stays: `restore` takes it out. */
   emptyTrash(): Promise<number>;
@@ -158,12 +162,12 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
   }
 
   /** What a call on the Trash acts on: ids that are named as they are; of what a query finds, only what `isIn`. */
-  async function idsToActOn(target: readonly ItemId[] | Selection, isIn = isMark): Promise<ItemId[]> {
+  async function idsToActOn(target: readonly ItemId[] | Selection, isIn = isMark): Promise<{ named: ItemId[]; found: ItemId[] }> {
     const selection = Array.isArray(target) ? undefined : (target as Selection);
-    if (selection?.kind !== 'query') return idsOf(target, trashed);
-    const ids = new Set([...(await idsInTrash(selection.query, isIn)), ...(selection.include ?? [])]);
-    for (const id of selection.exclude ?? []) ids.delete(id);
-    return [...ids];
+    if (selection?.kind !== 'query') return { named: await idsOf(target, trashed), found: [] };
+    const excluded = new Set(selection.exclude ?? []);
+    const named = new Set((selection.include ?? []).filter((id) => !excluded.has(id)));
+    return { named: [...named], found: (await idsInTrash(selection.query, isIn)).filter((id) => !excluded.has(id) && !named.has(id)) };
   }
 
   /** Resolve a target in a scope (live items, or the Trash). */
@@ -176,6 +180,20 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
     if (ids.length) await provider.deleteMany(ids);
     return ids;
   };
+
+  /**
+   * Purge what a list showed in the Trash, but not what is found without the mark (`isIn`) when it is read by
+   * itself: it was restored since. One that is not found goes too: the store may hide what is in the Trash.
+   */
+  async function purgeListed(ids: ItemId[], isIn = isMark): Promise<ItemId[]> {
+    const purged: ItemId[] = [];
+    for (let at = 0; at < ids.length; at += PURGE_CHUNK) {
+      const some = ids.slice(at, at + PURGE_CHUNK);
+      const read = await fetchByIds(provider, some, { concurrency });
+      purged.push(...(await purgeIds(some.filter((id) => !read.has(id) || isIn(markOf(read.get(id)!))))));
+    }
+    return purged;
+  }
 
   const trashed: DataProvider<T> = {
     ...provider,
@@ -311,29 +329,30 @@ export function withTrash<T>(provider: DataProvider<T>, options: WithTrashOption
 
     async restore(target) {
       // Also a value that is no mark (`false`, `''`): the Trash lists it, for it is not null, and this takes it out.
-      const ids = await idsToActOn(target, (value) => value != null);
+      const { named, found } = await idsToActOn(target, (value) => value != null);
+      const ids = [...found, ...named];
       if (ids.length) await provider.updateMany(ids, mark(null));
       return ids;
     },
 
     async purge(target) {
-      return purgeIds(await idsToActOn(target));
+      const { named, found } = await idsToActOn(target);
+      return [...(await purgeListed(found)), ...(await purgeIds(named))];
     },
 
     async emptyTrash() {
-      return (await purgeIds(await idsInTrash({}))).length;
+      return (await purgeListed(await idsInTrash({}))).length;
     },
 
     async purgeExpired() {
       if (retentionDays === undefined) return 0;
       const cutoff = now() - retentionDays * DAY_MS;
       const items = await walkPages((page, pageSize) => trashed.getList({ pagination: { page, pageSize } }), (item) => String(idOf(item)), { pageSize: 500 });
-      const old = items.filter((item) => {
-        const at = markOf(item);
+      const isOld = (at: unknown) => {
         const t = typeof at === 'number' ? at : Date.parse(String(at));
         return Number.isFinite(t) && t < cutoff;
-      }).map(idOf);
-      return (await purgeIds(old)).length;
+      };
+      return (await purgeListed(items.filter((item) => isOld(markOf(item))).map(idOf), isOld)).length;
     },
   };
 }

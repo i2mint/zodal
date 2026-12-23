@@ -568,6 +568,95 @@ describe('what a merge leaves out is merged later, and nothing else is taken for
     expect(await ids(base)).toEqual(['a', 'b']);
   });
 
+  it('a record that always gets a 401, 408 or 429 does not keep the others out (#258)', async () => {
+    for (const status of [401, 408, 429]) {
+      const base = createInMemoryProvider<any>([]);
+      const bad = new Set(['a', 'b']);
+      const { errors, account } = signIn(createInMemoryProvider<any>(['a', 'b', 'c', 'd'].map((id) => p(id, id))), {
+        ...base,
+        upsert: async (x: any) => { if (bad.has(x.id)) throw refusal(status); return base.upsert!(x); },
+      });
+      for (let i = 0; i < 3; i++) await account.getList({});
+      expect(await ids(base), String(status)).toEqual(['c', 'd']);
+      expect(errors.every((error) => error.status === status && !isMergeIncomplete(error))).toBe(true); // the account's own error, as it is
+      bad.clear();
+      await account.getList({});
+      expect(await ids(base)).toEqual(['a', 'b', 'c', 'd']);
+    }
+  });
+
+  it('what was merged before the account stopped the merge is not merged again, nor brought back once deleted there', async () => {
+    const failures: [string, unknown][] = [['a 401', refusal(401)], ['down', refusal()]];
+    for (const [name, failure] of failures) {
+      const base = createInMemoryProvider<any>([]);
+      let isDown = false;
+      let reads = 0;
+      const { account } = signIn(createInMemoryProvider<any>(['bad', 'c', 'd'].map((id) => p(id, id))), {
+        ...base,
+        getList: async (params) => { if (isDown) { isDown = false; throw failure; } return base.getList(params); },
+        getOne: async (id) => { reads += 1; return base.getOne(id); },
+        upsert: async (x: any) => { if (x.id === 'bad') { isDown = failure !== failures[0]![1]; throw failure; } return base.upsert!(x); },
+      });
+      for (let i = 0; i < 2; i++) await account.getList({}).catch(() => {});
+      expect(await ids(base), name).toEqual(['c', 'd']);
+      await base.delete('c');
+      reads = 0;
+      await account.getList({}).catch(() => {});
+      expect(await ids(base), name).toEqual(['d']);
+      expect(reads, name).toBe(1); // the bad one only
+    }
+  });
+
+  it('an error thrown again by a merge that did nothing marks nothing as merged', async () => {
+    const same = refusal(401); // one error object for every call, as a token refresh that is kept gives
+    const bases = { alice: createInMemoryProvider<any>([]), bob: createInMemoryProvider<any>([]) };
+    let user: 'alice' | 'bob' = 'alice';
+    let isBobDown = true;
+    const account = createAuthAwareProvider<any>({
+      local: createInMemoryProvider<any>(['a', 'b', 'z'].map((id) => p(id, id))),
+      remote: () => ({
+        key: user,
+        provider: user === 'alice'
+          ? { ...bases.alice, upsert: async (x: any) => { if (x.id === 'z') throw same; return bases.alice.upsert!(x); } }
+          : { ...bases.bob, getList: async (params) => { if (isBobDown) throw same; return bases.bob.getList(params); } },
+      }),
+      onMergeError: () => {},
+    });
+    await account.getList({});
+    expect(await ids(bases.alice)).toEqual(['a', 'b']);
+    user = 'bob';
+    await account.getList({}).catch(() => {});
+    isBobDown = false;
+    await account.getList({});
+    expect(await ids(bases.bob)).toEqual(['a', 'b', 'z']);
+  });
+
+  it('a merge of one\'s own that stops at another store marks nothing as merged into the account', async () => {
+    const [base, backup] = [createInMemoryProvider<any>([]), createInMemoryProvider<any>([])];
+    let isBackupDown = true;
+    const down = { ...backup, upsert: async (x: any) => { if (isBackupDown && x.id === 'z') throw refusal(401); return backup.upsert!(x); } };
+    const merge = mergeByUpdatedAt<any>({});
+    const account = createAuthAwareProvider<any>({
+      local: createInMemoryProvider<any>(['a', 'z'].map((id) => p(id, id))),
+      remote: () => ({ key: 'alice', provider: base }),
+      merge: async (records, remote, local) => { await merge(records, down, local); return merge(records, remote, local); },
+      onMergeError: () => {},
+    });
+    await account.getList({});
+    expect(await ids(base)).toEqual([]);
+    isBackupDown = false;
+    await account.getList({});
+    expect(await ids(base)).toEqual(['a', 'z']);
+  });
+
+  it('reports the error that stopped the merge, also when what was merged cannot be noted', async () => {
+    const base = createInMemoryProvider<any>([]);
+    const mergeState = { ...createInMemoryProvider<any>([]), upsert: async () => { throw new Error('disk full'); } };
+    const { errors, account } = signIn(createInMemoryProvider<any>([p('a', 'A'), p('z', 'Z')]), { ...base, upsert: async (x: any) => { if (x.id === 'z') throw refusal(401); return base.upsert!(x); } }, { mergeState });
+    await account.getList({});
+    expect(errors).toMatchObject([{ status: 401 }]);
+  });
+
   it('a failure that may pass is tried again after a wait that grows, not on every operation', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: 0 });
     const base = createInMemoryProvider<any>([]);
