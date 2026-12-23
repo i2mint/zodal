@@ -128,12 +128,17 @@ export interface SecretInspection {
 
 const key = (p: SecretPath) => JSON.stringify(p);
 
-/** The only names a record has whose keys are an enum or literals; `undefined`: any. */
+/** The only names a record has whose keys are an enum, literals or numbers (none of these is a secret name); `undefined`: any. */
 function keysOf(keyType: unknown): string[] | undefined {
   const def = (keyType as any)?._zod?.def;
   if (def?.type === 'enum') return Object.values(def.entries).map(String);
   if (def?.type === 'literal') return def.values.map(String);
-  return undefined;
+  if (def?.type === 'number') return [];
+  if (def?.type === 'union') {
+    const names = (def.options as unknown[]).map(keysOf);
+    return names.every((n) => n !== undefined) ? names.flat() : undefined;
+  }
+  return ZOD_WRAPPER_TYPES.has(def?.type) ? keysOf(def.innerType) : undefined;
 }
 
 /** Schemas whose values hold no names of their own, or that only step to another schema. Any other may hold any name. */
@@ -332,45 +337,71 @@ function subtreePublished(s: any, depth: number, seen: Set<unknown>, constants =
 /**
  * Is there, in this value of `schema`, a tuple of two that is one `[name, value]` pair with a secret name
  * (`z.tuple([z.string(), z.string()]).default(['Authorization', '...'])`)? `holdsSecretName` finds the pairs in a
- * list; one alone may as well be a sort (`['key', 'asc']`) or two names, so the schema has a say: a value that
- * is no free text, or anything marked public, is none.
+ * list. One alone may as well be a sort (`['key', 'asc']`) or two choices, so the schema has a say: it is no pair
+ * where the second item cannot be any text, or where the tuple or that item is marked public.
  */
-export function holdsSecretPair(schema: unknown, value: unknown, depth = 0): boolean {
-  if (value === null || typeof value !== 'object') return false;
-  if (depth > MAX_DEPTH) return true; // nobody can vouch for it
-  if (isMarkedPublic(schema)) return false;
-  const def = (schema as any)?._zod?.def;
-  const within = (inner: unknown, v: unknown = value) => holdsSecretPair(inner, v, depth + 1);
-  switch (def?.type) {
-    case 'object': {
-      const shape = typeof def.shape === 'function' ? def.shape() : def.shape;
-      return Object.entries(shape ?? {}).some(([k, field]) => within(field, (value as any)[k]));
+export function holdsSecretPair(schema: unknown, value: unknown): boolean {
+  /** Pairs already looked at, apart for those under a public mark: values and schemas may be shared, or cyclic. */
+  const seen = [new Map<unknown, Set<unknown>>(), new Map<unknown, Set<unknown>>()] as const;
+  const visit = (s: any, v: unknown, isPublic: boolean): boolean => {
+    if (v === null || typeof v !== 'object' || !s?._zod?.def) return false;
+    isPublic ||= metaOf(s)?.sensitivity === 'public';
+    const bySchema = seen[isPublic ? 1 : 0];
+    const values = bySchema.get(s) ?? new Set();
+    if (values.has(v)) return false;
+    bySchema.set(s, values.add(v));
+
+    const def = s._zod.def;
+    switch (def.type) {
+      case 'tuple': {
+        const itemAt = (i: number) => def.items?.[i] ?? def.rest;
+        return Array.isArray(v) && ((!isPublic && isSecretPair(v, itemAt(1))) || v.some((item, i) => visit(itemAt(i), item, false)));
+      }
+      case 'object': {
+        const shape = (typeof def.shape === 'function' ? def.shape() : def.shape) ?? {};
+        return Object.entries(v).some(([k, member]) => visit(Object.hasOwn(shape, k) ? shape[k] : def.catchall, member, false));
+      }
+      case 'array': case 'set': case 'record': case 'map':
+        return childrenOf(v).some((member) => visit(def.element ?? def.valueType, member, false));
+      default:
+        return standsFor(s).some((inner) => visit(inner, v, isPublic));
     }
-    case 'tuple': {
-      const items: unknown[] = def.items ?? [];
-      const at = (i: number) => items[i] ?? def.rest;
-      return Array.isArray(value) && (isSecretPair(value, at(1)) || value.some((v, i) => within(at(i), v)));
-    }
-    case 'array': case 'set': case 'record': case 'map':
-      return childrenOf(value).some((v) => within(def.element ?? def.valueType, v));
-    case 'union':
-      return (def.options ?? []).some((option: unknown) => within(option));
-    case 'intersection':
-      return within(def.left) || within(def.right);
-    default: {
-      const inner = peelZodWrapper(schema, { pipe: 'input', lazy: 'keep' });
-      return inner ? within(inner) : false;
-    }
+  };
+  try {
+    return visit(schema, value, false);
+  } catch {
+    return true; // a value that cannot be read (a getter that throws, nested too deep): nobody can vouch for it
   }
 }
 
-/** A secret name and a text, where the second item may be any text. */
+/** The schemas that say what a value of this one is: what it wraps, both sides of a pipe, every option. */
+function standsFor(schema: unknown): unknown[] {
+  const def = (schema as any)?._zod?.def;
+  if (def?.type === 'pipe') return [def.in, def.out];
+  if (def?.type === 'union') return def.options ?? [];
+  if (def?.type === 'intersection') return [def.left, def.right];
+  const inner = peelZodWrapper(schema);
+  return inner ? [inner] : [];
+}
+
+const SORT_DIRECTION = /^(?:asc|desc)(?:ending)?(?: nulls (?:first|last))?$/i;
+
+/** Two items: a secret name, and a text that is no sort direction, where the schema of the second allows any text. */
 function isSecretPair([name, text, ...more]: unknown[], second: unknown): boolean {
   if (more.length || typeof name !== 'string' || typeof text !== 'string' || !text) return false;
-  if (!isSecretName(name) || name.toLowerCase() === 'key' || /^(?:asc|desc)(?:ending)?\b/i.test(text) || isMarkedPublic(second)) return false;
-  let s: any = second;
-  for (let i = 0; s && i < MAX_DEPTH && s._zod?.def?.type !== 'string'; i++) s = peelZodWrapper(s, { pipe: 'input', lazy: 'keep' });
-  return s?._zod?.def?.type === 'string' || ['any', 'unknown', 'union'].includes((second as any)?._zod?.def?.type);
+  // `['key', 'value']`: what two columns are called.
+  if (!isSecretName(name) || name.toLowerCase() === 'key' || SORT_DIRECTION.test(text)) return false;
+  return !isMarkedPublic(second) && allowsAnyText(second);
+}
+
+/** Schemas that allow no text, or only those they list. */
+const CLOSED = new Set(['enum', 'literal', 'number', 'int', 'bigint', 'boolean', 'date', 'symbol', 'undefined', 'null', 'void', 'never', 'nan']);
+
+function allowsAnyText(schema: unknown, seen = new Set<unknown>()): boolean {
+  if (seen.has(schema) || CLOSED.has((schema as any)?._zod?.def?.type)) return false;
+  seen.add(schema);
+  const inner = standsFor(schema);
+  return inner.length === 0 || inner.some((s) => allowsAnyText(s, seen));
 }
 
 /** Does this schema (through wrappers) hold named members: an object, or a union/intersection of objects? */
