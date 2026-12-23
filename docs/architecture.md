@@ -41,7 +41,7 @@ zodal/
 **6-layer inference** (lowest to highest precedence):
 1. Type defaults — `z.string()` → sortable, searchable
 2. Validation refinements — `.email()` → email widget
-3. Name heuristics — `password` → hidden, `createdAt` → not editable
+3. Name heuristics — `password`, `accessToken`, `clientSecret` → hidden (`isSecretName`, or `.meta({ sensitivity: 'secret' })`; `'public'` shows it), `createdAt` → not editable
 4. `.meta()` annotations — explicit Zod metadata
 5. `affordanceRegistry` — external registry, survives `.optional()` wrapping
 6. `CollectionConfig.fields` — explicit config overrides, always wins

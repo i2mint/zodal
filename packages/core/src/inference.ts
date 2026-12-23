@@ -14,6 +14,8 @@ import { peelZodWrapper, zodPipeKind } from './zod-unwrap.js';
 import type { ChoiceArity, ChoiceData, ChoiceOption, FieldAffordance, FilterType, SortDirection, AggregationFn, InferenceTrace, InferenceStep } from './types.js';
 import type { AffordanceRegistry } from './registry.js';
 import { contentStartsOver, inferSticky, ISO_DATE_FORMATS } from './field-history.js';
+import { isSecretName } from './sensitivity.js';
+import { isMarkedPublic, isMarkedSecret } from './schema-secrets.js';
 
 // ============================================================================
 // Schema Introspection Helpers
@@ -765,7 +767,10 @@ const ID_SUFFIX_PATTERNS = /(_id|Id|ID|_key|Key)$/;
 const CREATED_PATTERNS = /^(created_?at|creation_?date|date_?created|ctime)$/i;
 const UPDATED_PATTERNS = /^(updated_?at|modified_?at|last_?modified|mtime|changed_?at)$/i;
 const DELETED_PATTERNS = /^(deleted_?at|removed_?at)$/i;
-const SECRET_PATTERNS = /^(password|secret|token|api_?key|access_?key|private_?key|hash|salt)$/i;
+/** Secret in a record, though `isSecretName` does not know them alone: what a password is stored as. */
+const STORED_SECRET_PATTERNS = /^(hash|salt)$/i;
+/** A record's `key` is what names it (see `ID_PATTERNS`), where an option's is a secret. */
+const RECORD_KEY = /^key$/i;
 const EMAIL_PATTERNS = /^(email|e_?mail)$/i;
 const NAME_PATTERNS = /^(name|title|label|display_?name|full_?name|username)$/i;
 const DESCRIPTION_PATTERNS = /^(description|summary|body|content|text|bio|about|notes)$/i;
@@ -775,10 +780,20 @@ const CONTENT_ROLE_PATTERNS = /^(attachment|file|blob|binary|payload|raw_?data|m
 const CONTENT_ROLE_SUFFIX = /_(attachment|file|blob|binary|upload)$/i;
 
 /**
+ * Is this field of a record a secret: marked `.meta({ sensitivity: 'secret' })`, or named like one and
+ * not marked `'public'`? The rule for names is the options form's (`isSecretName`), but for a record's `key`.
+ */
+function isSecretField(key: string, schema: z.ZodType): boolean {
+  if (isMarkedSecret(schema)) return true;
+  const isNamedSecret = STORED_SECRET_PATTERNS.test(key) || (isSecretName(key) && !RECORD_KEY.test(key));
+  return isNamedSecret && !isMarkedPublic(schema);
+}
+
+/**
  * Refine defaults based on field name heuristics. A closed choice (`isChoice`) is never free text
  * or an upload, whatever its name: a `description` or a `media` that is an enum is still picked.
  */
-function refineByFieldName(key: string, defaults: FieldAffordance, isChoice: boolean): FieldAffordance {
+function refineByFieldName(key: string, schema: z.ZodType, defaults: FieldAffordance, isChoice: boolean): FieldAffordance {
   const refined = { ...defaults };
 
   if (ID_PATTERNS.test(key) || ID_SUFFIX_PATTERNS.test(key)) {
@@ -802,14 +817,6 @@ function refineByFieldName(key: string, defaults: FieldAffordance, isChoice: boo
 
   if (DELETED_PATTERNS.test(key)) {
     refined.editable = false;
-    refined.visible = false;
-  }
-
-  if (SECRET_PATTERNS.test(key)) {
-    refined.readable = false;
-    refined.searchable = false;
-    refined.sortable = false;
-    refined.filterable = false;
     refined.visible = false;
   }
 
@@ -852,6 +859,18 @@ function refineByFieldName(key: string, defaults: FieldAffordance, isChoice: boo
     refined.detailOnly = true;
   }
 
+  // Last: nothing another name rule says may show a secret, or let its values be searched, sorted or counted.
+  if (isSecretField(key, schema)) {
+    refined.readable = false;
+    refined.searchable = false;
+    refined.sortable = false;
+    refined.filterable = false;
+    refined.groupable = false;
+    if (refined.aggregatable) refined.aggregatable = false;
+    refined.summaryField = false;
+    refined.visible = false;
+  }
+
   return refined;
 }
 
@@ -865,7 +884,8 @@ function refineByFieldName(key: string, defaults: FieldAffordance, isChoice: boo
  * Inference layers (later layers override earlier):
  * 1. Type-based defaults (string → searchable, number → range filterable, etc.)
  * 2. Validation-based refinements (email → email widget, uuid → not editable)
- * 3. Name-based heuristics (id → hidden, createdAt → not editable, password → not readable)
+ * 3. Name-based heuristics (id → hidden, createdAt → not editable, password → not readable),
+ *    and the `sensitivity` a field is marked with
  * 4. Zod .meta() annotations (explicit overrides from the developer)
  *
  * `resolved.choices` are the field's curated choices once every layer is merged (as
@@ -884,7 +904,7 @@ export function inferFieldAffordances(key: string, schema: z.ZodType, resolved: 
   affordances = refineByValidations(schema, affordances, isChoice);
 
   // Layer 3: Name-based heuristics
-  affordances = refineByFieldName(key, affordances, isChoice);
+  affordances = refineByFieldName(key, schema, affordances, isChoice);
 
   // Layer 4: Zod .meta() annotations (if any)
   const meta = getZodMeta(schema);
@@ -992,7 +1012,7 @@ export function inferFieldAffordancesWithTrace(
   const afterValidation = refineByValidations(schema, { ...afterType }, isChoice);
 
   // Layer 3: Name-based heuristics
-  const afterName = refineByFieldName(key, { ...afterValidation }, isChoice);
+  const afterName = refineByFieldName(key, schema, { ...afterValidation }, isChoice);
 
   // Layer 4: Zod .meta() annotations
   let afterMeta = { ...afterName };
@@ -1046,7 +1066,7 @@ export function inferFieldAffordancesWithTrace(
       layers.push({
         layer: 'name',
         value: nameVal,
-        reason: `field name '${key}' matched heuristic pattern`,
+        reason: isMarkedSecret(schema) ? `field '${key}' is marked secret` : `field name '${key}' matched heuristic pattern`,
       });
     }
 
