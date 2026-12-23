@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { defineCollection } from '@zodal/core';
 import { toColumnDefs } from '../src/generators/column-defs.js';
-import { toFormConfig } from '../src/generators/form-config.js';
+import { isReadOnlyList, toFormConfig } from '../src/generators/form-config.js';
 import { toOptionsFormConfig } from '../src/generators/options-form-config.js';
 import { toFilterConfig } from '../src/generators/filter-config.js';
 
@@ -448,6 +448,27 @@ describe('toFormConfig — tag fields', () => {
     expect(seen(toFormConfig(defineCollection(z.object(shape))))).toEqual(expected);
     expect(seen(toOptionsFormConfig(z.object(shape)))).toEqual(expected);
     expect(toFormConfig(defineCollection(z.object({ name: z.string() })))[0]).not.toHaveProperty('elementType');
+  });
+
+  it('goes by what an element takes: text that the schema reads itself stays text', () => {
+    const elements = {
+      coerced: z.coerce.date(), piped: z.string().pipe(z.coerce.date()), counted: z.string().pipe(z.coerce.number()), read: z.string().transform(Number).pipe(z.number()),
+      both: z.string().and(z.string().min(2)), sizes: z.union([z.number(), z.bigint()]), shapes: z.discriminatedUnion('k', [z.object({ k: z.literal('a') }), z.object({ k: z.literal('b') })]),
+      dated: z.union([z.date(), z.object({ a: z.string() })]), named: z.union([z.string(), z.object({ a: z.string() })]),
+    };
+    const fields = toOptionsFormConfig(z.object(Object.fromEntries(Object.entries(elements).map(([k, element]) => [k, z.array(element)]))));
+    expect(Object.fromEntries(fields.map((f) => [f.name, [f.elementType, f.allowCreate]]))).toEqual({
+      coerced: ['string', true], piped: ['string', true], counted: ['string', true], read: ['string', true],
+      both: ['string', true], sizes: ['number', true], shapes: ['object', false],
+      dated: ['date', false], named: ['string', true],
+    });
+  });
+
+  it('a list is read-only when it takes no text and offers no choice', () => {
+    expect(isReadOnlyList({ elementType: 'date' })).toBe(true);
+    expect(isReadOnlyList({ elementType: 'date', options: [{ value: '2026-01-01', label: 'New year' }] })).toBe(false);
+    expect(isReadOnlyList({ elementType: 'number' })).toBe(false);
+    expect(isReadOnlyList({})).toBe(false);
   });
 
   it('a numeric enum array does not crash the form, and filter/columns carry the vocabulary too', () => {

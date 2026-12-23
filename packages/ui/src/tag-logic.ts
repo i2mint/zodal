@@ -46,15 +46,15 @@ export interface TagMessages {
   allOf: string;
 }
 
-/** What an element's Zod type is called in a message, where its own name is not a word for everyone. */
-const ELEMENT_NAMES: Readonly<Record<string, string>> = { int: 'number', float: 'number', bigint: 'whole number', boolean: 'choice: type true or false' };
+/** What typed text is not, by the element's Zod type. */
+const NOT_OF_TYPE: Readonly<Record<string, string>> = { number: 'is not a number', bigint: 'is not a whole number', boolean: 'is neither true nor false' };
 
 export const DEFAULT_TAG_MESSAGES: TagMessages = {
   added: (label) => `${label} added`,
   removed: (label) => `${label} removed`,
   duplicate: (label) => `${label} is already added`,
   notAllowed: (label) => `${label} is not one of the allowed values`,
-  wrongType: (label, elementType) => `${label} is not a ${ELEMENT_NAMES[elementType] ?? elementType}`,
+  wrongType: (label, elementType) => `${label} ${NOT_OF_TYPE[elementType] ?? 'cannot be added here'}`,
   remove: (label) => `Remove ${label}`,
   selected: (fieldLabel) => `Selected ${fieldLabel}`,
   suggestions: (fieldLabel) => `${fieldLabel} suggestions`,
@@ -90,7 +90,9 @@ export const DEFAULT_TAG_SETTINGS: TagSettings = {
 };
 
 /** Merge partial settings (and partial messages) over the defaults. */
-export function resolveTagSettings(settings: Partial<TagSettings> = {}): TagSettings {
+export function resolveTagSettings(
+  settings: Partial<Omit<TagSettings, 'messages'>> & { messages?: Partial<TagMessages> } = {},
+): TagSettings {
   return {
     ...DEFAULT_TAG_SETTINGS,
     ...settings,
@@ -163,8 +165,8 @@ export type DraftResolution =
  * allowed choice's value or label commits that choice (its `raw`); anything else
  * is a new value, accepted only when `allowCreate` is true, and read by the
  * field's `elementType` (a number for a number element, refused as `'wrongType'`
- * when it is not one; text when no type is given). A value already selected is
- * refused as a duplicate.
+ * when it is not one; text when no type is given). So is a suggestion, which is
+ * text too. A value already selected is refused as a duplicate.
  */
 export function resolveDraft(
   draft: string,
@@ -179,13 +181,12 @@ export function resolveDraft(
   if (!text) return { ok: false, reason: 'empty', label: text };
   const lower = text.toLowerCase();
   const match = choices.find((o) => o.value.toLowerCase() === lower || o.label.toLowerCase() === lower);
-  const label = match ? match.label : text;
-  if (!match && !allowCreate) return { ok: false, reason: 'notAllowed', label };
-  const value = match ? optionRaw(match) : readElement(text, elementType);
-  if (value === undefined) return { ok: false, reason: 'wrongType', label };
-  if (selected.some((v) => tagKey(v) === tagKey(value))) return { ok: false, reason: 'duplicate', label };
-  return { ok: true, value, label };
+  if (match) return resolveChoice(match, selected, { elementType });
+  if (!allowCreate) return { ok: false, reason: 'notAllowed', label: text };
+  return resolveChoice({ value: text, label: text }, selected, { elementType });
 }
+
+const DECIMAL_TEXT = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
 
 /** Typed text as an element of this Zod type; `undefined` when it is none. */
 function readElement(text: string, elementType: string | undefined): TagValue | undefined {
@@ -193,17 +194,23 @@ function readElement(text: string, elementType: string | undefined): TagValue | 
   if (elementType === 'bigint') return /^[+-]?\d+$/.test(text) ? BigInt(text.replace('+', '')) : undefined;
   if (elementType === 'boolean') return /^(true|false)$/i.test(text) ? text.toLowerCase() === 'true' : undefined;
   if (elementType === undefined || !NUMERIC_TYPES.has(elementType)) return text;
-  const number = Number(text);
-  return Number.isFinite(number) ? number : undefined;
+  const number = DECIMAL_TEXT.test(text) ? Number(text) : NaN;
+  // A whole number that JavaScript cannot hold would be stored as another one.
+  return !Number.isFinite(number) || (/^[+-]?\d+$/.test(text) && !Number.isSafeInteger(number)) ? undefined : number || 0; // no -0
 }
 
-/** Commit a choice the user picked from a list (not typed). Refuses duplicates. */
-export function resolveChoice(option: TagOption, selected: readonly unknown[]): DraftResolution {
-  const value = optionRaw(option);
-  if (selected.some((v) => tagKey(v) === tagKey(value))) {
-    return { ok: false, reason: 'duplicate', label: option.label };
-  }
-  return { ok: true, value, label: option.label };
+/**
+ * Commit a choice the user picked from a list (not typed). Refuses duplicates. A suggestion is text: give
+ * `elementType` to have it read as the field's elements are, as in {@link resolveDraft}.
+ */
+export function resolveChoice(option: TagOption, selected: readonly unknown[], { elementType }: { elementType?: string } = {}): DraftResolution {
+  const isText = !('kind' in option && option.kind) && !('raw' in option && option.raw !== undefined);
+  const value = isText ? readElement(option.value, elementType) : optionRaw(option);
+  // Text that was read as something else and stands for itself (`1e3`) is shown as what it is now.
+  const label = isText && option.label === option.value && value !== undefined ? tagKey(value) : option.label;
+  if (value === undefined) return { ok: false, reason: 'wrongType', label };
+  if (selected.some((v) => tagKey(v) === tagKey(value))) return { ok: false, reason: 'duplicate', label };
+  return { ok: true, value, label };
 }
 
 /** Split typed or pasted text into tags: commas and newlines separate, blanks are dropped. */
