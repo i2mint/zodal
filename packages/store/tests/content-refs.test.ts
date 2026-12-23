@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { isContentRef } from '@zodal/core';
-import { contentToWrite, createBifurcatedProvider, createInMemoryBlobProvider, createInMemoryProvider, createTieredProvider, isRefTo } from '../src/index.js';
+import { contentToWrite, createBifurcatedProvider, createInMemoryBlobProvider, createInMemoryProvider, isRefTo } from '../src/index.js';
 import { contentContract, ContractViolation, type ContractRow } from '../src/testing.js';
 import type { DataProvider } from '../src/index.js';
 
@@ -43,27 +43,6 @@ describe('bifurcated provider: content contract', () => {
 
 describe('a store of content alone, which holds no records', async () => {
   for (const c of await contentContract({ make: () => createInMemoryBlobProvider<ContractRow>([]) })) (c.skip ? it.skip : it)(c.name, c.run);
-});
-
-describe('a tiered cache whose hot tier keeps content apart', () => {
-  it('caches an item that the cold tier gives with references, and serves it offline', async () => {
-    const seed = [{ id: '1', name: 'One' }] as any[];
-    const full = { ...ref('1'), url: 'https://cdn.example/1' };
-    const cold = createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider(seed), contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'], toContentRef: () => full as any });
-    const hot = createBifurcatedProvider<any>({ metadataProvider: createInMemoryProvider<any>([]), contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] });
-    const errors: unknown[] = [];
-    let online = true;
-    const p = createTieredProvider<any>({
-      hot,
-      cold: { ...cold, getOne: async (id) => (online ? cold.getOne(id) : Promise.reject(new Error('fetch failed'))) },
-      onCacheError: (error) => errors.push(error),
-    });
-    await p.getOne('1');
-    expect((await p.getOne('1')).body).toEqual(full); // online, a second read says as much as the first
-    online = false;
-    expect(await p.getOne('1')).toEqual({ id: '1', name: 'One', body: ref('1') });
-    expect(errors).toEqual([]);
-  });
 });
 
 describe('the content contract catches a provider that stores references', () => {

@@ -22,7 +22,6 @@
  * `at` into the record and leaves the other fields alone.
  */
 
-import { isContentRef } from '@zodal/core';
 import { isNotFound } from './not-found.js';
 import type { DataProvider, GetListParams, GetListResult, DataChangeEvent } from './data-provider.js';
 import type { ProviderCapabilities } from './capabilities.js';
@@ -308,23 +307,6 @@ export function createTieredProvider<T extends Record<string, any>>(
     await forget(selectEvictions(residents, maxItems));
   }
 
-  /**
-   * The fields whose content the hot tier keeps apart. It refuses a reference to content it does not have,
-   * and answers with references of its own, without the `url` or size of the cold tier's. So its copies
-   * are not what the cold tier gives: they are served only when that cannot be reached.
-   */
-  const heldApart = () => hot.getCapabilities?.().contentFields ?? [];
-
-  /** `items` without the references that the hot tier would refuse. Content it already has of such a field stays as it was. */
-  function forHot(items: T[]): T[] {
-    const fields = heldApart();
-    if (!fields.length) return items;
-    return items.map((item) => {
-      const refs = fields.filter((field) => isContentRef(item[field]));
-      return refs.length ? (Object.fromEntries(Object.entries(item).filter(([key]) => !refs.includes(key))) as T) : item;
-    });
-  }
-
   let checkedIds = false;
   /**
    * Cache `items` (marking them used unless `touchThem` is false), then trim once to budget.
@@ -356,7 +338,7 @@ export function createTieredProvider<T extends Record<string, any>>(
           : ids.map(() => t);
       await touchAll(ids, at);
     }
-    await putMany(hot, forHot(unique), idOf);
+    await putMany(hot, unique, idOf);
     if (!checkedIds) {
       const id = ids[0]!;
       const copy = await cachedCopy(id);
@@ -422,7 +404,7 @@ export function createTieredProvider<T extends Record<string, any>>(
       const cachedItem = copy === 'unknown' ? undefined : copy.item;
       const mark = doubtful.get(String(id));
       const isSettled = !writing.has(String(id));
-      if (cachedItem !== undefined && !mark && !heldApart().length && isFresh(cachedItem)) {
+      if (cachedItem !== undefined && !mark && isFresh(cachedItem)) {
         await cacheJob(() => touch(id));
         return cachedItem;
       }
