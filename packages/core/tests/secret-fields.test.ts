@@ -11,7 +11,7 @@ const open = (s: z.ZodType) => s.meta({ sensitivity: 'public' });
 describe('secret fields of a collection', () => {
   it.each([
     'password', 'secret', 'token', 'apiKey', 'api_key', 'accessKey', 'privateKey', 'hash', 'salt',
-    'accessToken', 'refresh_token', 'clientSecret', 'passwordHash', 'databaseUrl', 'supabaseKey',
+    'accessToken', 'refresh_token', 'clientSecret', 'passwordHash', 'databaseUrl', 'supabaseKey', 'keys',
   ])('hides %s, by its name', (name) => {
     expect(inferFieldAffordances(name, z.string())).toMatchObject(HIDDEN);
     expect(inferFieldAffordances(name, z.string().optional())).toMatchObject(HIDDEN);
@@ -39,11 +39,54 @@ describe('secret fields of a collection', () => {
   });
 
   it('leaves ordinary fields alone', () => {
-    for (const name of ['key', 'sortKey', 'publicKey', 'nextPageToken', 'maxTokens', 'hasPassword', 'title', 'userId']) {
+    for (const name of ['key', '_key', 'sortKey', 'publicKey', 'nextPageToken', 'maxTokens', 'hasPassword', 'title', 'userId']) {
       const shown = inferFieldAffordances(name, z.string());
       expect(shown.readable, name).not.toBe(false);
       expect(shown.filterable, name).not.toBe(false);
     }
+  });
+
+  it('goes by the name only where the type may hold a secret', () => {
+    const isHidden = (name: string, s: z.ZodType) => inferFieldAffordances(name, s).readable === false;
+    expect(isHidden('tokens', z.number())).toBe(false);
+    expect(isHidden('newTokens', z.int().optional())).toBe(false);
+    expect(isHidden('pin', z.boolean())).toBe(false);
+    expect(isHidden('auth', z.enum(['oauth', 'none']))).toBe(false);
+    expect(isHidden('tokens', z.string())).toBe(true);
+    expect(isHidden('pin', z.number())).toBe(true);
+    expect(isHidden('pin', secret(z.boolean()))).toBe(true);
+  });
+
+  it('finds the mark wherever the value may come from', () => {
+    const marked = z.string().meta({ sensitivity: 'secret' });
+    for (const [where, s] of Object.entries({
+      preprocess: z.preprocess((v) => v, marked),
+      output: z.string().pipe(marked),
+      option: z.union([z.number(), marked]),
+      items: z.array(marked),
+      values: z.record(z.string(), marked),
+      tuple: z.tuple([z.number(), marked]),
+      lazy: z.lazy(() => marked),
+    })) {
+      expect(inferFieldAffordances('note', s), where).toMatchObject(HIDDEN);
+    }
+    expect(inferFieldAffordances('note', z.object({ inner: marked })).readable).not.toBe(false);
+  });
+
+  it('takes a schema that cannot be read yet, or that has no end', () => {
+    let later: z.ZodType | undefined;
+    const notYet = z.lazy(() => { if (!later) throw new ReferenceError('not yet'); return later; });
+    const endless = (): z.ZodType => z.lazy(() => z.union([z.string(), z.array(endless())]));
+    const c = defineCollection(z.object({ id: z.string(), child: notYet, tree: endless() }));
+    expect(c.fieldAffordances.child.readable).not.toBe(false);
+    expect(c.fieldAffordances.tree.readable).not.toBe(false);
+    later = z.string();
+  });
+
+  it('says nothing of how to show what is not shown', () => {
+    const { detailOnly, truncate } = inferFieldAffordances('file', secret(z.string()));
+    expect([detailOnly, truncate]).toEqual([undefined, undefined]);
+    expect(inferFieldAffordances('body', secret(z.string())).truncate).toBeUndefined();
   });
 
   it('lets an explicit annotation or a field config win', () => {
@@ -56,15 +99,21 @@ describe('secret fields of a collection', () => {
     const labelOf = (shape: z.ZodRawShape) => defineCollection(z.object({ id: z.string(), ...shape })).labelField;
     expect(labelOf({ accessToken: z.string(), body: z.string() })).toBe('body');
     expect(labelOf({ name: secret(z.string()), city: z.string() })).toBe('city');
+    expect(labelOf({ name: secret(z.string()) })).toBe('id');
+    const label = (shape: z.ZodRawShape, idField: string) => defineCollection(z.object(shape), { idField }).labelField;
+    expect(label({ token: z.string(), userId: z.string(), createdAt: z.date() }, 'userId')).toBe('userId');
+    expect(label({ accessToken: z.string(), expiresAt: z.date() }, 'accessToken')).toBe('expiresAt');
+    expect(label({ accessToken: z.string() }, 'accessToken')).toBe('accessToken');
   });
 
   it('explains a hidden field by its name or by its mark', () => {
-    const c = defineCollection(z.object({ id: z.string(), refreshToken: z.string(), note: secret(z.string()) }));
-    const why = (field: string) => {
-      const trace = [c.explain(field)].flat().find((t: any) => t.affordance === 'visible') as any;
+    const c = defineCollection(z.object({ id: z.string(), refreshToken: z.string(), note: secret(z.string()), email: secret(z.string()) }));
+    const why = (field: string, affordance = 'visible') => {
+      const trace = [c.explain(field)].flat().find((t: any) => t.affordance === affordance) as any;
       return trace.layers.find((l: any) => l.layer === 'name').reason;
     };
     expect(why('refreshToken')).toContain('refreshToken');
     expect(why('note')).toContain('marked secret');
+    expect(why('email', 'editWidget')).not.toContain('marked secret');
   });
 });

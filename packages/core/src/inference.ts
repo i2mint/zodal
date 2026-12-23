@@ -15,7 +15,7 @@ import type { ChoiceArity, ChoiceData, ChoiceOption, FieldAffordance, FilterType
 import type { AffordanceRegistry } from './registry.js';
 import { contentStartsOver, inferSticky, ISO_DATE_FORMATS } from './field-history.js';
 import { isSecretName } from './sensitivity.js';
-import { isMarkedPublic, isMarkedSecret } from './schema-secrets.js';
+import { isMarkedPublic, mayBeMarkedSecret } from './schema-secrets.js';
 
 // ============================================================================
 // Schema Introspection Helpers
@@ -770,7 +770,9 @@ const DELETED_PATTERNS = /^(deleted_?at|removed_?at)$/i;
 /** Secret in a record, though `isSecretName` does not know them alone: what a password is stored as. */
 const STORED_SECRET_PATTERNS = /^(hash|salt)$/i;
 /** A record's `key` is what names it (see `ID_PATTERNS`), where an option's is a secret. */
-const RECORD_KEY = /^key$/i;
+const RECORD_KEY = /^_?key$/i;
+/** A number under such a name counts them (`tokens`, `newTokens`). */
+const COUNTED_TOKENS = /tokens$/i;
 const EMAIL_PATTERNS = /^(email|e_?mail)$/i;
 const NAME_PATTERNS = /^(name|title|label|display_?name|full_?name|username)$/i;
 const DESCRIPTION_PATTERNS = /^(description|summary|body|content|text|bio|about|notes)$/i;
@@ -779,14 +781,32 @@ const STATUS_PATTERNS = /^(status|state|phase|stage)$/i;
 const CONTENT_ROLE_PATTERNS = /^(attachment|file|blob|binary|payload|raw_?data|media|document_?content|source_?file|upload)$/i;
 const CONTENT_ROLE_SUFFIX = /_(attachment|file|blob|binary|upload)$/i;
 
+/** What a secret field is by default. */
+const SECRET_DEFAULTS = {
+  readable: false,
+  visible: false,
+  searchable: false,
+  sortable: false,
+  filterable: false,
+  groupable: false,
+  summaryField: false,
+} as const satisfies Partial<FieldAffordance>;
+
+/** Can no value of this schema be a secret, whatever the field's name: a yes or no, one of a few known words, a count? */
+function holdsNoSecret(key: string, schema: z.ZodType): boolean {
+  const type = getZodBaseType(schema);
+  return type === 'boolean' || type === 'enum' || (/^(number|int|bigint)$/.test(type) && COUNTED_TOKENS.test(key));
+}
+
 /**
- * Is this field of a record a secret: marked `.meta({ sensitivity: 'secret' })`, or named like one and
- * not marked `'public'`? The rule for names is the options form's (`isSecretName`), but for a record's `key`.
+ * Is this field of a record a secret: marked `.meta({ sensitivity: 'secret' })`, or named like one, able to
+ * hold one and not marked `'public'`? The rule for names is the options form's (`isSecretName`), but for a
+ * record's `key`.
  */
 function isSecretField(key: string, schema: z.ZodType): boolean {
-  if (isMarkedSecret(schema)) return true;
+  if (mayBeMarkedSecret(schema)) return true;
   const isNamedSecret = STORED_SECRET_PATTERNS.test(key) || (isSecretName(key) && !RECORD_KEY.test(key));
-  return isNamedSecret && !isMarkedPublic(schema);
+  return isNamedSecret && !holdsNoSecret(key, schema) && !isMarkedPublic(schema);
 }
 
 /**
@@ -861,14 +881,11 @@ function refineByFieldName(key: string, schema: z.ZodType, defaults: FieldAfford
 
   // Last: nothing another name rule says may show a secret, or let its values be searched, sorted or counted.
   if (isSecretField(key, schema)) {
-    refined.readable = false;
-    refined.searchable = false;
-    refined.sortable = false;
-    refined.filterable = false;
-    refined.groupable = false;
+    Object.assign(refined, SECRET_DEFAULTS);
     if (refined.aggregatable) refined.aggregatable = false;
-    refined.summaryField = false;
-    refined.visible = false;
+    // How to show it: it is not shown.
+    delete refined.detailOnly;
+    delete refined.truncate;
   }
 
   return refined;
@@ -1014,6 +1031,8 @@ export function inferFieldAffordancesWithTrace(
   // Layer 3: Name-based heuristics
   const afterName = refineByFieldName(key, schema, { ...afterValidation }, isChoice);
 
+  const isHiddenByMark = mayBeMarkedSecret(schema);
+
   // Layer 4: Zod .meta() annotations
   let afterMeta = { ...afterName };
   const meta = getZodMeta(schema);
@@ -1066,7 +1085,7 @@ export function inferFieldAffordancesWithTrace(
       layers.push({
         layer: 'name',
         value: nameVal,
-        reason: isMarkedSecret(schema) ? `field '${key}' is marked secret` : `field name '${key}' matched heuristic pattern`,
+        reason: isHiddenByMark && (prop in SECRET_DEFAULTS || prop === 'aggregatable') ? `field '${key}' is marked secret` : `field name '${key}' matched heuristic pattern`,
       });
     }
 

@@ -65,6 +65,32 @@ export function isMarkedSecret(schema: unknown): boolean {
   return false;
 }
 
+/** How many schemas {@link mayBeMarkedSecret} looks at: a `z.lazy` may make new ones without end. */
+const MAX_VALUE_SCHEMAS = 1000;
+
+/**
+ * May a value of this schema be, or be a list or record of, something marked secret: the schema itself, either
+ * side of a pipe, an option of a union, an item? An object's own fields are not looked at. Unlike
+ * {@link isMarkedSecret} it never throws: a `z.lazy` that cannot be resolved yet has no mark.
+ */
+export function mayBeMarkedSecret(schema: unknown): boolean {
+  const seen = new Set<unknown>();
+  const visit = (s: any): boolean => {
+    const def = s?._zod?.def;
+    if (!def || seen.has(s) || seen.size >= MAX_VALUE_SCHEMAS) return false;
+    seen.add(s);
+    if (markedHere(s)) return true;
+    const inside =
+      def.type === 'pipe' ? [def.in, def.out]
+      : def.type === 'union' ? def.options
+      : def.type === 'intersection' ? [def.left, def.right]
+      : def.type === 'tuple' ? [...def.items, def.rest]
+      : [peelZodWrapper(s) ?? def.element ?? def.valueType];
+    return inside.some(visit);
+  };
+  return visit(schema);
+}
+
 /** A default, a catch value or examples on this schema or any wrapper of it: what would be published with it. */
 function publishedValues(schema: unknown): unknown[] {
   const found: unknown[] = [];
