@@ -57,23 +57,26 @@ export function zodPipeKind(schema: unknown): 'plain' | 'codec' | 'transform' | 
  * The schema of a `z.lazy`, by its `_zod`; throws what its getter throws.
  *
  * Zod caches it on `_zod.innerType`, so the getter runs once. But after a getter that threw,
- * Zod may keep `undefined` there for good, and the schema would never parse again: then the
- * property is made anew, to ask the getter until it answers.
+ * or that had nothing to give yet, Zod may keep `undefined` there for good, and the schema
+ * would never parse again: then the property is made anew, to ask the getter until it answers.
  */
 function resolveLazy(zod: any): z.ZodType {
+  const askAgain = () =>
+    Object.defineProperty(zod, 'innerType', {
+      configurable: true,
+      get() {
+        const value = zod.def.getter();
+        if (value) Object.defineProperty(zod, 'innerType', { configurable: true, writable: true, value });
+        return value;
+      },
+    });
   try {
     if (zod.innerType) return zod.innerType;
-  } catch {
-    // Asked again below, where the error goes to the caller.
+  } catch (error) {
+    askAgain();
+    throw error;
   }
-  Object.defineProperty(zod, 'innerType', {
-    configurable: true,
-    get() {
-      const value = zod.def.getter();
-      Object.defineProperty(zod, 'innerType', { configurable: true, writable: true, value });
-      return value;
-    },
-  });
+  askAgain();
   return zod.innerType;
 }
 

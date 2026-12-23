@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { defineCollection, inferFieldAffordances } from '../src/index.js';
+import { defineCollection, inferFieldAffordances, peelZodWrapper } from '../src/index.js';
 
 const HIDDEN = { readable: false, visible: false, searchable: false, sortable: false, filterable: false, groupable: false };
 const secret = (s: z.ZodType) => s.meta({ sensitivity: 'secret' });
@@ -95,6 +95,22 @@ describe('secret fields of a collection', () => {
     later = z.string();
     const row = { id: '1', child: 'a', byName: { b: 'b' }, tree: ['c'] };
     expect(schema.parse(row)).toEqual(row);
+  });
+
+  it('takes a schema that is still undefined', () => {
+    let later: z.ZodType | undefined;
+    const schema = z.object({ id: z.string(), child: z.lazy(() => later as z.ZodType) });
+    defineCollection(schema);
+    later = z.string();
+    expect(schema.parse({ id: '1', child: 'a' })).toEqual({ id: '1', child: 'a' });
+  });
+
+  it('asks a lazy schema that throws no more than once at a time', () => {
+    let asked = 0;
+    const never = z.lazy((): z.ZodType => { asked++; throw new ReferenceError('not yet'); });
+    expect(peelZodWrapper(never)).toBeUndefined();
+    expect(asked).toBe(1);
+    expect(() => peelZodWrapper(never, { lazy: 'strict' })).toThrow('not yet');
   });
 
   it('asks a lazy schema once for what it is', () => {
