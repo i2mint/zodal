@@ -7,14 +7,15 @@
  */
 
 import type { DataProvider } from './data-provider.js';
-import { trashOf } from './trash.js';
+import { trashOf, type TrashProvider } from './trash.js';
 
 /**
  * `provider`, whose text search looks in the searchable fields of `collection`. A provider that was given its own
  * `searchFields` keeps them, and one whose server searches decides by itself.
  *
  * Wrap a provider made of others (`createTieredProvider`, `createAuthAwareProvider`, `createBifurcatedProvider`), not
- * one of its parts: each part searches for itself, a cache when the network is down. `withTrash` goes around it. Use the
+ * one of its parts: each part searches for itself, a cache when the network is down. `withTrash` goes around it; a Trash
+ * that a provider only passes on (a tiered one, of the server's) is searched the same way. Use the
  * result everywhere: what "select all matching" acts on is then what the list shows. A collection with no searchable
  * field finds nothing. Of a class instance, only its own properties are taken, as `withTrash` does.
  *
@@ -27,13 +28,16 @@ export function withCollectionSearch<T>(
   provider: DataProvider<T>,
   collection: { getSearchableFields(): string[] },
 ): DataProvider<T> {
-  if (trashOf(provider)) {
-    // Its own operations (`purge` of what a query finds) would go on searching every field.
+  if ((provider as Partial<TrashProvider<T>>).purge) {
+    // The operations of `withTrash` itself (`purge` of what a query finds) would go on searching every field.
     throw new TypeError('withCollectionSearch goes inside withTrash: withTrash(withCollectionSearch(provider, collection))');
   }
+  const searching = (from: DataProvider<T>): DataProvider<T>['getList'] => (params) =>
+    from.getList(params?.search && !params.searchFields ? { ...params, searchFields: collection.getSearchableFields() } : params);
+  const trash = trashOf(provider);
   return {
     ...provider,
-    getList: (params) =>
-      provider.getList(params?.search && !params.searchFields ? { ...params, searchFields: collection.getSearchableFields() } : params),
+    getList: searching(provider),
+    ...(trash && { trashed: { ...trash.trashed, getList: searching(trash.trashed) } }),
   };
 }

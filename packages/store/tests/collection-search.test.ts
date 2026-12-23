@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { defineCollection, matchesSearch } from '@zodal/core';
-import { applyQuery, createBifurcatedProvider, createInMemoryProvider, createTieredProvider, resolveSelectionIds, withCollectionSearch, withTrash } from '../src/index.js';
+import { applyQuery, createAuthAwareProvider, createBifurcatedProvider, createInMemoryProvider, createTieredProvider, resolveSelectionIds, withCollectionSearch, withTrash } from '../src/index.js';
 
 const schema = z.object({
   id: z.string(),
@@ -59,5 +59,27 @@ describe('text search does not find a row by a secret (#268)', () => {
     await songs.moveToTrash(['1', '2']);
     expect(await songs.purge(selection as never)).toEqual(['2']);
     expect(() => withCollectionSearch(songs, collection)).toThrow(/inside withTrash/);
+  });
+
+  it('around a bifurcated, an account and a tiered provider, also of a server with a Trash', async () => {
+    const memory = () => createInMemoryProvider<any>(rows);
+    const bifurcated = createBifurcatedProvider<any>({ metadataProvider: memory(), contentProvider: createInMemoryProvider<any>([]), contentFields: ['body'] });
+    expect(await found(withCollectionSearch(bifurcated, collection), 'zebra')).toEqual(['2']);
+    for (const account of [null, memory()]) {
+      const provider = createAuthAwareProvider<any>({ local: memory(), remote: () => account });
+      expect(await found(withCollectionSearch(provider, collection), 'zebra')).toEqual(['2']);
+    }
+
+    let isOffline = false;
+    const server = withTrash(memory());
+    const cold = { ...server, getList: async (params: any) => { if (isOffline) throw new Error('offline'); return server.getList(params); } };
+    const tiered = withCollectionSearch(createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold, admit: () => true }), collection);
+    await tiered.getList({});
+    expect(await found(tiered, 'zebra')).toEqual(['2']);
+    isOffline = true;
+    expect(await found(tiered, 'zebra')).toEqual(['2']);
+    isOffline = false;
+    await server.moveToTrash(['1', '2']);
+    expect(await found((tiered as unknown as { trashed: typeof tiered }).trashed, 'zebra')).toEqual(['2']); // its Trash is searched the same way
   });
 });
