@@ -537,3 +537,82 @@ describe('credentials inside a text (#243)', () => {
     }
   });
 });
+
+describe('redact hides the credentials of a URL where they stand (#254)', () => {
+  it.each([
+    ['https://me:hunter2pw@host/x', 'https://me:[secret]@host/x'],
+    ['postgres://postgres:host@host.example/postgres', 'postgres://postgres:[secret]@host.example/postgres'], // a password that is a word of the rest
+    ['https://me:p@ssw0rd@host/x', 'https://me:[secret]@host/x'],
+    ['https://me:pa/ssw0rd@host/x', 'https://me:[secret]@host/x'],
+    ['https://me:p@ss/w0rd@host/x', '[secret]'], // `ss` may be the host
+    ['https://ghp_0123456789abcdef@host/x', 'https://[secret]@host/x'],
+    ['https://ghp_0123456789abcdef:x-oauth-basic@host/x', 'https://[secret]@host/x'],
+    ['https://host/x?page=2&api_key=abc123&sort=asc#top', 'https://host/x?page=2&api_key=[secret]&sort=asc#top'],
+    ['https://host/x#access_token=abc123', 'https://host/x#access_token=[secret]'],
+    ['redis://:pw1234@h1:6379, redis://:pw5678@h2:6379', 'redis://:[secret]@h1:6379, redis://:[secret]@h2:6379'],
+    ['jdbc:postgresql://me:pw1234@host/x', 'jdbc:postgresql://me:[secret]@host/x'],
+    // A credential that overlaps another one, or a port that reads as a password.
+    ['jdbc:sqlserver://db.example:1433;user=sa;password=P@ssw0rd', 'jdbc:sqlserver://db.example:[secret]'],
+    ['jdbc:sqlserver://db.example;user=sa;password=P@ssw0rd', 'jdbc:sqlserver://[secret]'],
+    ['https://me:hunter2pw@host/#access_token=ab12@cdef34', '[secret]'], // `host` or `cdef34`?
+    ['https:///me:hunter2pw@h1,h2;password=abcd1234', '[secret]'],
+    ['https://me:hunter2pw@registry.example/@scope/pkg', '[secret]'], // which of the two is the host?
+    ['https:me:pw1234@host/x', '[secret]'], // no `//`, which a URL class still reads: it cannot be placed
+    ['https:me:hunter2pw@h1, https://me:hunter2pw@h2', '[secret]'], // nor when the same password stands where it can
+    ['https:///me:hunter2pw@h1/?password=hunter2pw', '[secret]'],
+    ['https://me:hunter2pw@host/x?backup=hunter2pw', '[secret]'],
+    ['https://me:hunter2.pw@host/x?backup=hunter2.pw', '[secret]'],
+    ['https://me:12345678@host/x?backup=12345678', '[secret]'],
+    ['https://me:correcthorsebattery@host/x?backup=correcthorsebattery', '[secret]'],
+    ['https://me:pa%2fss12@host/x?backup=pa%2Fss12', '[secret]'],
+    ['https://me:5432@host:5432/x', 'https://me:[secret]@host:5432/x'],
+    ['https://host/x?tokens=100;page=2&x=1', 'https://host/x?tokens=100;page=2&x=1'],
+    ['postgres://postgres:postgres@db.example/app', 'postgres://postgres:[secret]@db.example/app'],
+    // A `;` or a `?` that belongs to the value.
+    ['https://host/x?api_key=abcd1234;efgh5678&sort=asc', 'https://host/x?api_key=[secret]&sort=asc'],
+    ['https://host/x?api_key=ab?cdefgh5678', 'https://host/x?api_key=[secret]'],
+    ['jdbc:sqlserver://db.example;user=sa;password={ab;c}}d;efgh5678};encrypt=true', 'jdbc:sqlserver://db.example;user=sa;password=[secret];encrypt=true'],
+    ['jdbc:sqlserver://db.example;password=abcd1234;encrypt=true', 'jdbc:sqlserver://db.example;password=[secret];encrypt=true'],
+  ])('%s', (text, shown) => {
+    expect(redact(text, [])).toBe(shown);
+    expect(redact({ a: [{ endpoint: text }] }, [])).toEqual({ a: [{ endpoint: shown }] });
+    expect(redact(shown, [])).toBe(shown); // once more changes nothing
+  });
+
+  it('hides a password whatever stands around it', () => {
+    const parts = ['me', ':', '@', '/', '#', '?', ';', '&', 'a=b', 'password=', 'host', ',', 'http://', '1433', ' '];
+    let seed = 7;
+    const next = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    for (let run = 0; run < 3000; run++) {
+      const some = () => Array.from({ length: next(5) }, () => parts[next(parts.length)]).join('');
+      const start = ['https://', 'https://', 'https:', 'https:/'][next(4)];
+      const password = `Zq9${next(2) ? '@' : ''}Xw7`;
+      const url = `${start}${some()}${next(2) ? 'me:' : '?password='}${password}${some()}@host${some()}`;
+      const isAgain = next(4) === 0; // the same password, once more in a place where it is found
+      const text = isAgain ? `${url}, https://me:${password}@h2` : url;
+      const find = (within: string) => findCredentials(within, { isSecretName, isSecret: false });
+      const shown = redact(text, []);
+      if (!find(text).length) expect(shown).toBe(text);
+      if (isAgain) expect(shown, text).not.toContain(password);
+      for (const mark of ['Zq9', 'Xw7']) if (find(url).some((value) => value.includes(mark))) expect(shown, text).not.toContain(mark);
+      expect(find(shown).filter((value) => !/(\[|%5B)secret/.test(value)), text).toEqual([]);
+    }
+  });
+
+  it('ends soon, whatever the text', { timeout: 60_000 }, () => {
+    for (const part of [';pwd=abcd', '?pwd=abcd', ';pwd={ab', '&pwd=abcd', ',https://a:pw12@h', '@']) {
+      for (const start of ['https://h/?a=b', 'https://h', 'https://me:']) {
+        const text = (start + part.repeat(20_000)).slice(0, 19_998) + '}@';
+        const from = performance.now();
+        redact(text, []);
+        expect(performance.now() - from, `${start}${part}`).toBeLessThan(2000);
+      }
+    }
+  });
+
+  it('leaves what holds none, and what is declared public', () => {
+    for (const text of ['https://host/x', 'https://me@host/x', 'me@example.org', 'https://host:80/me@home', 'https://host/x?key=name&tokens=100', 'https://host/x?max_tokens=100000&auth=true;sort=asc', 'https://Дима@host/x', 'http://localhost:3000 contact: joe@example.org', 'a: b', '']) expect(redact({ text }, [])).toEqual({ text });
+    const demo = 'https://demo:demo@host/x';
+    expect(redact({ demo, list: [demo] }, [], [['demo'], ['list', '*']])).toEqual({ demo, list: [demo] });
+  });
+});
