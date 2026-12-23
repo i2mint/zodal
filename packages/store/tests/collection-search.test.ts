@@ -50,7 +50,7 @@ describe('text search does not find a row by a secret (#268)', () => {
     let isOffline = false;
     const inner = createInMemoryProvider(rows);
     const cold = { ...inner, getList: async (params: any) => { if (isOffline) throw new Error('offline'); return inner.getList(params); } };
-    const tiered = withCollectionSearch(createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold }), collection);
+    const tiered = withCollectionSearch(createTieredProvider<any>({ hot: createInMemoryProvider<any>([]), cold, admit: () => true }), collection);
     await tiered.getList({});
     expect(await found(tiered, 'zebra')).toEqual(['2']);
     isOffline = true;
