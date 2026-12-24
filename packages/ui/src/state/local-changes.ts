@@ -32,6 +32,8 @@ export interface Target {
   deleteSent?: number;
   /** Deleted: another item may have its id now. */
   isGone?: boolean;
+  /** It is taken for deleted, and its id was used more than once: it may be the item that has the id now. */
+  isInDoubt?: boolean;
   /** Its first id was made up here: no other item has it. */
   isNamedHere?: boolean;
 }
@@ -170,6 +172,9 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
   const targets = new Map<string, Target[]>();
   /** What was answered while a create was open for items first known since it was sent, by id: the item it made may be among them. */
   const answeredSince = new Map<Target, Map<string, T | 'deleted'>>();
+  /** The ids of items that were deleted, and those among them that a new item was stored under since. */
+  const freed = new Set<string>();
+  const reused = new Set<string>();
   /**
    * Rows that the host took out of the list (a filter of its own), until the list is read again: it may put them
    * back, as they were shown last. Known by the very object that was shown; and, when it was shown with an open
@@ -356,7 +361,13 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     // A provider refuses an id that is taken: when a delete was sent for an older item with it, that one is gone.
     const older = others.filter((other) => other.since < target.createSent!);
     const gone = older.some((other) => other.deleteSent !== undefined) ? older : [];
-    for (const other of gone) other.isGone = true;
+    for (const other of gone) {
+      other.isGone = true;
+      // Any create sent before may have made that one. One that gets the id later still is then taken for deleted too:
+      // it is not shown until the next read, and what was asked of it meanwhile fails (see `isInDoubt`).
+      noteForCreates(other, id, 'deleted');
+    }
+    if (gone.length > 0 || freed.has(id)) reused.add(id);
     targets.set(id, [...others.filter((other) => !gone.includes(other)), target]);
     return gone.length > 0;
   };
@@ -366,6 +377,9 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
    */
   const noteForCreates = ({ since, createSent }: Target, id: string, outcome: T | 'deleted'): void => {
     if (createSent !== undefined) return;
+    // An item known twice, as read and as made here: the update is taken for one of what the answered create made. It
+    // is not when another client deleted that one, and an open create has the id since: that shows at the next read.
+    if (outcome !== 'deleted' && targets.get(id)?.some((other) => other.createSent !== undefined)) return;
     for (const { target } of log) {
       if (target.createSent === undefined || target.storedId !== undefined || since <= target.createSent) continue;
       if (answeredSince.get(target)?.get(id) === 'deleted') continue;
@@ -374,6 +388,7 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
   };
   const deleted = (target: Target): void => {
     const id = idNow(target);
+    freed.add(id);
     for (const other of targets.get(id) ?? [target]) other.isGone = true;
     targets.delete(id);
   };
@@ -703,8 +718,12 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
         const later = answeredSince.get(target)?.get(id);
         isVoid = later === 'deleted';
         if (later !== undefined && later !== 'deleted') item = later;
-        if (isVoid) Object.assign(target, { storedId: id, isGone: true });
-        else isReuse = stored(target, id);
+        if (isVoid) Object.assign(target, { storedId: id, isGone: true, isInDoubt: reused.has(id) });
+        else {
+          isReuse = stored(target, id);
+          // An update answered before was of this item: not of one that another open create makes under the id later.
+          for (const outcomes of answeredSince.values()) if (outcomes.get(id) !== 'deleted') outcomes.delete(id);
+        }
         answeredSince.delete(target);
       }
       if (effect.kind === 'update' && item && !isVoid && idOf(item) !== from) renamed(from, idOf(item));

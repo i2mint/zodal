@@ -340,6 +340,15 @@ describe('random runs (#242, #236, #239)', () => {
     }
   });
 
+  it.each([
+    [700839, 100],
+    [696369, 100],
+    [699698, 2],
+  ])('an item whose id is used again leaves no row, and takes no change of the next one: run %i, pages of %i (#277)', async (seed, pageSize) => {
+    const { state, server, fails } = await play(seed, { assignsIds: true, reusesIds: true, givesIds: false, pageSize });
+    for (const row of state.items as Row[]) expect(row, fails(`row ${row.id} (${row.token})`)).toEqual(server.get(row.id));
+  });
+
   it.each([true, false].map((assignsIds) => ({ assignsIds, givesIds: false, pageSize: 100, isKeeping: true })))('rows kept, put back and read by the host: %o', async (options) => {
     for (let seed = FIRST; seed < FIRST + RUNS; seed++) {
       const { state, server, fails } = await play(seed, options);

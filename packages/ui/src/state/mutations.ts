@@ -444,6 +444,7 @@ export function createMutations<T extends Record<string, any>>(
         // Another item may have the id that this one was to have.
         if (kind !== 'create' && target.storedId === undefined) throw new Error(`Item ${target.id} was not created: its ${kind} was not sent`);
         if (kind === 'update' && target.isGone) throw new Error(`Item ${idNow(target)} was deleted: its update was not sent`);
+        if (kind === 'delete' && target.isInDoubt) throw new Error(`Item ${idNow(target)} may have been deleted: its delete was not sent`);
         setPending(mutation('pending'), id);
         changes.sent(self);
         const isDone = kind === 'delete' && target.isGone;
