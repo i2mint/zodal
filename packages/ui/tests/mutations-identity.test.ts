@@ -1173,7 +1173,8 @@ describe('what the host took out of the list, or reads itself (#252)', () => {
 });
 
 describe('an id that the server gives again after a delete (#277)', () => {
-  it('an update of the deleted item is not shown on the one that another open create makes', async () => {
+  /** A server that gives a new item the next id after the highest it has, and handles and answers a call when told to. */
+  async function world() {
     const server = new Map(rows('1', '2', '3', '4').map((row) => [row.id, row]));
     const open: { name: string; handle: () => void; answer: () => void }[] = [];
     /** A call that is handled, and answered, when the test says so. */
@@ -1199,10 +1200,47 @@ describe('an id that the server gives again after a delete (#277)', () => {
     };
     let state: any;
     let made = 0;
-    state = createZustandStoreSlice<Row>(collection, provider, { mode: 'optimistic', newId: () => `tmp${++made}` })(
+    const seen: string[] = [];
+    const onFeedback = (f: MutationFeedback) => { if (f.kind !== 'scheduled') seen.push(`${f.kind} ${f.mutation.kind}`); };
+    state = createZustandStoreSlice<Row>(collection, provider, { mode: 'optimistic', newId: () => `tmp${++made}`, onFeedback })(
       (fn) => { state = { ...state, ...fn(state) }; }, () => state);
     const read = async () => { void state.fetchData(); await tick(); await answer('list'); };
     await read();
+    return { state: () => state, server, store, seen, handle, answer, read, waiting: () => open.map((one) => one.name) };
+  }
+
+  it.each(['before', 'after'])('a delete of a new item that may be there is not said to be done: the first one is answered %s the id is used again', async (when) => {
+    const { state, server, store, seen, handle, answer, read, waiting } = await world();
+    void state().createItem({ name: 'slow' });
+    await tick();
+    store({ id: '5', name: 'of another client' });
+    await read();
+    void state().deleteItem('5');
+    await tick();
+    if (when === 'before') await answer('delete 5');
+    else handle('delete 5');
+    void state().createItem({ name: 'quick' });
+    await tick();
+    await answer('create quick'); // as 5
+    if (when === 'after') await answer('delete 5');
+    void state().deleteItem('5');
+    await tick();
+    await answer('delete 5');
+    seen.length = 0;
+    const asked = state().deleteItem('tmp1');
+    asked.catch(() => {});
+    await tick();
+    await answer('create slow'); // as 5
+    await expect(asked).rejects.toThrow('Item 5 may have been deleted: its delete was not sent');
+    expect([seen, waiting()]).toEqual([['committed create', 'failed delete'], []]);
+    await read();
+    expect(state().items).toEqual([...server.values()]);
+    expect(server.get('5')).toEqual({ id: '5', name: 'slow' });
+  });
+
+  it('an update of the deleted item is not shown on the one that another open create makes', async () => {
+    const { state: now, handle, answer, read } = await world();
+    const state = now();
     void state.createItem({ name: 'slow' });
     void state.createItem({ name: 'quick' });
     await tick();
@@ -1216,6 +1254,6 @@ describe('an id that the server gives again after a delete (#277)', () => {
     await answer('create quick');
     await answer('delete 5');
     await answer('create slow'); // as 5
-    expect(state.items).toEqual([...rows('1', '2', '3', '4'), { id: '5', name: 'slow' }]);
+    expect(now().items).toEqual([...rows('1', '2', '3', '4'), { id: '5', name: 'slow' }]);
   });
 });
