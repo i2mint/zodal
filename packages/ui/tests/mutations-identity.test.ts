@@ -1171,3 +1171,51 @@ describe('what the host took out of the list, or reads itself (#252)', () => {
     expect(h.ids.indexOf('2')).toBe(before);
   });
 });
+
+describe('an id that the server gives again after a delete (#277)', () => {
+  it('an update of the deleted item is not shown on the one that another open create makes', async () => {
+    const server = new Map(rows('1', '2', '3', '4').map((row) => [row.id, row]));
+    const open: { name: string; handle: () => void; answer: () => void }[] = [];
+    /** A call that is handled, and answered, when the test says so. */
+    const call = <R>(name: string, act: () => R) => new Promise<R>((resolve) => {
+      let done: { value: R } | undefined;
+      const handle = () => { done ??= { value: act() }; };
+      open.push({ name, handle, answer: () => { handle(); resolve(done!.value); } });
+    });
+    const handle = (name: string) => open.find((one) => one.name === name)!.handle();
+    const answer = async (name: string) => {
+      const [one] = open.splice(open.findIndex((other) => other.name === name), 1);
+      expect(one!.name).toBe(name);
+      one!.answer();
+      await tick();
+    };
+    const store = (row: Row) => { server.set(row.id, row); return { ...row }; };
+    const provider = {
+      ...createInMemoryProvider<Row>([]),
+      getList: () => call('list', () => ({ data: [...server.values()].map((row) => ({ ...row })), total: server.size })),
+      create: (data: Partial<Row>) => call(`create ${data.name}`, () => store({ ...data, id: String(Math.max(...[...server.keys()].map(Number)) + 1) } as Row)),
+      update: (id: string, data: Partial<Row>) => call(`update ${id}`, () => store({ ...server.get(id)!, ...data })),
+      delete: (id: string) => call(`delete ${id}`, () => { server.delete(id); }),
+    };
+    let state: any;
+    let made = 0;
+    state = createZustandStoreSlice<Row>(collection, provider, { mode: 'optimistic', newId: () => `tmp${++made}` })(
+      (fn) => { state = { ...state, ...fn(state) }; }, () => state);
+    const read = async () => { void state.fetchData(); await tick(); await answer('list'); };
+    await read();
+    void state.createItem({ name: 'slow' });
+    void state.createItem({ name: 'quick' });
+    await tick();
+    handle('create quick'); // as 5
+    await read();
+    void state.updateItem('5', { name: 'edited' });
+    await tick();
+    await answer('update 5');
+    void state.deleteItem('tmp2');
+    await tick();
+    await answer('create quick');
+    await answer('delete 5');
+    await answer('create slow'); // as 5
+    expect(state.items).toEqual([...rows('1', '2', '3', '4'), { id: '5', name: 'slow' }]);
+  });
+});

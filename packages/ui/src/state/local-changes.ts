@@ -358,18 +358,21 @@ export function createLocalChanges<T extends object>(idOf: (item: T) => string):
     const gone = older.some((other) => other.deleteSent !== undefined) ? older : [];
     for (const other of gone) {
       other.isGone = true;
-      noteForCreates(other, id, 'deleted'); // a create sent before may have made that one
+      // Any create sent before may have made that one. So one that gets the id later still may be hidden until the next read.
+      noteForCreates(other, id, 'deleted');
     }
     targets.set(id, [...others.filter((other) => !gone.includes(other)), target]);
     return gone.length > 0;
   };
   /**
    * The item an open create made may have been read, and changed or deleted, before the create is answered. Not
-   * one that another create made, nor one that has the id after a deleted one. An update of an item that is known
-   * twice, as read and as made here, is about what the answered create made.
+   * one that another create made, nor one that has the id after a deleted one.
    */
   const noteForCreates = ({ since, createSent }: Target, id: string, outcome: T | 'deleted'): void => {
-    if (createSent !== undefined || (outcome !== 'deleted' && targets.get(id)?.some((other) => other.createSent !== undefined))) return;
+    if (createSent !== undefined) return;
+    // An item known twice, as read and as made here: the update is taken for one of what the answered create made. It
+    // is not when another client deleted that one, and an open create has the id since: that shows at the next read.
+    if (outcome !== 'deleted' && targets.get(id)?.some((other) => other.createSent !== undefined)) return;
     for (const { target } of log) {
       if (target.createSent === undefined || target.storedId !== undefined || since <= target.createSent) continue;
       if (answeredSince.get(target)?.get(id) === 'deleted') continue;
