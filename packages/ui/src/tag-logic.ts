@@ -136,21 +136,61 @@ export function labelOf(options: readonly TagOption[] | undefined, value: unknow
   return findOption(options, value)?.label ?? tagKey(value);
 }
 
-/** Options matching `query` (case-insensitive, label or value), minus the selected ones, at most `limit`. */
+/** The order of the matches: as the options come, or first those whose label or value starts with the query. */
+export type MatchOrder = 'given' | 'prefixFirst';
+
+/**
+ * Options matching `query` (case-insensitive, label or value), minus the selected ones, at most
+ * `limit`. With `order: 'prefixFirst'`, those that start with the query come before those that hold
+ * it further on; within each, the order given is kept, so sort the options as you like beforehand.
+ */
 export function matchOptions(
   options: readonly TagOption[],
   query: string,
   selected: readonly unknown[],
   limit: number,
+  { order = 'given' }: { order?: MatchOrder } = {},
 ): TagOption[] {
   const q = query.trim().toLowerCase();
   const taken = new Set(selected.map(tagKey));
-  const out: TagOption[] = [];
+  const first: TagOption[] = [];
+  const later: TagOption[] = [];
   for (const o of options) {
+    if (first.length >= limit) break;
     if (taken.has(o.value)) continue;
-    if (q && !o.label.toLowerCase().includes(q) && !o.value.toLowerCase().includes(q)) continue;
-    out.push(o);
-    if (out.length >= limit) break;
+    const texts = [o.label.toLowerCase(), o.value.toLowerCase()];
+    if (!texts.some((t) => t.includes(q))) continue;
+    (order === 'given' || texts.some((t) => t.startsWith(q)) ? first : later).push(o);
+  }
+  return [...first, ...later].slice(0, Math.max(0, limit));
+}
+
+/** Options that belong together in a suggestion list, such as "used here" before "used elsewhere". */
+export interface TagOptionGroup {
+  id: string;
+  /** Heading of the group. */
+  label: string;
+  options: readonly TagOption[];
+}
+
+/**
+ * {@link matchOptions} over several groups, in the order of the groups. A value is offered once, in
+ * the first group that has it, also when that group has no room left for it. `limit` is for each
+ * group, so a long first group never hides the next one. Groups without a match are left out.
+ */
+export function matchOptionGroups(
+  groups: readonly TagOptionGroup[],
+  query: string,
+  selected: readonly unknown[],
+  limit: number,
+  { order = 'prefixFirst' }: { order?: MatchOrder } = {},
+): TagOptionGroup[] {
+  const seen = new Set(selected.map(tagKey));
+  const out: TagOptionGroup[] = [];
+  for (const group of groups) {
+    const options = matchOptions(group.options, query, [...seen], limit, { order });
+    for (const o of group.options) seen.add(o.value);
+    if (options.length) out.push({ ...group, options });
   }
   return out;
 }
