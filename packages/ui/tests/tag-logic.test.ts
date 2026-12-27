@@ -5,6 +5,7 @@ import {
   fromContainsAllFilter,
   fromContainsFilter,
   matchOptions,
+  matchOptionGroups,
   optionRaw,
   resolveChoice,
   resolveDraft,
@@ -104,6 +105,33 @@ describe('matchOptions and splitTags', () => {
     ];
     expect(matchOptions(opts, 'alp', ['a'], 10).map((o) => o.value)).toEqual(['b']);
     expect(matchOptions(opts, '', [], 2)).toHaveLength(2);
+    expect(matchOptions(opts, '', [], 0)).toEqual([]);
+  });
+
+  const words = (...values: string[]) => values.map((value) => ({ value, label: value }));
+  const shown = (options: readonly { value: string }[]) => options.map((o) => o.value);
+
+  it('puts what starts with the query first when asked, and keeps the order given within each part', () => {
+    const opts = words('warm song', 'song', 'birdsong', 'Songbook', 'cry');
+    expect(shown(matchOptions(opts, 'song', [], 10))).toEqual(['warm song', 'song', 'birdsong', 'Songbook']);
+    expect(shown(matchOptions(opts, ' SONG', [], 10, { order: 'prefixFirst' }))).toEqual(['song', 'Songbook', 'warm song', 'birdsong']);
+    // The limit is applied after the ordering: a late prefix match is not lost to early substring ones.
+    expect(shown(matchOptions(opts, 'song', [], 2, { order: 'prefixFirst' }))).toEqual(['song', 'Songbook']);
+    expect(shown(matchOptions(opts, '', [], 10, { order: 'prefixFirst' }))).toEqual(shown(opts));
+  });
+
+  it('matches in groups: each value once, a limit for each group, no empty groups', () => {
+    const groups = [
+      { id: 'here', label: 'Here', options: words('laugh', 'song', 'birdsong') },
+      { id: 'all', label: 'Everywhere', options: words('song', 'songbook', 'laugh', 'cry') },
+    ];
+    const read = (...a: [string, string[], number]) => matchOptionGroups(groups, ...a).map((g) => [g.id, shown(g.options)]);
+    expect(read('song', [], 10)).toEqual([['here', ['song', 'birdsong']], ['all', ['songbook']]]);
+    // `birdsong` found no room in the first group; nothing of the first group turns up in the second.
+    expect(read('song', [], 1)).toEqual([['here', ['song']], ['all', ['songbook']]]);
+    expect(read('', ['laugh'], 10)).toEqual([['here', ['song', 'birdsong']], ['all', ['songbook', 'cry']]]);
+    expect(read('cry', [], 10)).toEqual([['all', ['cry']]]);
+    expect(read('none', [], 10)).toEqual([]);
   });
 
   it('splits on commas and newlines and drops blanks', () => {
